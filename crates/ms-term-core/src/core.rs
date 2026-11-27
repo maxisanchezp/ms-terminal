@@ -360,4 +360,11 @@ mod tests {
         assert!(!s.cursor.visible);
         assert_eq!(s.row_text(0), "line11");
     }
+    #[test]
+    fn sgr_attributes_set_cell_flags() {
+        let mut t = core();
+        t.feed(b"\x1b[1;3;4;7mX");
+        let c = &t.snapshot(&dark()).cells[0][0];
+        assert!(c.bold && c.italic && c.underline && c.inverse);
+    }
 }
