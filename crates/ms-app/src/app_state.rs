@@ -22,6 +22,9 @@ pub struct AppState {
     pub theme: ThemeDef,
     /// `terminal_font_size` from the settings file, for `FontReset`.
     pub startup_font_size: f32,
+    /// What `settings.json` last parsed to; reloads are compared against it so
+    /// an in-memory change (font zoom) survives an unrelated file edit.
+    file_settings: Settings,
 }
 
 impl Global for AppState {}
@@ -64,6 +67,7 @@ impl AppState {
             .clone();
         let mut state = Self {
             startup_font_size: settings.terminal_font_size,
+            file_settings: settings.clone(),
             settings: LastGood::new(settings),
             keymap: LastGood::new(Keymap::defaults()),
             themes: ThemeSet::new(Vec::new()),
@@ -82,7 +86,17 @@ impl AppState {
     /// Re-read `settings.json`. On a change the active theme and startup font
     /// size follow it; a broken file keeps the previous settings.
     pub fn reload_settings(&mut self, dir: &Path) -> Reload {
-        let changed = self.settings.apply(load_settings(dir));
+        let result = load_settings(dir).map(|mut next| {
+            let previous_file = std::mem::replace(&mut self.file_settings, next.clone());
+            if next.terminal_font_size == previous_file.terminal_font_size {
+                // The file did not touch the size: keep the zoomed one.
+                next.terminal_font_size = self.settings.get().terminal_font_size;
+            } else {
+                self.startup_font_size = next.terminal_font_size;
+            }
+            next
+        });
+        let changed = self.settings.apply(result);
         let notes = self
             .settings
             .take_error()
@@ -92,7 +106,6 @@ impl AppState {
         if changed {
             let settings = self.settings.get();
             self.theme = self.themes.get_or_default(&settings.theme).clone();
-            self.startup_font_size = settings.terminal_font_size;
         }
         Reload { changed, notes }
     }
@@ -155,7 +168,9 @@ impl AppState {
 /// key order. Creates the file if missing; refuses to touch invalid JSON.
 /// Writes a temp file and renames it over the target.
 pub fn write_setting_theme(dir: &Path, name: &str) -> Result<(), ConfigError> {
-    let path = dir.join(SETTINGS_FILE);
+    let link = dir.join(SETTINGS_FILE);
+    // Write through a symlink (dotfile managers) instead of replacing it.
+    let path = std::fs::canonicalize(&link).unwrap_or(link);
     let io = |e: std::io::Error| ConfigError::Io(format!("{}: {e}", path.display()));
     let mut value = match read_config_file(dir, SETTINGS_FILE)? {
         Some(text) if !text.trim().is_empty() => {
@@ -172,8 +187,11 @@ pub fn write_setting_theme(dir: &Path, name: &str) -> Result<(), ConfigError> {
     let text =
         serde_json::to_string_pretty(&value).map_err(|e| ConfigError::Json(e.to_string()))?;
     std::fs::create_dir_all(dir).map_err(io)?;
-    let tmp = dir.join(format!("{SETTINGS_FILE}.tmp"));
+    let tmp = path.with_file_name(format!("{SETTINGS_FILE}.tmp"));
     std::fs::write(&tmp, text + "\n").map_err(io)?;
+    if let Ok(meta) = std::fs::metadata(&path) {
+        std::fs::set_permissions(&tmp, meta.permissions()).map_err(io)?;
+    }
     std::fs::rename(&tmp, &path).map_err(io)
 }
 
@@ -258,6 +276,63 @@ mod tests {
             fs::read_to_string(d.path().join("settings.json")).unwrap(),
             "{"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_theme_writes_through_a_symlink_and_keeps_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("settings.json"), "{}").unwrap();
+        fs::set_permissions(
+            real.join("settings.json"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let link = d.path().join("settings.json");
+        std::os::unix::fs::symlink(real.join("settings.json"), &link).unwrap();
+        write_setting_theme(d.path(), "ms-midnight").unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let target = real.join("settings.json");
+        assert!(fs::read_to_string(&target).unwrap().contains("ms-midnight"));
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn zoom_survives_an_unrelated_settings_write() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut state, _) = AppState::load(Some(d.path()));
+        state.set_terminal_font_size(20.0);
+        write_setting_theme(d.path(), "ms-midnight").unwrap();
+        state.reload_settings(d.path());
+        assert_eq!(state.settings.get().terminal_font_size, 20.0);
+        assert_eq!(state.settings.get().theme, "ms-midnight");
+        assert_eq!(state.startup_font_size, 14.0);
+    }
+
+    #[test]
+    fn file_font_change_overrides_zoom_and_updates_startup_size() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut state, _) = AppState::load(Some(d.path()));
+        state.set_terminal_font_size(20.0);
+        fs::write(
+            d.path().join("settings.json"),
+            r#"{"terminal_font_size":18}"#,
+        )
+        .unwrap();
+        state.reload_settings(d.path());
+        assert_eq!(state.settings.get().terminal_font_size, 18.0);
+        assert_eq!(state.startup_font_size, 18.0);
     }
 
     #[test]
