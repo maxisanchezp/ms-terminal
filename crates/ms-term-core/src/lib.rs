@@ -3,6 +3,7 @@
 
 mod core;
 mod input;
+mod mouse;
 mod osc7;
 mod palette;
 mod pty;
@@ -12,6 +13,9 @@ mod snapshot;
 pub use alacritty_terminal::term::TermMode;
 pub use core::{TermEvent, TerminalCore};
 pub use input::{encode_key, encode_paste};
+pub use mouse::{
+    MouseAction, MouseButton, MouseEvent, encode_mouse, mouse_reporting_active, wheel_to_keys,
+};
 pub use palette::{Palette, Rgb8};
 pub use pty::{SpawnOptions, TerminalHandle};
 pub use selection::{GridPoint, SelectionKind};
