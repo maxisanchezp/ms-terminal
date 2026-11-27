@@ -2,6 +2,7 @@
 //! colour-resolved screen snapshots plus events.
 
 mod core;
+mod osc7;
 mod palette;
 mod snapshot;
 
