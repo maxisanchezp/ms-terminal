@@ -117,12 +117,15 @@ impl TerminalRegistry {
         registry.0.push(view);
     }
 
-    fn focused(window: &Window, cx: &App) -> Option<Entity<TerminalView>> {
-        cx.try_global::<Self>()?
-            .0
-            .iter()
-            .filter_map(|w| w.upgrade())
-            .find(|t| t.read(cx).is_focused(window))
+    /// The terminal that has keyboard focus. Drops entries of closed terminals
+    /// on the way, so the list does not grow with every tab ever opened.
+    pub fn focused(window: &Window, cx: &mut App) -> Option<Entity<TerminalView>> {
+        let registry = cx.try_global::<Self>()?;
+        let live: Vec<_> = registry.0.iter().filter_map(|w| w.upgrade()).collect();
+        if live.len() != registry.0.len() {
+            cx.global_mut::<Self>().0 = live.iter().map(|t| t.downgrade()).collect();
+        }
+        live.into_iter().find(|t| t.read(cx).is_focused(window))
     }
 }
 
