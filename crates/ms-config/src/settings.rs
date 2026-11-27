@@ -35,6 +35,7 @@ pub struct Settings {
     pub terminal_font_family: String,
     pub terminal_font_size: f32,
     pub scrollback_lines: usize,
+    pub cursor_blink: bool,
     pub usage: UsageSettings,
 }
 
@@ -47,6 +48,7 @@ impl Default for Settings {
             terminal_font_family: "monospace".into(),
             terminal_font_size: 14.0,
             scrollback_lines: 10_000,
+            cursor_blink: true,
             usage: UsageSettings::default(),
         }
     }
@@ -128,6 +130,7 @@ mod tests {
         assert_eq!(d.buffer_font_size, 14.0);
         assert_eq!(d.terminal_font_family, "monospace");
         assert_eq!(d.scrollback_lines, 10_000);
+        assert!(d.cursor_blink);
         assert!(!d.usage.claude_limits_opt_in);
     }
 
