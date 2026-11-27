@@ -15,6 +15,7 @@ pub struct CellView {
     pub wide: bool,
     pub wide_spacer: bool,
     pub hyperlink: Option<String>,
+    pub selected: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

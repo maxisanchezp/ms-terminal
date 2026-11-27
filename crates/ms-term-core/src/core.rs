@@ -1,15 +1,18 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, StdSyncHandler};
 
 use crate::osc7::Osc7Scanner;
 use crate::palette::{Palette, Rgb8};
+use crate::selection::{GridPoint, SelectionKind};
 use crate::snapshot::{CellView, CursorView, ScreenSnapshot};
 
 /// Events surfaced to the UI. `Cwd` comes from the OSC 7 scanner, `ChildExit` by Task 10.
@@ -52,12 +55,12 @@ impl EventListener for Proxy {
     }
 }
 
-struct GridSize {
+struct Dims {
     cols: usize,
     rows: usize,
 }
 
-impl Dimensions for GridSize {
+impl Dimensions for Dims {
     fn total_lines(&self) -> usize {
         self.rows
     }
@@ -69,8 +72,8 @@ impl Dimensions for GridSize {
     }
 }
 
-fn size(cols: u16, rows: u16) -> GridSize {
-    GridSize {
+fn size(cols: u16, rows: u16) -> Dims {
+    Dims {
         cols: cols.max(1) as usize,
         rows: rows.max(1) as usize,
     }
@@ -78,7 +81,7 @@ fn size(cols: u16, rows: u16) -> GridSize {
 
 pub struct TerminalCore {
     term: Term<Proxy>,
-    parser: Processor,
+    parser: Processor<StdSyncHandler>,
     osc7: Osc7Scanner,
     events: EventQueue,
 }
@@ -120,6 +123,58 @@ impl TerminalCore {
         self.term.resize(size(cols, rows));
     }
 
+    /// When buffered synchronized output (DEC 2026) must be flushed, if any is pending.
+    pub fn sync_deadline(&self) -> Option<Instant> {
+        self.parser.sync_timeout().sync_timeout()
+    }
+
+    /// Apply buffered synchronized output immediately.
+    pub fn flush_sync(&mut self) {
+        self.parser.stop_sync(&mut self.term);
+    }
+
+    fn to_point(&self, p: GridPoint) -> Point {
+        let grid = self.term.grid();
+        let row = (p.row as usize).min(grid.screen_lines().saturating_sub(1));
+        let col = (p.col as usize).min(grid.columns().saturating_sub(1));
+        Point::new(Line(row as i32 - grid.display_offset() as i32), Column(col))
+    }
+
+    pub fn start_selection(&mut self, at: GridPoint, kind: SelectionKind) {
+        let (ty, side) = match kind {
+            SelectionKind::Simple => (SelectionType::Simple, Side::Left),
+            SelectionKind::Word => (SelectionType::Semantic, Side::Right),
+            SelectionKind::Line => (SelectionType::Lines, Side::Right),
+        };
+        self.term.selection = Some(Selection::new(ty, self.to_point(at), side));
+    }
+
+    pub fn update_selection(&mut self, to: GridPoint) {
+        let point = self.to_point(to);
+        if let Some(sel) = self.term.selection.as_mut() {
+            sel.update(point, Side::Right);
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.term.selection = None;
+    }
+
+    /// Selected text, or `None` when nothing (or an empty range) is selected.
+    pub fn selection_text(&self) -> Option<String> {
+        let is_line = matches!(
+            self.term.selection.as_ref().map(|s| s.ty),
+            Some(SelectionType::Lines)
+        );
+        let text = self.term.selection_to_string()?;
+        let text = if is_line {
+            text.strip_suffix('\n').unwrap_or(&text).to_string()
+        } else {
+            text
+        };
+        (!text.is_empty()).then_some(text)
+    }
+
     pub fn take_events(&mut self) -> Vec<TermEvent> {
         match self.events.lock() {
             Ok(mut q) => std::mem::take(&mut *q),
@@ -141,6 +196,7 @@ impl TerminalCore {
         let rows = grid.screen_lines();
         let offset = grid.display_offset();
         let colors = self.term.colors();
+        let selection = self.term.renderable_content().selection;
 
         let resolve = |color: Color, is_fg: bool| -> Rgb8 {
             match color {
@@ -192,6 +248,8 @@ impl TerminalCore {
                             wide: cell.flags.contains(Flags::WIDE_CHAR),
                             wide_spacer: cell.flags.contains(Flags::WIDE_CHAR_SPACER),
                             hyperlink: cell.hyperlink().map(|h| h.uri().to_string()),
+                            selected: selection
+                                .is_some_and(|s| s.contains(Point::new(line, Column(c)))),
                         }
                     })
                     .collect()
@@ -385,5 +443,73 @@ mod tests {
         t.feed(b"\x1b[1;3;4;7mX");
         let c = &t.snapshot(&dark()).cells[0][0];
         assert!(c.bold && c.italic && c.underline && c.inverse);
+    }
+
+    #[test]
+    fn sync_output_is_buffered_until_end() {
+        let mut t = core();
+        t.feed(b"\x1b[?2026hhidden");
+        assert_eq!(t.snapshot(&dark()).row_text(0), "");
+        assert!(t.sync_deadline().is_some());
+        t.feed(b"\x1b[?2026l");
+        assert_eq!(t.snapshot(&dark()).row_text(0), "hidden");
+        assert!(t.sync_deadline().is_none());
+    }
+    #[test]
+    fn flush_sync_applies_buffer_without_end_marker() {
+        let mut t = core();
+        t.feed(b"\x1b[?2026hstuck");
+        t.flush_sync();
+        assert_eq!(t.snapshot(&dark()).row_text(0), "stuck");
+        assert!(t.sync_deadline().is_none());
+    }
+    #[test]
+    fn simple_selection_copies_text() {
+        let mut t = core();
+        t.feed(b"hello world");
+        t.start_selection(GridPoint { row: 0, col: 0 }, SelectionKind::Simple);
+        t.update_selection(GridPoint { row: 0, col: 4 });
+        assert_eq!(t.selection_text().as_deref(), Some("hello"));
+        let s = t.snapshot(&dark());
+        assert!(s.cells[0][0].selected && s.cells[0][4].selected);
+        assert!(!s.cells[0][5].selected);
+    }
+    #[test]
+    fn word_selection_expands() {
+        let mut t = core();
+        t.feed(b"hello world");
+        t.start_selection(GridPoint { row: 0, col: 7 }, SelectionKind::Word);
+        assert_eq!(t.selection_text().as_deref(), Some("world"));
+    }
+    #[test]
+    fn line_selection_takes_row() {
+        let mut t = core();
+        t.feed(b"a\r\nbcd");
+        t.start_selection(GridPoint { row: 1, col: 0 }, SelectionKind::Line);
+        assert_eq!(t.selection_text().as_deref(), Some("bcd"));
+    }
+    #[test]
+    fn clear_selection_removes_it() {
+        let mut t = core();
+        t.feed(b"hello");
+        t.start_selection(GridPoint { row: 0, col: 0 }, SelectionKind::Word);
+        t.clear_selection();
+        assert_eq!(t.selection_text(), None);
+        assert!(
+            t.snapshot(&dark())
+                .cells
+                .iter()
+                .flatten()
+                .all(|c| !c.selected)
+        );
+    }
+    #[test]
+    fn selection_point_out_of_range_is_clamped() {
+        let mut t = core();
+        t.feed(b"hello");
+        t.start_selection(GridPoint { row: 99, col: 99 }, SelectionKind::Simple);
+        t.update_selection(GridPoint { row: 99, col: 99 });
+        let _ = t.selection_text();
+        let _ = t.snapshot(&dark());
     }
 }

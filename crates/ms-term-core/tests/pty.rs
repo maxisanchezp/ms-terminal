@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use ms_term_core::{Palette, SpawnOptions, TermEvent, TerminalHandle};
+use ms_term_core::{GridSize, Palette, SpawnOptions, TermEvent, TerminalHandle};
 
 fn sh(cmd: &str) -> SpawnOptions {
     SpawnOptions {
@@ -84,7 +84,23 @@ fn env_advertises_truecolor() {
 #[test]
 fn resize_reaches_child() {
     let h = TerminalHandle::spawn(sh("sleep 0.3; stty size; sleep 1"), || {}).unwrap();
-    h.resize(80, 24);
+    h.resize(GridSize::new(80, 24, 1, 1));
+    assert!(
+        wait_until(|| rows(&h).iter().any(|r| r == "24 80")),
+        "{:?}",
+        rows(&h)
+    );
+}
+
+#[test]
+fn resize_with_cell_size_reaches_child() {
+    let h = TerminalHandle::spawn(sh("sleep 0.3; stty size; sleep 1"), || {}).unwrap();
+    h.resize(GridSize {
+        cols: 80,
+        rows: 24,
+        cell_width: 9,
+        cell_height: 18,
+    });
     assert!(
         wait_until(|| rows(&h).iter().any(|r| r == "24 80")),
         "{:?}",
@@ -95,7 +111,7 @@ fn resize_reaches_child() {
 #[test]
 fn resize_zero_does_not_panic() {
     let h = TerminalHandle::spawn(sh("sleep 1"), || {}).unwrap();
-    h.resize(0, 0);
+    h.resize(GridSize::new(0, 0, 0, 0));
 }
 
 #[test]
