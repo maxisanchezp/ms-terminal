@@ -5,3 +5,4 @@ edition = "2024"
 
 [dependencies]
 alacritty_terminal = "0.26"
+ms-keymap = { path = "../ms-keymap" }
