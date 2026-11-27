@@ -4114,6 +4114,8 @@ dependencies = [
  "ms-config",
  "ms-term-core",
  "ms-theme",
+ "smol",
+ "unicode-width",
 ]
 
 [[package]]
