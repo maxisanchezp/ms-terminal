@@ -47,6 +47,14 @@ pub struct CommandPalette {
     prev_focus: Option<FocusHandle>,
     /// Theme to go back to when the theme picker is dismissed.
     original_theme: ThemeDef,
+    /// True once the theme choice is final: confirmed, or already reverted.
+    settled: bool,
+}
+
+/// A theme preview must be undone when the palette goes away unless the
+/// choice was confirmed (or was already undone).
+fn should_revert(mode: Mode, settled: bool) -> bool {
+    mode == Mode::Themes && !settled
 }
 
 /// Open the palette as a dialog. Call before the dialog takes focus: the
@@ -56,7 +64,12 @@ pub fn open(mode: Mode, window: &mut Window, cx: &mut App) {
     let prev_focus = window.focused(cx);
     let state = cx.new(|cx| CommandState::new(window, cx));
     let model = CommandPalette::new(mode, in_terminal, prev_focus, state.clone(), cx);
-    let palette = cx.new(|_| model);
+    let palette = cx.new(|cx| {
+        // Single source of truth for reverting: runs however the dialog closes.
+        cx.on_release(|this: &mut CommandPalette, cx| this.revert_preview(cx))
+            .detach();
+        model
+    });
     let initial_focus = Cell::new(true);
     window.open_dialog(cx, move |dialog, window, cx| {
         if initial_focus.replace(false) {
@@ -128,6 +141,7 @@ impl CommandPalette {
             ranked,
             prev_focus,
             original_theme: config.theme.clone(),
+            settled: false,
         }
     }
 
@@ -137,6 +151,9 @@ impl CommandPalette {
 
     fn set_query(&mut self, query: &str, cx: &mut Context<Self>) {
         self.ranked = rank(query, &self.haystack);
+        // The list resets its highlight to the first row on a query change, and
+        // may not report it (row 0 before and after), so preview it here.
+        self.highlight(0, cx);
         cx.notify();
     }
 
@@ -169,6 +186,7 @@ impl CommandPalette {
                     .clone();
                 // Memory only; Task 10 writes it to the settings file.
                 cx.global_mut::<ShellConfig>().settings.theme = def.name.clone();
+                self.settled = true;
                 set_theme(def, cx);
                 window.close_dialog(cx);
                 restore_focus(prev_focus, None, window, cx);
@@ -180,11 +198,17 @@ impl CommandPalette {
         }
     }
 
-    /// Escape: leave the palette, undoing any theme preview.
-    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mode == Mode::Themes {
+    /// Put the original theme back unless the choice was confirmed.
+    fn revert_preview(&mut self, cx: &mut App) {
+        if should_revert(self.mode, self.settled) && cx.try_global::<ShellConfig>().is_some() {
             set_theme(self.original_theme.clone(), cx);
         }
+        self.settled = true;
+    }
+
+    /// Escape: leave the palette, undoing any theme preview.
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.revert_preview(cx);
         restore_focus(self.prev_focus.clone(), None, window, cx);
     }
 }
@@ -261,5 +285,18 @@ impl Render for CommandPalette {
                 on_confirm.update(cx, |p, cx| p.confirm(ix.row, window, cx))
             })
             .on_cancel(move |window, cx| on_cancel.update(cx, |p, cx| p.cancel(window, cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::prelude::v1::test;
+
+    #[test]
+    fn only_unsettled_theme_previews_revert() {
+        assert!(should_revert(Mode::Themes, false));
+        assert!(!should_revert(Mode::Themes, true));
+        assert!(!should_revert(Mode::Commands, false));
     }
 }
