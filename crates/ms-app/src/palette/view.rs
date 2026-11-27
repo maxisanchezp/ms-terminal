@@ -1,0 +1,265 @@
+//! The palette as a gpui-kit `Command` inside a dialog (map §7).
+//!
+//! gpui-kit's own filter is substring-only, so the list is built with
+//! `filterable(false)`: on every query change we re-rank with `fuzzy::rank`
+//! and rebuild the items. Row `n` of the list is `ranked[n]` of `items`.
+
+use std::cell::Cell;
+
+use gpui_kit::component::command::{Command, CommandItem, CommandState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
+use gpui_kit::*;
+use ms_theme::ThemeDef;
+
+use super::fuzzy::rank;
+use crate::app_config::ShellConfig;
+use crate::input_router::TerminalRegistry;
+use crate::theme_apply::apply_theme;
+
+/// The command that opens this palette; listing it would be pointless.
+const TOGGLE_ID: &str = "command_palette::Toggle";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Commands,
+    Themes,
+}
+
+/// One list row: what is searched and shown, and what confirming it does.
+struct Row {
+    title: String,
+    /// Command id, or the theme name in theme mode.
+    id: String,
+    /// Display form of the first keystroke bound to it.
+    hint: Option<String>,
+}
+
+pub struct CommandPalette {
+    state: Entity<CommandState>,
+    mode: Mode,
+    rows: Vec<Row>,
+    /// `(title, id)` of every row, the shape `rank` takes.
+    haystack: Vec<(String, String)>,
+    /// Indices into `rows`, best match first.
+    ranked: Vec<usize>,
+    /// Focus before the dialog took it; restored when the palette closes.
+    prev_focus: Option<FocusHandle>,
+    /// Theme to go back to when the theme picker is dismissed.
+    original_theme: ThemeDef,
+}
+
+/// Open the palette as a dialog. Call before the dialog takes focus: the
+/// focused element decides the context stack used to look up shortcuts.
+pub fn open(mode: Mode, window: &mut Window, cx: &mut App) {
+    let in_terminal = TerminalRegistry::focused(window, cx).is_some();
+    let prev_focus = window.focused(cx);
+    let state = cx.new(|cx| CommandState::new(window, cx));
+    let model = CommandPalette::new(mode, in_terminal, prev_focus, state.clone(), cx);
+    let palette = cx.new(|_| model);
+    let initial_focus = Cell::new(true);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if initial_focus.replace(false) {
+            let state = state.clone();
+            state.update(cx, |state, cx| state.focus(window, cx));
+        }
+        dialog
+            .w(px(560.))
+            .margin_top(px(80.))
+            .close_button(false)
+            // A backdrop click would dismiss without reverting a theme preview.
+            .overlay_closable(mode == Mode::Commands)
+            .child(palette.clone())
+    });
+}
+
+impl CommandPalette {
+    fn new(
+        mode: Mode,
+        in_terminal: bool,
+        prev_focus: Option<FocusHandle>,
+        state: Entity<CommandState>,
+        cx: &App,
+    ) -> Self {
+        let config = cx.global::<ShellConfig>();
+        let rows: Vec<Row> = match mode {
+            Mode::Commands => {
+                let stack: &[&str] = if in_terminal {
+                    &["Workspace", "Terminal"]
+                } else {
+                    &["Workspace"]
+                };
+                config
+                    .registry
+                    .all()
+                    .filter(|c| c.id != TOGGLE_ID)
+                    .map(|c| Row {
+                        title: c.title.to_string(),
+                        id: c.id.to_string(),
+                        hint: config
+                            .keymap
+                            .keystrokes_for(c.id, stack)
+                            .first()
+                            .map(crate::keys::display_keystroke),
+                    })
+                    .collect()
+            }
+            Mode::Themes => config
+                .themes
+                .names()
+                .into_iter()
+                .map(|name| Row {
+                    title: name.clone(),
+                    id: name,
+                    hint: None,
+                })
+                .collect(),
+        };
+        let haystack: Vec<(String, String)> = rows
+            .iter()
+            .map(|r| (r.title.clone(), r.id.clone()))
+            .collect();
+        let ranked = rank("", &haystack);
+        Self {
+            state,
+            mode,
+            rows,
+            haystack,
+            ranked,
+            prev_focus,
+            original_theme: config.theme.clone(),
+        }
+    }
+
+    fn row_at(&self, position: usize) -> Option<&Row> {
+        self.rows.get(*self.ranked.get(position)?)
+    }
+
+    fn set_query(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.ranked = rank(query, &self.haystack);
+        cx.notify();
+    }
+
+    /// Theme mode: the highlight moved; show that theme live.
+    fn highlight(&mut self, position: usize, cx: &mut Context<Self>) {
+        if self.mode != Mode::Themes {
+            return;
+        }
+        if let Some(def) = self.row_at(position).map(|r| {
+            cx.global::<ShellConfig>()
+                .themes
+                .get_or_default(&r.id)
+                .clone()
+        }) {
+            set_theme(def, cx);
+        }
+    }
+
+    fn confirm(&mut self, position: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.row_at(position).map(|r| r.id.clone()) else {
+            return;
+        };
+        let prev_focus = self.prev_focus.clone();
+        match self.mode {
+            Mode::Themes => {
+                let def = cx
+                    .global::<ShellConfig>()
+                    .themes
+                    .get_or_default(&id)
+                    .clone();
+                // Memory only; Task 10 writes it to the settings file.
+                cx.global_mut::<ShellConfig>().settings.theme = def.name.clone();
+                set_theme(def, cx);
+                window.close_dialog(cx);
+                restore_focus(prev_focus, None, window, cx);
+            }
+            Mode::Commands => {
+                window.close_dialog(cx);
+                restore_focus(prev_focus, Some(id), window, cx);
+            }
+        }
+    }
+
+    /// Escape: leave the palette, undoing any theme preview.
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == Mode::Themes {
+            set_theme(self.original_theme.clone(), cx);
+        }
+        restore_focus(self.prev_focus.clone(), None, window, cx);
+    }
+}
+
+/// Apply `def` to the whole app and make terminals repaint with it.
+fn set_theme(def: ThemeDef, cx: &mut App) {
+    let settings = cx.global::<ShellConfig>().settings.clone();
+    apply_theme(&def, &settings, cx);
+    cx.global_mut::<ShellConfig>().theme = def;
+    TerminalRegistry::notify_all(cx);
+}
+
+/// Give focus back to the element that had it, then run `command` there.
+/// Deferred so it lands after the dialog's own focus handling.
+fn restore_focus(
+    prev: Option<FocusHandle>,
+    command: Option<String>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.defer(cx, move |window, cx| {
+        if let Some(handle) = &prev {
+            window.focus(handle, cx);
+        }
+        let Some(id) = command else { return };
+        match cx.build_action(&id, None) {
+            Ok(action) => window.dispatch_action(action, cx),
+            Err(_) => {
+                window.push_notification(Notification::error(format!("Unknown command: {id}")), cx)
+            }
+        }
+    });
+}
+
+impl Render for CommandPalette {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let items = self
+            .ranked
+            .iter()
+            .filter_map(|&i| self.rows.get(i))
+            .map(|row| {
+                let (title, hint) = (row.title.clone(), row.hint.clone());
+                CommandItem::new().label(title.clone()).child(move |_, cx| {
+                    div()
+                        .flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(title.clone())
+                        .children(hint.clone().map(|h| {
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(h)
+                        }))
+                })
+            });
+        let this = cx.entity();
+        let (on_query, on_select, on_confirm, on_cancel) =
+            (this.clone(), this.clone(), this.clone(), this);
+        Command::new(&self.state)
+            .filterable(false)
+            .bordered(false)
+            .w_full()
+            .placeholder(match self.mode {
+                Mode::Commands => "Type a command...",
+                Mode::Themes => "Select a theme...",
+            })
+            .items(items)
+            .on_query(move |query, _, cx| on_query.update(cx, |p, cx| p.set_query(query, cx)))
+            .on_select(move |ix, _, cx| on_select.update(cx, |p, cx| p.highlight(ix.row, cx)))
+            .on_confirm(move |ix, window, cx| {
+                on_confirm.update(cx, |p, cx| p.confirm(ix.row, window, cx))
+            })
+            .on_cancel(move |window, cx| on_cancel.update(cx, |p, cx| p.cancel(window, cx)))
+    }
+}

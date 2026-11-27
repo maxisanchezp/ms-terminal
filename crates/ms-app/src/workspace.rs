@@ -14,12 +14,13 @@ use std::sync::Arc;
 use gpui_kit::base::Placement;
 use gpui_kit::base::dock::{DockPlacement, InsertTarget, NodeId, PaneRef, PanelId};
 use gpui_kit::component::dock::{DockArea, DockLayout, DockSkin, PanelHandle};
-use gpui_kit::component::{ActiveTheme as _, TitleBar};
+use gpui_kit::component::{ActiveTheme as _, TitleBar, WindowExt as _};
 use gpui_kit::*;
 
 use crate::actions::workspace as act;
 use crate::app_config::ShellConfig;
 use crate::input_router::TerminalRegistry;
+use crate::palette::{self, Mode};
 use crate::terminal::{TerminalView, TerminalViewEvent};
 use crate::workspace_model::{Dir, PaneRect, neighbour, next_index, zoomed};
 
@@ -407,6 +408,18 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .bg(cx.theme().background)
+            .on_action(
+                cx.listener(|_, _: &crate::actions::command_palette::Toggle, w, cx| {
+                    if w.has_active_dialog(cx) {
+                        w.close_dialog(cx);
+                    } else {
+                        palette::open(Mode::Commands, w, cx);
+                    }
+                }),
+            )
+            .on_action(cx.listener(|_, _: &crate::actions::theme::Select, w, cx| {
+                palette::open(Mode::Themes, w, cx)
+            }))
             .on_action(cx.listener(|this, _: &act::NewTerminal, w, cx| this.new_terminal(w, cx)))
             .on_action(cx.listener(|this, _: &act::CloseTab, w, cx| this.close_tab(w, cx)))
             .on_action(

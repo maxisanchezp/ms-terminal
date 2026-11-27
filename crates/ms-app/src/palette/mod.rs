@@ -1,0 +1,6 @@
+//! The command palette (Ctrl+Shift+P) and its theme-picker sub-mode.
+
+mod fuzzy;
+mod view;
+
+pub use view::{Mode, open};

@@ -3,14 +3,15 @@
 use gpui_kit::Global;
 use ms_config::Settings;
 use ms_keymap::{CommandRegistry, Keymap};
-use ms_theme::ThemeDef;
+use ms_theme::{ThemeDef, ThemeSet};
 
 /// The active settings, theme and keymap. Task 10 adds hot reload.
 pub struct ShellConfig {
     pub settings: Settings,
     pub theme: ThemeDef,
+    /// Bundled and user themes, for the theme picker.
+    pub themes: ThemeSet,
     pub keymap: Keymap,
-    #[allow(dead_code)] // listed by the command palette in Task 9
     pub registry: CommandRegistry,
 }
 

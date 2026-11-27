@@ -23,6 +23,33 @@ pub fn is_text_input(k: &gpui_kit::Keystroke) -> bool {
     k.key_char.is_some() && k.modifiers.is_subset_of(&gpui_kit::Modifiers::shift())
 }
 
+/// A keystroke as shown in the palette, e.g. `Ctrl+Shift+P`, `Alt+PageUp`.
+pub fn display_keystroke(k: &ms_keymap::Keystroke) -> String {
+    let key = match k.key.as_str() {
+        "pageup" => "PageUp".to_string(),
+        "pagedown" => "PageDown".to_string(),
+        name => {
+            let mut chars = name.chars();
+            chars
+                .next()
+                .map(|c| c.to_uppercase().chain(chars).collect())
+                .unwrap_or_default()
+        }
+    };
+    [
+        (k.ctrl, "Ctrl"),
+        (k.alt, "Alt"),
+        (k.shift, "Shift"),
+        (k.super_key, "Super"),
+    ]
+    .into_iter()
+    .filter(|(on, _)| *on)
+    .map(|(_, name)| name.to_string())
+    .chain(std::iter::once(key))
+    .collect::<Vec<_>>()
+    .join("+")
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -106,5 +133,24 @@ pub mod tests {
         assert!(!is_text_input(&gk("", "tab", None)));
         assert!(!is_text_input(&gk("", "enter", None)));
         assert!(!is_text_input(&gk("", "dead_acute", None)));
+    }
+
+    #[test]
+    fn display_shows_modifiers_in_order_and_capitalised_key() {
+        let d = |s: &str| display_keystroke(&s.parse().unwrap());
+        assert_eq!(d("ctrl-shift-p"), "Ctrl+Shift+P");
+        assert_eq!(d("ctrl-alt-super-k"), "Ctrl+Alt+Super+K");
+        assert_eq!(d("alt-shift-x"), "Alt+Shift+X");
+    }
+
+    #[test]
+    fn display_prettifies_named_and_symbol_keys() {
+        let d = |s: &str| display_keystroke(&s.parse().unwrap());
+        assert_eq!(d("alt-pageup"), "Alt+PageUp");
+        assert_eq!(d("pagedown"), "PageDown");
+        assert_eq!(d("ctrl-f5"), "Ctrl+F5");
+        assert_eq!(d("escape"), "Escape");
+        assert_eq!(d("ctrl-="), "Ctrl+=");
+        assert_eq!(d("ctrl-0"), "Ctrl+0");
     }
 }
