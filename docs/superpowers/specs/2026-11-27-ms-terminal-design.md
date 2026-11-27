@@ -121,7 +121,7 @@ Terminal engine: libghostty was considered and deferred (early, Zig, unstable AP
 
 ### 7.4 Themes
 
-- Ship a handful of polished themes (at least one dark and one light) covering UI, editor syntax and the 16-colour terminal palette.
+- **Dark only (author's decision, 2026-11-27).** Ship a handful of polished *dark* themes covering UI chrome, editor syntax and the 16-colour terminal palette; no bundled light theme. The default theme (`ms-dark`) applies to the whole window, including gpui-kit components (whose own default is light and must be overridden at startup). Users may still add their own theme files.
 - Theme files live in `~/.config/ms-terminal/themes/`; switching is instant via the command palette.
 - Theme format follows gpui-kit's theme schema, extended with terminal palette colours.
 
