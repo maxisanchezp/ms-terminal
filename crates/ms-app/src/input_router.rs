@@ -10,7 +10,7 @@ use gpui_kit::*;
 use ms_keymap::Keymap;
 use ms_term_core::{TermMode, encode_key};
 
-use crate::app_config::ShellConfig;
+use crate::app_state::AppState;
 use crate::keys::{is_text_input, to_ms_keystroke};
 use crate::terminal::TerminalView;
 
@@ -165,7 +165,7 @@ fn on_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
         (view.handle().with_core(|c| c.mode()), view.is_composing())
     });
     let route = route(
-        &cx.global::<ShellConfig>().keymap,
+        cx.global::<AppState>().keymap.get(),
         &event.keystroke,
         &event.context_stack,
         mode,

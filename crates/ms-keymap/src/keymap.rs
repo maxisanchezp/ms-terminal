@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 
 use crate::Keystroke;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Block {
     context: Option<String>,
     bindings: Vec<(Keystroke, Option<String>)>,
@@ -53,7 +53,7 @@ impl std::error::Error for KeymapError {}
 
 /// Layered, context-aware keymap. Blocks are stored in precedence order
 /// (earlier = lower precedence): defaults first, then user blocks.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Keymap {
     blocks: Vec<Block>,
 }

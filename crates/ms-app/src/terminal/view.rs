@@ -18,7 +18,7 @@ use ms_term_core::{
 use super::element::TerminalElement;
 use super::pointer::{cell_at, is_openable_url, selection_kind, take_wheel_lines};
 use crate::actions::terminal as term_actions;
-use crate::app_config::ShellConfig;
+use crate::app_state::AppState;
 use crate::input_router::TerminalRegistry;
 use crate::metrics::{CellMetrics, measure_cell, resolve_mono_family};
 
@@ -87,7 +87,7 @@ impl Focusable for TerminalView {
 
 impl TerminalView {
     pub fn new(cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let scrollback = cx.global::<ShellConfig>().settings.scrollback_lines;
+        let scrollback = cx.global::<AppState>().settings.get().scrollback_lines;
         let (tx, rx) = smol::channel::bounded::<()>(1);
         let wake = move || {
             // Full means a wakeup is already pending; Closed means the view is gone.
@@ -340,7 +340,7 @@ impl TerminalView {
     }
 
     fn hyperlink_at(&self, at: GridPoint, cx: &App) -> Option<String> {
-        let palette = cx.global::<ShellConfig>().theme.terminal.clone();
+        let palette = cx.global::<AppState>().theme.terminal.clone();
         let snapshot = self.handle.with_core(|c| c.snapshot(&palette));
         snapshot
             .cells
@@ -550,12 +550,12 @@ impl gpui_kit::component::dock::Panel for TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (palette, selection, family, size) = {
-            let config = cx.global::<ShellConfig>();
+            let config = cx.global::<AppState>();
             (
                 config.theme.terminal.clone(),
                 config.theme.selection,
-                config.settings.terminal_font_family.clone(),
-                config.settings.terminal_font_size,
+                config.settings.get().terminal_font_family.clone(),
+                config.settings.get().terminal_font_size,
             )
         };
         let (family, cell) = self.font_for(&family, size, window);

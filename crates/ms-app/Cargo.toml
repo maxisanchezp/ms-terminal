@@ -13,5 +13,9 @@ ms-config = { path = "../ms-config" }
 ms-keymap = { path = "../ms-keymap" }
 ms-theme = { path = "../ms-theme" }
 ms-term-core = { path = "../ms-term-core" }
+serde_json = { version = "1", features = ["preserve_order"] }
 smol = "2"
 unicode-width = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

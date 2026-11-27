@@ -1,0 +1,410 @@
+//! Live application state: settings, keymap and themes, each with its last good
+//! value, plus the file helpers behind theme persistence and "open settings".
+
+use std::path::{Path, PathBuf};
+
+use gpui_kit::Global;
+use ms_config::{
+    ConfigError, KEYMAP_FILE, LastGood, SETTINGS_FILE, Settings, THEMES_DIR, load_settings,
+    read_config_file,
+};
+use ms_keymap::{CommandRegistry, Keymap, KeymapError};
+use ms_theme::{ThemeDef, ThemeSet, load_user_themes};
+
+/// The active settings, keymap, themes and theme. Read by the router, the
+/// palette and the terminals; updated by the config reload loop.
+pub struct AppState {
+    pub settings: LastGood<Settings>,
+    pub keymap: LastGood<Keymap>,
+    pub themes: ThemeSet,
+    pub registry: CommandRegistry,
+    /// The theme in effect (may be a palette preview, not yet confirmed).
+    pub theme: ThemeDef,
+    /// `terminal_font_size` from the settings file, for `FontReset`.
+    pub startup_font_size: f32,
+}
+
+impl Global for AppState {}
+
+/// Result of one reload: whether the value changed, and notification texts.
+#[derive(Debug, Default, PartialEq)]
+pub struct Reload {
+    pub changed: bool,
+    pub notes: Vec<String>,
+}
+
+/// `"<file>: <error> — keeping previous <what>"`.
+fn keeping_previous(file: &str, error: &str, what: &str) -> String {
+    format!("{file}: {error} — keeping previous {what}")
+}
+
+/// Defaults plus the user's `keymap.json` text, if any.
+fn build_keymap(user: Option<&str>) -> Result<Keymap, KeymapError> {
+    let defaults = Keymap::defaults();
+    match user {
+        None => Ok(defaults),
+        Some(text) => Keymap::with_user_overrides(&defaults, text),
+    }
+}
+
+fn load_keymap(dir: &Path) -> Result<Keymap, String> {
+    let text = read_config_file(dir, KEYMAP_FILE).map_err(|e| e.to_string())?;
+    build_keymap(text.as_deref()).map_err(|e| e.to_string())
+}
+
+impl AppState {
+    /// Load everything from `dir` (defaults where it is missing or broken).
+    /// Also returns the notification texts for whatever failed.
+    pub fn load(dir: Option<&Path>) -> (Self, Vec<String>) {
+        let mut registry = CommandRegistry::with_builtin_commands();
+        crate::actions::register_commands(&mut registry);
+        let settings = Settings::default();
+        let theme = ThemeSet::new(Vec::new())
+            .get_or_default(&settings.theme)
+            .clone();
+        let mut state = Self {
+            startup_font_size: settings.terminal_font_size,
+            settings: LastGood::new(settings),
+            keymap: LastGood::new(Keymap::defaults()),
+            themes: ThemeSet::new(Vec::new()),
+            registry,
+            theme,
+        };
+        let Some(dir) = dir else {
+            return (state, Vec::new());
+        };
+        let mut notes = state.reload_settings(dir).notes;
+        notes.extend(state.reload_keymap(dir).notes);
+        notes.extend(state.reload_themes(dir).notes);
+        (state, notes)
+    }
+
+    /// Re-read `settings.json`. On a change the active theme and startup font
+    /// size follow it; a broken file keeps the previous settings.
+    pub fn reload_settings(&mut self, dir: &Path) -> Reload {
+        let changed = self.settings.apply(load_settings(dir));
+        let notes = self
+            .settings
+            .take_error()
+            .map(|e| keeping_previous(SETTINGS_FILE, &e, "settings"))
+            .into_iter()
+            .collect();
+        if changed {
+            let settings = self.settings.get();
+            self.theme = self.themes.get_or_default(&settings.theme).clone();
+            self.startup_font_size = settings.terminal_font_size;
+        }
+        Reload { changed, notes }
+    }
+
+    /// Re-read `keymap.json` (a missing file means the defaults). A broken file
+    /// keeps the previous keymap; actions that are not commands are warned about.
+    pub fn reload_keymap(&mut self, dir: &Path) -> Reload {
+        let changed = self.keymap.apply(load_keymap(dir));
+        let mut notes: Vec<String> = Vec::new();
+        match self.keymap.take_error() {
+            Some(e) => notes.push(keeping_previous(KEYMAP_FILE, &e, "keymap")),
+            None => {
+                let unknown = self.keymap.get().unknown_actions(&self.registry);
+                if !unknown.is_empty() {
+                    notes.push(format!(
+                        "{KEYMAP_FILE}: unknown actions: {}",
+                        unknown.join(", ")
+                    ));
+                }
+            }
+        }
+        Reload { changed, notes }
+    }
+
+    /// Rebuild the theme set from `themes/` and re-select the active theme by
+    /// name. Files that fail to load are reported in one note.
+    pub fn reload_themes(&mut self, dir: &Path) -> Reload {
+        let (user, errors) = load_user_themes(&dir.join(THEMES_DIR));
+        self.themes = ThemeSet::new(user);
+        let theme = self
+            .themes
+            .get_or_default(&self.settings.get().theme)
+            .clone();
+        let changed = theme != self.theme;
+        self.theme = theme;
+        let notes = if errors.is_empty() {
+            Vec::new()
+        } else {
+            vec![format!("{} — keeping previous themes", errors.join("; "))]
+        };
+        Reload { changed, notes }
+    }
+
+    /// Change the theme name in memory (the file is written separately).
+    pub fn set_theme_name(&mut self, name: &str) {
+        let mut next = self.settings.get().clone();
+        next.theme = name.to_string();
+        self.settings.apply(Ok::<_, String>(next));
+    }
+
+    /// Change the terminal font size in memory (zoom).
+    pub fn set_terminal_font_size(&mut self, size: f32) {
+        let mut next = self.settings.get().clone();
+        next.terminal_font_size = size;
+        self.settings.apply(Ok::<_, String>(next));
+    }
+}
+
+/// Set only `"theme"` in `dir/settings.json`, keeping every other key and the
+/// key order. Creates the file if missing; refuses to touch invalid JSON.
+/// Writes a temp file and renames it over the target.
+pub fn write_setting_theme(dir: &Path, name: &str) -> Result<(), ConfigError> {
+    let path = dir.join(SETTINGS_FILE);
+    let io = |e: std::io::Error| ConfigError::Io(format!("{}: {e}", path.display()));
+    let mut value = match read_config_file(dir, SETTINGS_FILE)? {
+        Some(text) if !text.trim().is_empty() => {
+            serde_json::from_str(&text).map_err(|e| ConfigError::Json(e.to_string()))?
+        }
+        _ => serde_json::Value::Object(Default::default()),
+    };
+    let serde_json::Value::Object(map) = &mut value else {
+        return Err(ConfigError::Invalid(
+            "settings.json must be a JSON object".into(),
+        ));
+    };
+    map.insert("theme".into(), name.into());
+    let text =
+        serde_json::to_string_pretty(&value).map_err(|e| ConfigError::Json(e.to_string()))?;
+    std::fs::create_dir_all(dir).map_err(io)?;
+    let tmp = dir.join(format!("{SETTINGS_FILE}.tmp"));
+    std::fs::write(&tmp, text + "\n").map_err(io)?;
+    std::fs::rename(&tmp, &path).map_err(io)
+}
+
+/// Make sure `dir/name` exists, creating the directory and the file (with
+/// `empty_content`) if needed. Never overwrites. Returns the file's path.
+pub fn ensure_config_file(
+    dir: &Path,
+    name: &str,
+    empty_content: &str,
+) -> Result<PathBuf, ConfigError> {
+    let path = dir.join(name);
+    let io = |e: std::io::Error| ConfigError::Io(format!("{}: {e}", path.display()));
+    std::fs::create_dir_all(dir).map_err(io)?;
+    if !path.exists() {
+        std::fs::write(&path, empty_content).map_err(io)?;
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn ks(s: &str) -> ms_keymap::Keystroke {
+        s.parse().unwrap()
+    }
+
+    fn resolve<'a>(state: &'a AppState, key: &str) -> Option<&'a str> {
+        state.keymap.get().resolve(&ks(key), &["Workspace"])
+    }
+
+    #[test]
+    fn write_theme_preserves_other_keys() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(
+            d.path().join("settings.json"),
+            r#"{"terminal_font_size":16}"#,
+        )
+        .unwrap();
+        write_setting_theme(d.path(), "ms-midnight").unwrap();
+        let s = ms_config::load_settings(d.path()).unwrap();
+        assert_eq!(
+            (s.theme.as_str(), s.terminal_font_size),
+            ("ms-midnight", 16.0)
+        );
+    }
+
+    #[test]
+    fn write_theme_keeps_key_order() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(
+            d.path().join("settings.json"),
+            r#"{"scrollback_lines":5,"theme":"a","cursor_blink":false}"#,
+        )
+        .unwrap();
+        write_setting_theme(d.path(), "b").unwrap();
+        let text = fs::read_to_string(d.path().join("settings.json")).unwrap();
+        assert!(text.contains(r#""theme": "b""#), "{text}");
+        let at = |k: &str| text.find(k).unwrap();
+        assert!(at("scrollback_lines") < at("\"theme\"") && at("\"theme\"") < at("cursor_blink"));
+    }
+
+    #[test]
+    fn write_theme_creates_file() {
+        let d = tempfile::tempdir().unwrap();
+        write_setting_theme(d.path(), "ms-midnight").unwrap();
+        assert_eq!(
+            ms_config::load_settings(d.path()).unwrap().theme,
+            "ms-midnight"
+        );
+        assert!(!d.path().join("settings.json.tmp").exists());
+    }
+
+    #[test]
+    fn write_theme_refuses_to_clobber_invalid_json() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("settings.json"), "{").unwrap();
+        let err = write_setting_theme(d.path(), "x").unwrap_err();
+        assert!(matches!(err, ConfigError::Json(_)));
+        assert_eq!(
+            fs::read_to_string(d.path().join("settings.json")).unwrap(),
+            "{"
+        );
+    }
+
+    #[test]
+    fn write_theme_refuses_non_object() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("settings.json"), "[]").unwrap();
+        assert!(write_setting_theme(d.path(), "x").is_err());
+        assert_eq!(
+            fs::read_to_string(d.path().join("settings.json")).unwrap(),
+            "[]"
+        );
+    }
+
+    #[test]
+    fn ensure_config_file_creates_dir_and_file_but_never_overwrites() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("nested");
+        let path = ensure_config_file(&dir, "keymap.json", "[]").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[]");
+        fs::write(&path, "[1]").unwrap();
+        ensure_config_file(&dir, "keymap.json", "[]").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[1]");
+    }
+
+    #[test]
+    fn load_from_empty_dir_gives_defaults_without_notes() {
+        let d = tempfile::tempdir().unwrap();
+        let (state, notes) = AppState::load(Some(d.path()));
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(state.settings.get(), &Settings::default());
+        assert_eq!(
+            resolve(&state, "ctrl-shift-p"),
+            Some("command_palette::Toggle")
+        );
+    }
+
+    #[test]
+    fn keymap_edit_applies_and_broken_edit_keeps_previous() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut state, _) = AppState::load(Some(d.path()));
+        fs::write(
+            d.path().join("keymap.json"),
+            r#"[{"bindings":{"ctrl-shift-k":"command_palette::Toggle"}}]"#,
+        )
+        .unwrap();
+        let r = state.reload_keymap(d.path());
+        assert!(r.changed && r.notes.is_empty());
+        assert_eq!(
+            resolve(&state, "ctrl-shift-k"),
+            Some("command_palette::Toggle")
+        );
+
+        fs::write(d.path().join("keymap.json"), "{ not json").unwrap();
+        let r = state.reload_keymap(d.path());
+        assert!(!r.changed);
+        assert_eq!(r.notes.len(), 1);
+        assert!(r.notes[0].starts_with("keymap.json: "), "{}", r.notes[0]);
+        assert!(
+            r.notes[0].ends_with(" — keeping previous keymap"),
+            "{}",
+            r.notes[0]
+        );
+        assert_eq!(
+            resolve(&state, "ctrl-shift-k"),
+            Some("command_palette::Toggle")
+        );
+    }
+
+    #[test]
+    fn deleted_keymap_file_goes_back_to_defaults() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(
+            d.path().join("keymap.json"),
+            r#"[{"bindings":{"ctrl-shift-k":"command_palette::Toggle"}}]"#,
+        )
+        .unwrap();
+        let (mut state, _) = AppState::load(Some(d.path()));
+        fs::remove_file(d.path().join("keymap.json")).unwrap();
+        assert!(state.reload_keymap(d.path()).changed);
+        assert_eq!(resolve(&state, "ctrl-shift-k"), None);
+    }
+
+    #[test]
+    fn unknown_actions_are_listed_in_one_note() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(
+            d.path().join("keymap.json"),
+            r#"[{"bindings":{"ctrl-1":"nope::One","ctrl-2":"nope::Two"}}]"#,
+        )
+        .unwrap();
+        let (_, notes) = AppState::load(Some(d.path()));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("nope::One") && notes[0].contains("nope::Two"));
+    }
+
+    #[test]
+    fn settings_edit_changes_theme_and_font_and_broken_edit_keeps_them() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut state, _) = AppState::load(Some(d.path()));
+        fs::write(
+            d.path().join("settings.json"),
+            r#"{"theme":"ms-midnight","terminal_font_size":20}"#,
+        )
+        .unwrap();
+        let r = state.reload_settings(d.path());
+        assert!(r.changed && r.notes.is_empty());
+        assert_eq!(state.theme.name, "ms-midnight");
+        assert_eq!(state.startup_font_size, 20.0);
+
+        fs::write(d.path().join("settings.json"), "{").unwrap();
+        let r = state.reload_settings(d.path());
+        assert!(!r.changed);
+        assert!(r.notes[0].starts_with("settings.json: "), "{}", r.notes[0]);
+        assert!(r.notes[0].ends_with(" — keeping previous settings"));
+        assert_eq!(state.settings.get().terminal_font_size, 20.0);
+        assert_eq!(state.theme.name, "ms-midnight");
+    }
+
+    #[test]
+    fn reloading_identical_settings_reports_no_change() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut state, _) = AppState::load(Some(d.path()));
+        write_setting_theme(d.path(), "ms-midnight").unwrap();
+        state.set_theme_name("ms-midnight");
+        assert!(!state.reload_settings(d.path()).changed);
+    }
+
+    #[test]
+    fn themes_reload_adds_user_theme_and_reports_bad_files_once() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut state, _) = AppState::load(Some(d.path()));
+        let themes = d.path().join("themes");
+        fs::create_dir(&themes).unwrap();
+        let dark = ms_theme::bundled_themes().remove(0);
+        assert_eq!(dark.name, "ms-dark");
+        fs::write(
+            themes.join("copy.json"),
+            include_str!("../../ms-theme/themes/ms-dark.json")
+                .replace("\"ms-dark\"", "\"my-copy\""),
+        )
+        .unwrap();
+        fs::write(themes.join("a.json"), "{").unwrap();
+        fs::write(themes.join("b.json"), "[]").unwrap();
+        let r = state.reload_themes(d.path());
+        assert!(state.themes.names().contains(&"my-copy".to_string()));
+        assert_eq!(r.notes.len(), 1, "{:?}", r.notes);
+        assert!(r.notes[0].contains("a.json") && r.notes[0].contains("b.json"));
+        assert!(r.notes[0].ends_with(" — keeping previous themes"));
+    }
+}
