@@ -116,7 +116,11 @@ pub fn encode_paste(text: &str, mode: TermMode) -> Vec<u8> {
     const END: &str = "\x1b[201~";
     if mode.contains(TermMode::BRACKETED_PASTE) {
         let mut out = b"\x1b[200~".to_vec();
-        out.extend(text.replace(END, "").into_bytes());
+        let mut clean = text.to_owned();
+        while clean.contains(END) {
+            clean = clean.replace(END, "");
+        }
+        out.extend(clean.into_bytes());
         out.extend(END.as_bytes());
         out
     } else {
@@ -255,6 +259,13 @@ mod tests {
             encode_paste("a\x1b[201~b", TermMode::BRACKETED_PASTE),
             b"\x1b[200~ab\x1b[201~".to_vec()
         );
+    }
+    #[test]
+    fn bracketed_paste_nested_end_marker_is_removed() {
+        let out = encode_paste("x\x1b[20\x1b[201~1~y", TermMode::BRACKETED_PASTE);
+        assert_eq!(out, b"\x1b[200~xy\x1b[201~".to_vec());
+        let body = &out[6..out.len() - 6];
+        assert!(!body.windows(6).any(|w| w == b"\x1b[201~"));
     }
     #[test]
     fn plain_paste_converts_newlines() {
