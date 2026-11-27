@@ -1,6 +1,7 @@
 //! The terminal view: owns the PTY handle and drives repaints.
 
 use std::cell::Cell;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -8,10 +9,12 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::*;
-use ms_term_core::{GridSize, SpawnOptions, TermEvent, TerminalHandle};
+use ms_term_core::{GridSize, SpawnOptions, TermEvent, TerminalHandle, encode_paste};
 
 use super::element::TerminalElement;
+use crate::actions::terminal as term_actions;
 use crate::app_config::ShellConfig;
+use crate::input_router::TerminalRegistry;
 use crate::metrics::{CellMetrics, measure_cell, resolve_mono_family};
 
 /// Minimum gap between repaints caused by PTY output.
@@ -38,6 +41,10 @@ pub struct TerminalView {
     sync_timer: Option<Task<()>>,
     font_cache: Option<FontCache>,
     last_size: Rc<Cell<Option<GridSize>>>,
+    /// IME composition text (preedit), drawn underlined at the cursor.
+    preedit: Option<String>,
+    /// Cursor `(row, col)` as last painted; positions the IME popup.
+    cursor_cell: Rc<Cell<(u16, u16)>>,
     _wakeups: Task<()>,
 }
 
@@ -86,6 +93,8 @@ impl TerminalView {
             }
         });
 
+        TerminalRegistry::register(cx.weak_entity(), cx);
+
         Self {
             handle: Arc::new(handle),
             focus: cx.focus_handle(),
@@ -94,13 +103,23 @@ impl TerminalView {
             sync_timer: None,
             font_cache: None,
             last_size: Rc::default(),
+            preedit: None,
+            cursor_cell: Rc::default(),
             _wakeups: wakeups,
         }
     }
 
-    #[allow(dead_code)] // used by input handling in Task 7
     pub fn handle(&self) -> &TerminalHandle {
         &self.handle
+    }
+
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+
+    /// True while IME preedit text is shown.
+    pub fn is_composing(&self) -> bool {
+        self.preedit.is_some()
     }
 
     /// The OSC title if set, else "shell".
@@ -114,6 +133,13 @@ impl TerminalView {
     }
 
     fn on_wakeup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drain_events(window, cx);
+        self.schedule_sync_flush(window, cx);
+        cx.notify();
+    }
+
+    /// Handle every queued core event (title, clipboard, child exit, ...).
+    fn drain_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for event in self.handle.poll_events() {
             match event {
                 TermEvent::Title(t) => self.set_title(Some(t.into()), window, cx),
@@ -131,8 +157,6 @@ impl TerminalView {
                 | TermEvent::Wakeup => {}
             }
         }
-        self.schedule_sync_flush(cx);
-        cx.notify();
     }
 
     fn set_title(
@@ -149,21 +173,43 @@ impl TerminalView {
     }
 
     /// Arm a timer for the pending synchronized-output deadline, replacing any older one.
-    fn schedule_sync_flush(&mut self, cx: &mut Context<Self>) {
+    fn schedule_sync_flush(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(deadline) = self.handle.with_core(|c| c.sync_deadline()) else {
             self.sync_timer = None;
             return;
         };
         let wait = deadline.saturating_duration_since(Instant::now());
-        self.sync_timer = Some(cx.spawn(async move |this, cx| {
+        self.sync_timer = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(wait).await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 if this.handle.flush_sync_if_due(Instant::now()) {
+                    // Events flushed output produced (title, clipboard, exit)
+                    // must not wait for the next PTY wakeup.
+                    this.drain_events(window, cx);
                     cx.notify();
                 }
-                this.schedule_sync_flush(cx);
+                this.schedule_sync_flush(window, cx);
             });
         }));
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.handle.with_core(|c| c.selection_text()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        let mode = self.handle.with_core(|c| c.mode());
+        self.handle.write(encode_paste(&text, mode));
+    }
+
+    fn clear_scrollback(&mut self, cx: &mut Context<Self>) {
+        self.handle.with_core(|c| c.clear_scrollback());
+        cx.notify();
     }
 
     /// Resolve the font once per `(family, size)` and reuse it.
@@ -231,6 +277,11 @@ impl Render for TerminalView {
             .id("terminal")
             .key_context("Terminal")
             .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &term_actions::Copy, _, cx| this.copy(cx)))
+            .on_action(cx.listener(|this, _: &term_actions::Paste, _, cx| this.paste(cx)))
+            .on_action(
+                cx.listener(|this, _: &term_actions::Clear, _, cx| this.clear_scrollback(cx)),
+            )
             .size_full()
             .bg(background)
             .child(TerminalElement {
@@ -242,6 +293,107 @@ impl Render for TerminalView {
                 cell,
                 focused: self.focus.is_focused(window),
                 last_size: self.last_size.clone(),
+                focus: self.focus.clone(),
+                view: cx.entity(),
+                preedit: self.preedit.clone().map(Into::into),
+                cursor_cell: self.cursor_cell.clone(),
             })
+    }
+}
+
+/// IME integration (map section 5.3). Plain typed text, shifted text and
+/// dead-key/compose results arrive through `replace_text_in_range`; the router
+/// never encodes them, so each reaches the PTY once. A terminal has no text
+/// model, so the document-query methods answer "empty".
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        _range: Range<usize>,
+        _adjusted: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: 0..0,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.preedit.as_ref().map(|p| 0..p.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.preedit.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preedit.take().is_some() {
+            cx.notify();
+        }
+        if !text.is_empty() {
+            self.handle.write(text.as_bytes().to_vec());
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preedit = (!new_text.is_empty()).then(|| new_text.to_string());
+        cx.notify();
+    }
+
+    /// The cursor cell, so the IME popup sits at the cursor.
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let cell = self.font_cache.as_ref()?.cell;
+        let (row, col) = self.cursor_cell.get();
+        Some(Bounds::new(
+            point(
+                element_bounds.origin.x + cell.width * f32::from(col),
+                element_bounds.origin.y + cell.height * f32::from(row),
+            ),
+            size(cell.width, cell.height),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
     }
 }

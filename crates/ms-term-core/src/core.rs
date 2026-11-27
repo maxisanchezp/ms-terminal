@@ -8,7 +8,9 @@ use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, StdSyncHandler};
+use alacritty_terminal::vte::ansi::{
+    ClearMode, Color, Handler, NamedColor, Processor, StdSyncHandler,
+};
 
 use crate::osc7::Osc7Scanner;
 use crate::palette::{Palette, Rgb8};
@@ -186,6 +188,11 @@ impl TerminalCore {
         *self.term.mode()
     }
 
+    /// Drop all scrollback history, keeping the visible screen (`CSI 3 J`).
+    pub fn clear_scrollback(&mut self) {
+        self.term.clear_screen(ClearMode::Saved);
+    }
+
     pub fn scroll_display(&mut self, delta_lines: i32) {
         self.term.scroll_display(Scroll::Delta(delta_lines));
     }
@@ -282,6 +289,23 @@ mod tests {
     }
     fn dark() -> Palette {
         Palette::default_dark()
+    }
+
+    #[test]
+    fn clear_scrollback_drops_history_but_keeps_screen() {
+        let mut t = core();
+        for i in 0..30 {
+            t.feed(format!("line{i}\r\n").as_bytes());
+        }
+        t.scroll_display(1000);
+        assert!(t.snapshot(&dark()).display_offset > 0, "history exists");
+        t.scroll_display(-1000);
+        let before = t.snapshot(&dark()).row_text(0);
+        t.clear_scrollback();
+        t.scroll_display(1000);
+        let after = t.snapshot(&dark());
+        assert_eq!(after.display_offset, 0, "no history left to scroll into");
+        assert_eq!(after.row_text(0), before, "visible screen is untouched");
     }
 
     #[test]

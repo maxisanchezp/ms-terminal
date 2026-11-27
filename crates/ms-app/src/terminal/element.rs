@@ -8,6 +8,7 @@ use gpui_kit::*;
 use ms_term_core::{GridSize, Palette, Rgb8, ScreenSnapshot, TerminalHandle};
 
 use super::runs::{StyleRun, row_runs, run_end_col, run_segments};
+use super::view::TerminalView;
 use crate::metrics::{CellMetrics, grid_for};
 
 fn hsla(c: Rgb8) -> Hsla {
@@ -25,6 +26,13 @@ pub struct TerminalElement {
     pub focused: bool,
     /// Last size sent to the PTY; shared with the view so resizes dedupe.
     pub last_size: Rc<Cell<Option<GridSize>>>,
+    /// Registers the IME input handler while this handle is focused.
+    pub focus: FocusHandle,
+    pub view: Entity<TerminalView>,
+    /// Composition text to draw underlined at the cursor.
+    pub preedit: Option<SharedString>,
+    /// Receives the painted cursor `(row, col)` for IME popup placement.
+    pub cursor_cell: Rc<Cell<(u16, u16)>>,
 }
 
 pub struct Prepaint {
@@ -154,6 +162,11 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        window.handle_input(
+            &self.focus,
+            ElementInputHandler::new(bounds, self.view.clone()),
+            cx,
+        );
         let (cw, ch) = (self.cell.width, self.cell.height);
         let default_bg = self.palette.background;
         let baseline = (ch - prepaint.ascent - prepaint.descent) / 2. + prepaint.ascent;
@@ -209,6 +222,7 @@ impl Element for TerminalElement {
         }
 
         let cursor = &prepaint.snapshot.cursor;
+        self.cursor_cell.set((cursor.row, cursor.col));
         if cursor.visible
             && prepaint
                 .snapshot
@@ -241,6 +255,22 @@ impl Element for TerminalElement {
             } else {
                 window.paint_quad(outline(rect, color, BorderStyle::default()));
             }
+        }
+
+        if let Some(text) = self.preedit.as_ref().filter(|_| self.focused) {
+            let origin = cell_origin(usize::from(cursor.row), cursor.col);
+            let cells = unicode_width::UnicodeWidthStr::width(text.as_ref()).max(1);
+            let width = cw * cells as f32;
+            window.paint_quad(fill(Bounds::new(origin, size(width, ch)), hsla(default_bg)));
+            let fg = hsla(self.palette.foreground);
+            self.paint_text(text, origin, fg, false, false, None, window, cx);
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(origin.x, origin.y + baseline + px(1.)),
+                    size(width, px(1.)),
+                ),
+                fg,
+            ));
         }
     }
 }

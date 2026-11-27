@@ -1,13 +1,17 @@
-#[allow(dead_code)] // consumed by the terminal view in Task 6
+mod actions;
 mod app_config;
+mod input_router;
+mod keys;
 mod metrics;
 mod terminal;
 mod theme_apply;
 
-use app_config::ShellConfig;
+use app_config::{ShellConfig, keymap_from_user_text};
 use gpui_kit::component::{ActiveTheme as _, TitleBar};
 use gpui_kit::*;
-use ms_config::{Settings, THEMES_DIR, config_dir, load_settings};
+use input_router::InputRouter;
+use ms_config::{KEYMAP_FILE, Settings, THEMES_DIR, config_dir, load_settings, read_config_file};
+use ms_keymap::CommandRegistry;
 use ms_theme::{ThemeSet, load_user_themes};
 use terminal::TerminalView;
 
@@ -19,6 +23,7 @@ struct RootView {
 impl Render for RootView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .key_context("Workspace")
             .size_full()
             .flex()
             .flex_col()
@@ -48,13 +53,41 @@ fn main() {
         eprintln!("ms-terminal: settings error (using defaults): {e}");
     }
 
+    let user_keymap = dir
+        .as_ref()
+        .and_then(|d| match read_config_file(d, KEYMAP_FILE) {
+            Ok(text) => text,
+            Err(e) => {
+                eprintln!("ms-terminal: keymap error (using defaults): {e}");
+                None
+            }
+        });
+    let (keymap, keymap_error) = keymap_from_user_text(user_keymap.as_deref());
+    if let Some(e) = keymap_error {
+        eprintln!("ms-terminal: keymap error (using defaults): {e}");
+    }
+    let mut registry = CommandRegistry::with_builtin_commands();
+    actions::register_commands(&mut registry);
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.set_quit_mode(QuitMode::LastWindowClosed);
             theme_apply::apply_theme(&theme, &settings, cx);
-            cx.set_global(ShellConfig { settings, theme });
+            cx.set_global(ShellConfig {
+                settings,
+                theme,
+                keymap,
+                registry,
+            });
+            for name in actions::ALL_NAMES {
+                if cx.build_action(name, None).is_err() {
+                    eprintln!("ms-terminal: action {name} is not registered");
+                }
+            }
+            cx.on_action(|_: &actions::workspace::Quit, cx| cx.quit());
+            InputRouter::install(cx);
             let options = WindowOptions {
                 window_min_size: Some(size(px(480.), px(300.))),
                 window_decorations: Some(WindowDecorations::Client),

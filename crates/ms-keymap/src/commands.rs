@@ -45,6 +45,22 @@ impl CommandRegistry {
             ("terminal::Paste", "Paste"),
             ("workspace::OpenKeymap", "Open Keymap File"),
             ("workspace::OpenSettings", "Open Settings File"),
+            ("workspace::NewTerminal", "New Terminal"),
+            ("workspace::CloseTab", "Close Tab"),
+            ("workspace::SplitRight", "Split Right"),
+            ("workspace::SplitDown", "Split Down"),
+            ("workspace::NextTab", "Next Tab"),
+            ("workspace::PrevTab", "Previous Tab"),
+            ("workspace::FocusPaneLeft", "Focus Pane Left"),
+            ("workspace::FocusPaneRight", "Focus Pane Right"),
+            ("workspace::FocusPaneUp", "Focus Pane Up"),
+            ("workspace::FocusPaneDown", "Focus Pane Down"),
+            ("workspace::FontLarger", "Increase Font Size"),
+            ("workspace::FontSmaller", "Decrease Font Size"),
+            ("workspace::FontReset", "Reset Font Size"),
+            ("workspace::Quit", "Quit"),
+            ("theme::Select", "Select Theme"),
+            ("terminal::Clear", "Clear Scrollback"),
         ] {
             r.register(id, title);
         }
@@ -156,5 +172,86 @@ mod tests {
         let ids: Vec<_> = r.all().map(|c| c.id).collect();
         assert_eq!(ids, ["a::A", "b::B"]);
         assert_eq!(r.get("a::A").unwrap().title, "A2");
+    }
+
+    fn ks(s: &str) -> Keystroke {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn task7_default_bindings_resolve_globally() {
+        let km = Keymap::defaults();
+        for (key, action) in [
+            ("ctrl-shift-t", "workspace::NewTerminal"),
+            ("ctrl-shift-w", "workspace::CloseTab"),
+            ("ctrl-shift-d", "workspace::SplitRight"),
+            ("ctrl-shift-alt-d", "workspace::SplitDown"),
+            ("ctrl-tab", "workspace::NextTab"),
+            ("ctrl-shift-tab", "workspace::PrevTab"),
+            ("ctrl-alt-left", "workspace::FocusPaneLeft"),
+            ("ctrl-alt-right", "workspace::FocusPaneRight"),
+            ("ctrl-alt-up", "workspace::FocusPaneUp"),
+            ("ctrl-alt-down", "workspace::FocusPaneDown"),
+            ("ctrl-=", "workspace::FontLarger"),
+            ("ctrl--", "workspace::FontSmaller"),
+            ("ctrl-0", "workspace::FontReset"),
+            ("ctrl-q", "workspace::Quit"),
+        ] {
+            for stack in [&["Workspace"][..], &["Workspace", "Terminal"][..]] {
+                if key == "ctrl-q" && stack.contains(&"Terminal") {
+                    continue;
+                }
+                assert_eq!(
+                    km.resolve(&ks(key), stack),
+                    Some(action),
+                    "{key} in {stack:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ctrl_q_reaches_the_program_inside_a_terminal() {
+        let km = Keymap::defaults();
+        assert_eq!(km.resolve(&ks("ctrl-q"), &["Workspace", "Terminal"]), None);
+        assert_eq!(
+            km.resolve(&ks("ctrl-q"), &["Workspace", "Editor"]),
+            Some("workspace::Quit")
+        );
+    }
+
+    #[test]
+    fn palette_only_commands_are_registered_but_unbound() {
+        let reg = CommandRegistry::with_builtin_commands();
+        assert_eq!(reg.get("theme::Select").unwrap().title, "Select Theme");
+        assert_eq!(
+            reg.get("terminal::Clear").unwrap().title,
+            "Clear Scrollback"
+        );
+        let km = Keymap::defaults();
+        assert!(
+            km.keystrokes_for("theme::Select", &["Workspace"])
+                .is_empty()
+        );
+        assert!(
+            km.keystrokes_for("terminal::Clear", &["Workspace", "Terminal"])
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn new_bound_commands_have_titles() {
+        let reg = CommandRegistry::with_builtin_commands();
+        assert_eq!(
+            reg.get("workspace::NewTerminal").unwrap().title,
+            "New Terminal"
+        );
+        assert_eq!(reg.get("workspace::CloseTab").unwrap().title, "Close Tab");
+        assert_eq!(
+            reg.get("workspace::SplitRight").unwrap().title,
+            "Split Right"
+        );
+        assert_eq!(reg.get("workspace::SplitDown").unwrap().title, "Split Down");
+        assert_eq!(reg.get("workspace::Quit").unwrap().title, "Quit");
     }
 }
