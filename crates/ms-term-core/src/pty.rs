@@ -1,0 +1,235 @@
+//! PTY session handle: spawns a shell, runs reader/writer threads feeding a `TerminalCore`.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use alacritty_terminal::event::{OnResize, WindowSize};
+use alacritty_terminal::tty::{self, Options, Pty, Shell};
+
+use crate::core::{TermEvent, TerminalCore};
+
+const EVENT_QUEUE_CAP: usize = 1024;
+const READ_CHUNK: usize = 64 * 1024;
+
+pub struct SpawnOptions {
+    pub cwd: Option<PathBuf>,
+    /// Program and args. `None` uses `$SHELL` (alacritty's default).
+    pub shell: Option<(String, Vec<String>)>,
+    pub cols: u16,
+    pub rows: u16,
+    pub scrollback: usize,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn window_size(cols: u16, rows: u16) -> WindowSize {
+    WindowSize {
+        num_lines: rows.max(1),
+        num_cols: cols.max(1),
+        cell_width: 1,
+        cell_height: 1,
+    }
+}
+
+pub struct TerminalHandle {
+    core: Arc<Mutex<TerminalCore>>,
+    pty: Arc<Mutex<Pty>>,
+    events: Arc<Mutex<VecDeque<TermEvent>>>,
+    tx: Option<Sender<Vec<u8>>>,
+    reader: Option<JoinHandle<()>>,
+    writer: Option<JoinHandle<()>>,
+}
+
+impl TerminalHandle {
+    pub fn spawn(
+        opts: SpawnOptions,
+        on_wakeup: impl Fn() + Send + Sync + 'static,
+    ) -> io::Result<TerminalHandle> {
+        let env = HashMap::from([
+            ("TERM".to_string(), "xterm-256color".to_string()),
+            ("COLORTERM".to_string(), "truecolor".to_string()),
+            ("TERM_PROGRAM".to_string(), "ms-terminal".to_string()),
+        ]);
+        let options = Options {
+            shell: opts.shell.map(|(p, a)| Shell::new(p, a)),
+            working_directory: opts.cwd,
+            drain_on_exit: false,
+            env,
+        };
+        let pty = tty::new(&options, window_size(opts.cols, opts.rows), 0)?;
+        // alacritty sets O_NONBLOCK for its poll loop; our threads use blocking I/O.
+        let master_fd = pty.file().as_raw_fd();
+        // SAFETY: fd is valid and owned by `pty`, which is alive here.
+        unsafe {
+            let flags = libc::fcntl(master_fd, libc::F_GETFL);
+            if flags < 0 || libc::fcntl(master_fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        let mut read_file = pty.file().try_clone()?;
+        let mut write_file = pty.file().try_clone()?;
+        let child_pid = pty.child().id() as libc::pid_t;
+
+        let core = Arc::new(Mutex::new(TerminalCore::new(
+            opts.cols,
+            opts.rows,
+            opts.scrollback,
+        )));
+        let pty = Arc::new(Mutex::new(pty));
+        let events: Arc<Mutex<VecDeque<TermEvent>>> = Arc::default();
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let on_wakeup = Arc::new(on_wakeup);
+
+        let writer = std::thread::Builder::new()
+            .name("pty-writer".into())
+            .spawn(move || {
+                while let Ok(bytes) = rx.recv() {
+                    if write_all_retry(&mut write_file, &bytes).is_err() {
+                        break;
+                    }
+                }
+            })?;
+
+        let reader = {
+            let core = core.clone();
+            let events = events.clone();
+            let tx = tx.clone();
+            std::thread::Builder::new()
+                .name("pty-reader".into())
+                .spawn(move || {
+                    let mut buf = vec![0u8; READ_CHUNK];
+                    loop {
+                        match read_file.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let evs = {
+                                    let mut c = lock(&core);
+                                    c.feed(&buf[..n]);
+                                    c.take_events()
+                                };
+                                for ev in evs {
+                                    match ev {
+                                        TermEvent::PtyWrite(s) => {
+                                            let _ = tx.send(s.into_bytes());
+                                        }
+                                        TermEvent::Wakeup => {}
+                                        other => push_event(&events, other),
+                                    }
+                                }
+                                on_wakeup();
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                            Err(_) => break, // EIO once the child side is gone
+                        }
+                    }
+                    push_event(&events, TermEvent::ChildExit(wait_exit_code(child_pid)));
+                    on_wakeup();
+                })?
+        };
+
+        Ok(TerminalHandle {
+            core,
+            pty,
+            events,
+            tx: Some(tx),
+            reader: Some(reader),
+            writer: Some(writer),
+        })
+    }
+
+    pub fn write(&self, bytes: Vec<u8>) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(bytes);
+        }
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) {
+        lock(&self.core).resize(cols, rows);
+        lock(&self.pty).on_resize(window_size(cols, rows));
+    }
+
+    pub fn with_core<R>(&self, f: impl FnOnce(&mut TerminalCore) -> R) -> R {
+        f(&mut lock(&self.core))
+    }
+
+    pub fn poll_events(&self) -> Vec<TermEvent> {
+        lock(&self.events).drain(..).collect()
+    }
+}
+
+impl Drop for TerminalHandle {
+    fn drop(&mut self) {
+        // Closing the channel ends the writer thread.
+        self.tx.take();
+        // Make the blocked reader return: SIGHUP the child so the master hits EIO.
+        // (Pty's own Drop also sends SIGHUP and reaps, but only once every Arc clone is gone.)
+        if let Some(reader) = self.reader.take() {
+            let pid = lock(&self.pty).child().id() as libc::pid_t;
+            // SAFETY: plain signal send; a stale pid at worst fails with ESRCH.
+            unsafe {
+                libc::kill(pid, libc::SIGHUP);
+            }
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while !reader.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if !reader.is_finished() {
+                // SAFETY: SIGKILL cannot be caught; reader then sees EIO.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+            let _ = reader.join();
+        }
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+        // `pty` field drops after this: Pty::drop sends SIGHUP and reaps the child.
+    }
+}
+
+fn push_event(q: &Mutex<VecDeque<TermEvent>>, ev: TermEvent) {
+    let mut q = lock(q);
+    if q.len() >= EVENT_QUEUE_CAP {
+        q.pop_front();
+    }
+    q.push_back(ev);
+}
+
+fn write_all_retry(f: &mut File, mut bytes: &[u8]) -> io::Result<()> {
+    while !bytes.is_empty() {
+        match f.write(bytes) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Reap the child and map its status. Retries briefly: at EOF it may not have exited yet.
+fn wait_exit_code(pid: libc::pid_t) -> Option<i32> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let mut status = 0;
+        // SAFETY: `status` is a valid out pointer.
+        let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if r == pid {
+            return libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
+        }
+        if r < 0 || Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
