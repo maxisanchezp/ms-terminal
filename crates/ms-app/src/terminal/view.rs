@@ -9,9 +9,14 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::*;
-use ms_term_core::{GridSize, SpawnOptions, TermEvent, TerminalHandle, encode_paste};
+use ms_term_core::{
+    GridPoint, GridSize, MouseAction, MouseButton as TermButton, MouseEvent as TermMouse,
+    SelectionKind, SpawnOptions, TermEvent, TerminalHandle, encode_mouse, encode_paste,
+    mouse_reporting_active, wheel_to_keys,
+};
 
 use super::element::TerminalElement;
+use super::pointer::{cell_at, is_openable_url, selection_kind, take_wheel_lines};
 use crate::actions::terminal as term_actions;
 use crate::app_config::ShellConfig;
 use crate::input_router::TerminalRegistry;
@@ -33,6 +38,17 @@ struct FontCache {
     cell: CellMetrics,
 }
 
+/// What the left (or middle) button is doing between press and release.
+#[derive(Clone, Copy, Debug)]
+enum Drag {
+    /// Sent to the program as mouse reports.
+    Report(TermButton),
+    /// A plain click: the selection starts once the pointer leaves `origin`.
+    Pending { origin: GridPoint },
+    /// Extending the selection.
+    Select,
+}
+
 pub struct TerminalView {
     handle: Arc<TerminalHandle>,
     focus: FocusHandle,
@@ -45,7 +61,19 @@ pub struct TerminalView {
     preedit: Option<String>,
     /// Cursor `(row, col)` as last painted; positions the IME popup.
     cursor_cell: Rc<Cell<(u16, u16)>>,
+    /// Where the grid was last painted, in window coordinates. Mouse events
+    /// are mapped to cells from its origin and the workspace derives pane
+    /// rects from it.
+    painted_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Last directory reported by the shell (OSC 7).
+    last_cwd: Option<PathBuf>,
+    drag: Option<Drag>,
+    /// Last cell sent as a drag report, so a held button reports once per cell.
+    last_report_cell: Option<GridPoint>,
+    /// Fractional wheel lines not yet scrolled.
+    wheel_carry: f32,
     _wakeups: Task<()>,
+    _focus_subs: [Subscription; 2],
 }
 
 impl EventEmitter<TerminalViewEvent> for TerminalView {}
@@ -95,9 +123,23 @@ impl TerminalView {
 
         TerminalRegistry::register(cx.weak_entity(), cx);
 
+        let focus = cx.focus_handle();
+        // The window title follows the focused terminal; IME composition does not
+        // survive losing focus.
+        let focus_subs = [
+            cx.on_focus_in(&focus, window, |this, window, _| {
+                window.set_window_title(&this.title());
+            }),
+            cx.on_focus_out(&focus, window, |this, _, _, cx| {
+                if this.preedit.take().is_some() {
+                    cx.notify();
+                }
+            }),
+        ];
+
         Self {
             handle: Arc::new(handle),
-            focus: cx.focus_handle(),
+            focus,
             title: None,
             exited: false,
             sync_timer: None,
@@ -105,7 +147,13 @@ impl TerminalView {
             last_size: Rc::default(),
             preedit: None,
             cursor_cell: Rc::default(),
+            painted_bounds: Rc::default(),
+            last_cwd: None,
+            drag: None,
+            last_report_cell: None,
+            wheel_carry: 0.0,
             _wakeups: wakeups,
+            _focus_subs: focus_subs,
         }
     }
 
@@ -127,7 +175,16 @@ impl TerminalView {
         self.title.clone().unwrap_or_else(|| "shell".into())
     }
 
-    #[allow(dead_code)] // used by tab closing in Task 8
+    /// The shell's last reported working directory (OSC 7).
+    pub fn last_cwd(&self) -> Option<&PathBuf> {
+        self.last_cwd.as_ref()
+    }
+
+    /// Where the grid was last painted; zero-sized until the first paint.
+    pub fn painted_bounds(&self) -> Bounds<Pixels> {
+        self.painted_bounds.get()
+    }
+
     pub fn has_exited(&self) -> bool {
         self.exited
     }
@@ -151,10 +208,8 @@ impl TerminalView {
                     self.exited = true;
                     cx.emit(TerminalViewEvent::Exited);
                 }
-                TermEvent::Bell
-                | TermEvent::PtyWrite(_)
-                | TermEvent::Cwd(_)
-                | TermEvent::Wakeup => {}
+                TermEvent::Cwd(path) => self.last_cwd = Some(path),
+                TermEvent::Bell | TermEvent::PtyWrite(_) | TermEvent::Wakeup => {}
             }
         }
     }
@@ -200,11 +255,14 @@ impl TerminalView {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            return;
-        };
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.paste_text(&text);
+        }
+    }
+
+    fn paste_text(&mut self, text: &str) {
         let mode = self.handle.with_core(|c| c.mode());
-        self.handle.write(encode_paste(&text, mode));
+        self.handle.write(encode_paste(text, mode));
     }
 
     fn clear_scrollback(&mut self, cx: &mut Context<Self>) {
@@ -234,6 +292,238 @@ impl TerminalView {
         }
         let c = self.font_cache.as_ref().expect("cache just filled");
         (c.family.clone(), c.cell)
+    }
+}
+
+/// Mouse handling. The element forwards raw events with its painted `bounds`.
+impl TerminalView {
+    fn cell_at(&self, position: Point<Pixels>, bounds: Bounds<Pixels>) -> Option<GridPoint> {
+        let cell = self.font_cache.as_ref()?.cell;
+        let grid = self.last_size.get()?;
+        Some(cell_at(
+            f32::from(position.x - bounds.origin.x),
+            f32::from(position.y - bounds.origin.y),
+            f32::from(cell.width),
+            f32::from(cell.height),
+            grid.cols,
+            grid.rows,
+        ))
+    }
+
+    /// Send one mouse report to the program, if its mode wants it.
+    fn report(
+        &self,
+        button: TermButton,
+        action: MouseAction,
+        at: GridPoint,
+        modifiers: &Modifiers,
+    ) {
+        let ev = TermMouse {
+            button,
+            action,
+            at,
+            shift: modifiers.shift,
+            alt: modifiers.alt,
+            ctrl: modifiers.control,
+        };
+        let mode = self.handle.with_core(|c| c.mode());
+        if let Some(bytes) = encode_mouse(&ev, mode) {
+            self.handle.write(bytes);
+        }
+    }
+
+    /// True when the program owns the mouse: it asked for reports and Shift
+    /// (the usual override) is not held.
+    fn program_owns_mouse(&self, modifiers: &Modifiers) -> bool {
+        let mode = self.handle.with_core(|c| c.mode());
+        mouse_reporting_active(mode) && !modifiers.shift
+    }
+
+    fn hyperlink_at(&self, at: GridPoint, cx: &App) -> Option<String> {
+        let palette = cx.global::<ShellConfig>().theme.terminal.clone();
+        let snapshot = self.handle.with_core(|c| c.snapshot(&palette));
+        snapshot
+            .cells
+            .get(usize::from(at.row))?
+            .get(usize::from(at.col))?
+            .hyperlink
+            .clone()
+    }
+
+    pub(super) fn mouse_down(
+        &mut self,
+        e: &MouseDownEvent,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus, cx);
+        let Some(at) = self.cell_at(e.position, bounds) else {
+            return;
+        };
+        match e.button {
+            MouseButton::Left => {
+                if e.modifiers.control
+                    && let Some(url) = self.hyperlink_at(at, cx)
+                {
+                    open_link(&url);
+                } else if self.program_owns_mouse(&e.modifiers) {
+                    self.report(TermButton::Left, MouseAction::Press, at, &e.modifiers);
+                    self.drag = Some(Drag::Report(TermButton::Left));
+                    self.last_report_cell = Some(at);
+                } else {
+                    let kind = selection_kind(e.click_count);
+                    self.handle.with_core(|c| match kind {
+                        // A single click clears; the selection starts on drag.
+                        SelectionKind::Simple => c.clear_selection(),
+                        _ => c.start_selection(at, kind),
+                    });
+                    self.drag = Some(match kind {
+                        SelectionKind::Simple => Drag::Pending { origin: at },
+                        _ => Drag::Select,
+                    });
+                    cx.notify();
+                }
+            }
+            MouseButton::Middle => {
+                if self.program_owns_mouse(&e.modifiers) {
+                    self.report(TermButton::Middle, MouseAction::Press, at, &e.modifiers);
+                    self.drag = Some(Drag::Report(TermButton::Middle));
+                } else if let Some(text) = cx.read_from_primary().and_then(|item| item.text()) {
+                    self.paste_text(&text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn mouse_move(
+        &mut self,
+        e: &MouseMoveEvent,
+        bounds: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.drag else {
+            return;
+        };
+        if e.pressed_button.is_none() {
+            // The release happened outside the window and was never seen.
+            self.drag = None;
+            return;
+        }
+        let Some(at) = self.cell_at(e.position, bounds) else {
+            return;
+        };
+        match drag {
+            Drag::Report(button) => {
+                if self.last_report_cell != Some(at) {
+                    self.last_report_cell = Some(at);
+                    self.report(button, MouseAction::Drag, at, &e.modifiers);
+                }
+            }
+            Drag::Pending { origin } => {
+                if at != origin {
+                    self.handle.with_core(|c| {
+                        c.start_selection(origin, SelectionKind::Simple);
+                        c.update_selection(at);
+                    });
+                    self.drag = Some(Drag::Select);
+                    cx.notify();
+                }
+            }
+            Drag::Select => {
+                self.handle.with_core(|c| c.update_selection(at));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn mouse_up(
+        &mut self,
+        e: &MouseUpEvent,
+        bounds: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        match (self.drag, e.button) {
+            (Some(Drag::Report(button)), MouseButton::Left | MouseButton::Middle) => {
+                let wanted = match e.button {
+                    MouseButton::Left => TermButton::Left,
+                    _ => TermButton::Middle,
+                };
+                if button == wanted {
+                    if let Some(at) = self.cell_at(e.position, bounds) {
+                        self.report(button, MouseAction::Release, at, &e.modifiers);
+                    }
+                    self.drag = None;
+                }
+            }
+            (Some(Drag::Select), MouseButton::Left) => {
+                self.drag = None;
+                if let Some(text) = self.handle.with_core(|c| c.selection_text()) {
+                    cx.write_to_primary(ClipboardItem::new_string(text));
+                }
+            }
+            (Some(Drag::Pending { .. }), MouseButton::Left) => self.drag = None,
+            _ => {}
+        }
+    }
+
+    pub(super) fn wheel(
+        &mut self,
+        e: &ScrollEvent,
+        bounds: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cell) = self.font_cache.as_ref().map(|c| c.cell) else {
+            return;
+        };
+        // Positive is up. GPUI already delivers 3 lines per wheel notch.
+        let delta = match e.delta {
+            ScrollDelta::Lines(p) => p.y,
+            ScrollDelta::Pixels(p) => f32::from(p.y) / f32::from(cell.height),
+        };
+        let lines = take_wheel_lines(&mut self.wheel_carry, delta);
+        if lines == 0 {
+            return;
+        }
+        let mode = self.handle.with_core(|c| c.mode());
+        if self.program_owns_mouse(&e.modifiers) {
+            if let Some(at) = self.cell_at(e.position, bounds) {
+                let button = if lines > 0 {
+                    TermButton::WheelUp
+                } else {
+                    TermButton::WheelDown
+                };
+                for _ in 0..lines.unsigned_abs() {
+                    self.report(button, MouseAction::Press, at, &e.modifiers);
+                }
+            }
+        } else if let Some(bytes) = wheel_to_keys(lines, mode) {
+            self.handle.write(bytes);
+        } else {
+            self.handle.with_core(|c| c.scroll_display(lines));
+            cx.notify();
+        }
+    }
+}
+
+/// Open a link with `xdg-open`: web and file URLs only, passed as one argument
+/// (no shell), detached, errors ignored.
+fn open_link(url: &str) {
+    if !is_openable_url(url) {
+        return;
+    }
+    let child = std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Ok(mut child) = child {
+        // Reap it so it does not linger as a zombie.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
     }
 }
 
@@ -297,6 +587,7 @@ impl Render for TerminalView {
                 view: cx.entity(),
                 preedit: self.preedit.clone().map(Into::into),
                 cursor_cell: self.cursor_cell.clone(),
+                painted_bounds: self.painted_bounds.clone(),
             })
     }
 }

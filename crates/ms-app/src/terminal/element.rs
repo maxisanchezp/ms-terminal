@@ -33,9 +33,12 @@ pub struct TerminalElement {
     pub preedit: Option<SharedString>,
     /// Receives the painted cursor `(row, col)` for IME popup placement.
     pub cursor_cell: Rc<Cell<(u16, u16)>>,
+    /// Receives the painted grid bounds (mouse mapping, pane navigation).
+    pub painted_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
 pub struct Prepaint {
+    hitbox: Hitbox,
     snapshot: ScreenSnapshot,
     rows: Vec<Vec<StyleRun>>,
     ascent: Pixels,
@@ -87,6 +90,40 @@ impl TerminalElement {
             force_width,
         );
         let _ = line.paint(origin, self.cell.height, TextAlign::Left, None, window, cx);
+    }
+}
+
+impl TerminalElement {
+    /// Forward mouse events to the view. Press and wheel need the pointer over
+    /// this terminal; move and release are delivered while a drag is active
+    /// even when the pointer has left it.
+    fn register_mouse(&self, hitbox: &Hitbox, bounds: Bounds<Pixels>, window: &mut Window) {
+        let view = self.view.clone();
+        let hb = hitbox.clone();
+        window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble && hb.is_hovered(window) {
+                view.update(cx, |v, cx| v.mouse_down(e, bounds, window, cx));
+            }
+        });
+        let view = self.view.clone();
+        window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+            if phase == DispatchPhase::Bubble {
+                view.update(cx, |v, cx| v.mouse_move(e, bounds, cx));
+            }
+        });
+        let view = self.view.clone();
+        window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+            if phase == DispatchPhase::Bubble {
+                view.update(cx, |v, cx| v.mouse_up(e, bounds, cx));
+            }
+        });
+        let view = self.view.clone();
+        let hb = hitbox.clone();
+        window.on_mouse_event(move |e: &ScrollEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble && hb.should_handle_scroll(window) {
+                view.update(cx, |v, cx| v.wheel(e, bounds, cx));
+            }
+        });
     }
 }
 
@@ -142,9 +179,11 @@ impl Element for TerminalElement {
             .iter()
             .map(|row| row_runs(row, self.selection))
             .collect();
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let ts = window.text_system();
         let id = ts.resolve_font(&font(self.family.clone()));
         Prepaint {
+            hitbox,
             snapshot,
             rows,
             ascent: ts.ascent(id, self.font_size),
@@ -167,6 +206,8 @@ impl Element for TerminalElement {
             ElementInputHandler::new(bounds, self.view.clone()),
             cx,
         );
+        self.painted_bounds.set(bounds);
+        self.register_mouse(&prepaint.hitbox, bounds, window);
         let (cw, ch) = (self.cell.width, self.cell.height);
         let default_bg = self.palette.background;
         let baseline = (ch - prepaint.ascent - prepaint.descent) / 2. + prepaint.ascent;
