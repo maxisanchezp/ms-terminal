@@ -1,0 +1,48 @@
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+pub const SETTINGS_FILE: &str = "settings.json";
+pub const KEYMAP_FILE: &str = "keymap.json";
+pub const THEMES_DIR: &str = "themes";
+
+const APP_DIR: &str = "ms-terminal";
+
+/// Pure resolution of the config directory. An empty or relative
+/// `XDG_CONFIG_HOME` is ignored (the XDG spec requires absolute paths).
+pub fn config_dir_from(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_config_home {
+        let xdg = Path::new(xdg);
+        if xdg.is_absolute() {
+            return Some(xdg.join(APP_DIR));
+        }
+    }
+    home.map(|h| Path::new(h).join(".config").join(APP_DIR))
+}
+
+/// Config directory for the current process environment.
+pub fn config_dir() -> Option<PathBuf> {
+    config_dir_from(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xdg_wins_then_home_fallback() {
+        assert_eq!(config_dir_from(Some("/x".as_ref()), Some("/h".as_ref())), Some("/x/ms-terminal".into()));
+        assert_eq!(config_dir_from(Some("".as_ref()), Some("/h".as_ref())), Some("/h/.config/ms-terminal".into()));
+        assert_eq!(config_dir_from(None, None), None);
+    }
+
+    #[test]
+    fn relative_xdg_is_ignored() {
+        assert_eq!(
+            config_dir_from(Some("rel/cfg".as_ref()), Some("/h".as_ref())),
+            Some("/h/.config/ms-terminal".into())
+        );
+    }
+}
