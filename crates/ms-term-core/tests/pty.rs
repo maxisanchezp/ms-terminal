@@ -110,13 +110,52 @@ fn wakeup_callback_fires() {
 }
 
 #[test]
+fn child_exit_reported_while_background_job_holds_pty() {
+    let h = TerminalHandle::spawn(sh("trap '' HUP; sleep 5 & exit 3"), || {}).unwrap();
+    let start = Instant::now();
+    let mut seen = Vec::new();
+    while start.elapsed() < Duration::from_secs(2) && !seen.contains(&TermEvent::ChildExit(Some(3)))
+    {
+        seen.extend(h.poll_events());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(seen.contains(&TermEvent::ChildExit(Some(3))), "{seen:?}");
+    let t = Instant::now();
+    drop(h);
+    assert!(
+        t.elapsed() < Duration::from_secs(2),
+        "drop blocked on background job"
+    );
+}
+
+#[test]
 fn drop_kills_child_without_hanging() {
-    let h = TerminalHandle::spawn(sh("sleep 100"), || {}).unwrap();
-    std::thread::sleep(Duration::from_millis(100));
+    let h = TerminalHandle::spawn(sh("echo $$; sleep 100"), || {}).unwrap();
+    assert!(wait_until(|| rows(&h)[0].trim().parse::<i32>().is_ok()));
+    let pid: i32 = rows(&h)[0].trim().parse().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         drop(h);
         let _ = tx.send(());
     });
     assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+    assert!(
+        wait_until_within(Duration::from_secs(1), || {
+            // SAFETY: signal 0 only probes for existence.
+            let r = unsafe { libc::kill(pid, 0) };
+            r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        }),
+        "child {pid} still alive after drop"
+    );
+}
+
+fn wait_until_within(d: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + d;
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
 }

@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -18,6 +19,7 @@ use crate::core::{TermEvent, TerminalCore};
 const EVENT_QUEUE_CAP: usize = 1024;
 const READ_CHUNK: usize = 64 * 1024;
 
+#[derive(Clone, Debug)]
 pub struct SpawnOptions {
     pub cwd: Option<PathBuf>,
     /// Program and args. `None` uses `$SHELL` (alacritty's default).
@@ -42,11 +44,14 @@ fn window_size(cols: u16, rows: u16) -> WindowSize {
 
 pub struct TerminalHandle {
     core: Arc<Mutex<TerminalCore>>,
-    pty: Arc<Mutex<Pty>>,
+    pty: Arc<Mutex<Option<Pty>>>,
+    reaped: Arc<AtomicBool>,
+    pid: libc::pid_t,
     events: Arc<Mutex<VecDeque<TermEvent>>>,
     tx: Option<Sender<Vec<u8>>>,
     reader: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
+    waiter: Option<JoinHandle<()>>,
 }
 
 impl TerminalHandle {
@@ -54,6 +59,7 @@ impl TerminalHandle {
         opts: SpawnOptions,
         on_wakeup: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<TerminalHandle> {
+        // alacritty additionally injects ALACRITTY_WINDOW_ID, WINDOWID, USER and HOME.
         let env = HashMap::from([
             ("TERM".to_string(), "xterm-256color".to_string()),
             ("COLORTERM".to_string(), "truecolor".to_string()),
@@ -84,7 +90,8 @@ impl TerminalHandle {
             opts.rows,
             opts.scrollback,
         )));
-        let pty = Arc::new(Mutex::new(pty));
+        let pty = Arc::new(Mutex::new(Some(pty)));
+        let reaped = Arc::new(AtomicBool::new(false));
         let events: Arc<Mutex<VecDeque<TermEvent>>> = Arc::default();
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let on_wakeup = Arc::new(on_wakeup);
@@ -103,6 +110,7 @@ impl TerminalHandle {
             let core = core.clone();
             let events = events.clone();
             let tx = tx.clone();
+            let on_wakeup = on_wakeup.clone();
             std::thread::Builder::new()
                 .name("pty-reader".into())
                 .spawn(move || {
@@ -131,7 +139,23 @@ impl TerminalHandle {
                             Err(_) => break, // EIO once the child side is gone
                         }
                     }
-                    push_event(&events, TermEvent::ChildExit(wait_exit_code(child_pid)));
+                })?
+        };
+
+        // The only place the child is reaped; it also owns ChildExit delivery.
+        let waiter = {
+            let events = events.clone();
+            let pty = pty.clone();
+            let reaped = reaped.clone();
+            let on_wakeup = on_wakeup.clone();
+            std::thread::Builder::new()
+                .name("pty-waiter".into())
+                .spawn(move || {
+                    let code = wait_exit_code(child_pid);
+                    reaped.store(true, Ordering::SeqCst);
+                    // Pty::drop re-signals and waits the pid we just reaped; harmless (ECHILD).
+                    drop(lock(&pty).take());
+                    push_event(&events, TermEvent::ChildExit(code));
                     on_wakeup();
                 })?
         };
@@ -139,10 +163,13 @@ impl TerminalHandle {
         Ok(TerminalHandle {
             core,
             pty,
+            reaped,
+            pid: child_pid,
             events,
             tx: Some(tx),
             reader: Some(reader),
             writer: Some(writer),
+            waiter: Some(waiter),
         })
     }
 
@@ -154,9 +181,15 @@ impl TerminalHandle {
 
     pub fn resize(&self, cols: u16, rows: u16) {
         lock(&self.core).resize(cols, rows);
-        lock(&self.pty).on_resize(window_size(cols, rows));
+        if let Some(pty) = lock(&self.pty).as_mut() {
+            pty.on_resize(window_size(cols, rows));
+        }
     }
 
+    /// Run `f` with exclusive access to the core.
+    ///
+    /// Calling `with_core`, `resize` or `write` on the same handle inside `f`
+    /// deadlocks: the core mutex is a non-reentrant `std::sync::Mutex`.
     pub fn with_core<R>(&self, f: impl FnOnce(&mut TerminalCore) -> R) -> R {
         f(&mut lock(&self.core))
     }
@@ -170,31 +203,45 @@ impl Drop for TerminalHandle {
     fn drop(&mut self) {
         // Closing the channel ends the writer thread.
         self.tx.take();
-        // Make the blocked reader return: SIGHUP the child so the master hits EIO.
-        // (Pty's own Drop also sends SIGHUP and reaps, but only once every Arc clone is gone.)
-        if let Some(reader) = self.reader.take() {
-            let pid = lock(&self.pty).child().id() as libc::pid_t;
-            // SAFETY: plain signal send; a stale pid at worst fails with ESRCH.
-            unsafe {
-                libc::kill(pid, libc::SIGHUP);
-            }
-            let deadline = Instant::now() + Duration::from_millis(500);
-            while !reader.is_finished() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            if !reader.is_finished() {
-                // SAFETY: SIGKILL cannot be caught; reader then sees EIO.
+        if let Some(waiter) = self.waiter.take() {
+            if !self.reaped.load(Ordering::SeqCst) {
+                // SAFETY: plain signal send; the child is not yet reaped so the pid is ours.
                 unsafe {
-                    libc::kill(pid, libc::SIGKILL);
+                    libc::kill(self.pid, libc::SIGHUP);
+                }
+                if !wait_finished(&waiter, Duration::from_millis(500)) {
+                    // Re-check: never signal a pid that was reaped in the meantime.
+                    if !self.reaped.load(Ordering::SeqCst) {
+                        // SAFETY: SIGKILL cannot be caught; the waiter then reaps.
+                        unsafe {
+                            libc::kill(self.pid, libc::SIGKILL);
+                        }
+                    }
                 }
             }
-            let _ = reader.join();
+            let _ = waiter.join();
+        }
+        if let Some(reader) = self.reader.take() {
+            // A background process may still hold the slave open; don't block on it.
+            if wait_finished(&reader, Duration::from_millis(500)) {
+                let _ = reader.join();
+            }
         }
         if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
+            // The reader holds a sender clone, so a detached reader keeps the writer alive too.
+            if wait_finished(&writer, Duration::from_millis(500)) {
+                let _ = writer.join();
+            }
         }
-        // `pty` field drops after this: Pty::drop sends SIGHUP and reaps the child.
     }
+}
+
+fn wait_finished(h: &JoinHandle<()>, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while !h.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.is_finished()
 }
 
 fn push_event(q: &Mutex<VecDeque<TermEvent>>, ev: TermEvent) {
@@ -217,19 +264,17 @@ fn write_all_retry(f: &mut File, mut bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Reap the child and map its status. Retries briefly: at EOF it may not have exited yet.
+/// Block until the child is reaped and map its status (`None` when killed by a signal).
 fn wait_exit_code(pid: libc::pid_t) -> Option<i32> {
-    let deadline = Instant::now() + Duration::from_secs(1);
     loop {
         let mut status = 0;
         // SAFETY: `status` is a valid out pointer.
-        let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        let r = unsafe { libc::waitpid(pid, &mut status, 0) };
         if r == pid {
             return libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
         }
-        if r < 0 || Instant::now() >= deadline {
+        if r < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(10));
     }
 }
