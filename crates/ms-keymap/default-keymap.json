@@ -1,0 +1,25 @@
+[
+  {
+    "bindings": {
+      "ctrl-shift-p": "command_palette::Toggle",
+      "ctrl-shift-f": "workspace::SearchAllFiles",
+      "ctrl-p": "file_finder::Toggle",
+      "ctrl-shift-e": "workspace::ToggleExplorer",
+      "ctrl-shift-g": "workspace::ToggleGitPanel"
+    }
+  },
+  {
+    "context": "Editor",
+    "bindings": {
+      "ctrl-f": "editor::Find"
+    }
+  },
+  {
+    "context": "Terminal",
+    "bindings": {
+      "ctrl-p": null,
+      "ctrl-shift-c": "terminal::Copy",
+      "ctrl-shift-v": "terminal::Paste"
+    }
+  }
+]
