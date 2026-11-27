@@ -15,6 +15,7 @@ const fn hex(v: u32) -> Rgb8 {
 }
 
 /// Colour palette used to resolve named and indexed terminal colours.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Palette {
     pub ansi: [Rgb8; 16],
     pub foreground: Rgb8,

@@ -1,0 +1,296 @@
+//! Theme model, bundled dark themes and user theme loading.
+
+use std::path::Path;
+
+use ms_config::ConfigError;
+use ms_term_core::{Palette, Rgb8};
+use serde::Deserialize;
+
+/// Colours for the application chrome.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiColors {
+    pub background: Rgb8,
+    pub panel: Rgb8,
+    pub border: Rgb8,
+    pub foreground: Rgb8,
+    pub muted_foreground: Rgb8,
+    pub selection: Rgb8,
+    pub accent: Rgb8,
+}
+
+/// A complete theme: chrome colours plus terminal palette.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThemeDef {
+    pub name: String,
+    pub ui: UiColors,
+    pub terminal: Palette,
+    pub selection: Rgb8,
+}
+
+#[derive(Deserialize)]
+struct RawTheme {
+    name: String,
+    ui: RawUi,
+    terminal: RawTerminal,
+}
+
+#[derive(Deserialize)]
+struct RawUi {
+    background: String,
+    panel: String,
+    border: String,
+    foreground: String,
+    muted_foreground: String,
+    selection: String,
+    accent: String,
+}
+
+#[derive(Deserialize)]
+struct RawTerminal {
+    foreground: String,
+    background: String,
+    cursor: String,
+    selection: String,
+    ansi: Vec<String>,
+}
+
+fn colour(field: &str, value: &str) -> Result<Rgb8, ConfigError> {
+    let bad = || ConfigError::Invalid(format!("{field}: expected #rrggbb, got {value:?}"));
+    let digits = value.strip_prefix('#').ok_or_else(bad)?;
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bad());
+    }
+    let v = u32::from_str_radix(digits, 16).map_err(|_| bad())?;
+    Ok(Rgb8 {
+        r: (v >> 16) as u8,
+        g: (v >> 8) as u8,
+        b: v as u8,
+    })
+}
+
+/// Parse and validate a theme from JSON.
+pub fn parse_theme(json: &str) -> Result<ThemeDef, ConfigError> {
+    let raw: RawTheme = serde_json::from_str(json).map_err(|e| ConfigError::Json(e.to_string()))?;
+    let u = &raw.ui;
+    let t = &raw.terminal;
+    if t.ansi.len() != 16 {
+        return Err(ConfigError::Invalid(format!(
+            "terminal.ansi: expected 16 entries, got {}",
+            t.ansi.len()
+        )));
+    }
+    let mut ansi = [Rgb8 { r: 0, g: 0, b: 0 }; 16];
+    for (i, c) in t.ansi.iter().enumerate() {
+        ansi[i] = colour(&format!("terminal.ansi[{i}]"), c)?;
+    }
+    Ok(ThemeDef {
+        name: raw.name,
+        ui: UiColors {
+            background: colour("ui.background", &u.background)?,
+            panel: colour("ui.panel", &u.panel)?,
+            border: colour("ui.border", &u.border)?,
+            foreground: colour("ui.foreground", &u.foreground)?,
+            muted_foreground: colour("ui.muted_foreground", &u.muted_foreground)?,
+            selection: colour("ui.selection", &u.selection)?,
+            accent: colour("ui.accent", &u.accent)?,
+        },
+        terminal: Palette {
+            ansi,
+            foreground: colour("terminal.foreground", &t.foreground)?,
+            background: colour("terminal.background", &t.background)?,
+            cursor: colour("terminal.cursor", &t.cursor)?,
+        },
+        selection: colour("terminal.selection", &t.selection)?,
+    })
+}
+
+/// The themes shipped with the app: `[ms-dark, ms-midnight]`.
+pub fn bundled_themes() -> Vec<ThemeDef> {
+    [
+        include_str!("../themes/ms-dark.json"),
+        include_str!("../themes/ms-midnight.json"),
+    ]
+    .iter()
+    .map(|j| parse_theme(j).expect("bundled theme is valid"))
+    .collect()
+}
+
+/// Bundled plus user themes; user themes override bundled ones by name.
+pub struct ThemeSet {
+    themes: Vec<ThemeDef>,
+}
+
+impl ThemeSet {
+    pub fn new(user_themes: Vec<ThemeDef>) -> Self {
+        let mut themes = bundled_themes();
+        for user in user_themes {
+            match themes.iter_mut().find(|t| t.name == user.name) {
+                Some(slot) => *slot = user,
+                None => themes.push(user),
+            }
+        }
+        ThemeSet { themes }
+    }
+
+    /// Theme names, sorted.
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.themes.iter().map(|t| t.name.clone()).collect();
+        names.sort();
+        names
+    }
+
+    /// The named theme, or `ms-dark` when unknown.
+    pub fn get_or_default(&self, name: &str) -> &ThemeDef {
+        self.themes
+            .iter()
+            .find(|t| t.name == name)
+            .or_else(|| self.themes.iter().find(|t| t.name == "ms-dark"))
+            .expect("ms-dark is always present")
+    }
+}
+
+/// Load every `*.json` theme in `themes_dir`, sorted by file name.
+/// Returns the valid themes and one `"<file name>: <error>"` per failure.
+pub fn load_user_themes(themes_dir: &Path) -> (Vec<ThemeDef>, Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(themes_dir) else {
+        return (vec![], vec![]);
+    };
+    let mut files: Vec<_> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    let mut themes = vec![];
+    let mut errors = vec![];
+    for path in files {
+        let file = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match std::fs::read_to_string(&path)
+            .map_err(|e| ConfigError::Io(e.to_string()))
+            .and_then(|s| parse_theme(&s))
+        {
+            Ok(t) => themes.push(t),
+            Err(e) => errors.push(format!("{file}: {}", describe(&e))),
+        }
+    }
+    (themes, errors)
+}
+
+fn describe(e: &ConfigError) -> String {
+    match e {
+        ConfigError::Json(m) | ConfigError::Invalid(m) | ConfigError::Io(m) => m.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dark_json(ansi_count: usize, accent: &str) -> String {
+        let ansi: Vec<String> = (0..ansi_count).map(|_| "\"#000000\"".into()).collect();
+        format!(
+            r##"{{"name":"t","ui":{{"background":"#000000","panel":"#000000","border":"#000000",
+"foreground":"#ffffff","muted_foreground":"#ffffff","selection":"#000000","accent":"{accent}"}},
+"terminal":{{"foreground":"#ffffff","background":"#000000","cursor":"#ffffff","selection":"#111111",
+"ansi":[{}]}}}}"##,
+            ansi.join(",")
+        )
+    }
+
+    #[test]
+    fn bundled_themes_parse_and_are_dark() {
+        let t = bundled_themes();
+        assert_eq!(
+            t.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ["ms-dark", "ms-midnight"]
+        );
+        for th in &t {
+            let b = th.ui.background;
+            assert!(
+                (b.r as u32 + b.g as u32 + b.b as u32) < 3 * 64,
+                "{} must be dark",
+                th.name
+            );
+        }
+    }
+
+    #[test]
+    fn ms_dark_terminal_matches_default_palette() {
+        assert_eq!(bundled_themes()[0].terminal, Palette::default_dark());
+    }
+
+    #[test]
+    fn wrong_ansi_length_is_invalid() {
+        match parse_theme(&dark_json(15, "#61afef")) {
+            Err(ConfigError::Invalid(m)) => assert!(m.contains("ansi"), "{m}"),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bad_colour_is_invalid() {
+        match parse_theme(&dark_json(16, "#12345")) {
+            Err(ConfigError::Invalid(m)) => assert!(m.contains("ui.accent"), "{m}"),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn uppercase_hex_is_accepted() {
+        let t = parse_theme(&dark_json(16, "#61AFEF")).unwrap();
+        assert_eq!(
+            t.ui.accent,
+            Rgb8 {
+                r: 0x61,
+                g: 0xaf,
+                b: 0xef
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_theme_falls_back_to_ms_dark() {
+        assert_eq!(ThemeSet::new(vec![]).get_or_default("nope").name, "ms-dark");
+    }
+
+    #[test]
+    fn user_theme_overrides_bundled_by_name() {
+        let mut user = bundled_themes().remove(0);
+        user.ui.accent = Rgb8 { r: 1, g: 2, b: 3 };
+        let set = ThemeSet::new(vec![user.clone()]);
+        assert_eq!(set.get_or_default("ms-dark").ui.accent, user.ui.accent);
+        assert_eq!(set.names(), ["ms-dark", "ms-midnight"]);
+    }
+
+    #[test]
+    fn last_duplicate_user_theme_wins() {
+        let mut a = bundled_themes().remove(0);
+        a.name = "x".into();
+        let mut b = a.clone();
+        b.ui.accent = Rgb8 { r: 9, g: 9, b: 9 };
+        let set = ThemeSet::new(vec![a, b.clone()]);
+        assert_eq!(set.get_or_default("x").ui.accent, b.ui.accent);
+    }
+
+    #[test]
+    fn load_user_themes_reports_bad_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("good.json"), dark_json(16, "#61afef")).unwrap();
+        std::fs::write(dir.path().join("bad.json"), "{").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "hi").unwrap();
+        let (themes, errors) = load_user_themes(dir.path());
+        assert_eq!(themes.len(), 1);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].starts_with("bad.json: "), "{}", errors[0]);
+    }
+
+    #[test]
+    fn missing_dir_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let (t, e) = load_user_themes(&dir.path().join("nope"));
+        assert!(t.is_empty() && e.is_empty());
+    }
+}

@@ -295,6 +295,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ms-theme"
+version = "0.1.0"
+dependencies = [
+ "ms-config",
+ "ms-term-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "notify"
 version = "9.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
