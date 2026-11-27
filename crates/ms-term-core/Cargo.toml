@@ -6,3 +6,7 @@ edition = "2024"
 [dependencies]
 alacritty_terminal = "0.26"
 ms-keymap = { path = "../ms-keymap" }
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
