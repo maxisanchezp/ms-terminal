@@ -10,10 +10,11 @@ use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::*;
+use ms_config::config_dir;
 use ms_theme::ThemeDef;
 
 use super::fuzzy::rank;
-use crate::app_config::ShellConfig;
+use crate::app_state::{AppState, write_setting_theme};
 use crate::input_router::TerminalRegistry;
 use crate::theme_apply::apply_theme;
 
@@ -117,7 +118,7 @@ impl CommandPalette {
         state: Entity<CommandState>,
         cx: &App,
     ) -> Self {
-        let config = cx.global::<ShellConfig>();
+        let config = cx.global::<AppState>();
         let rows: Vec<Row> = match mode {
             Mode::Commands => {
                 let stack: &[&str] = if in_terminal {
@@ -134,6 +135,7 @@ impl CommandPalette {
                         id: c.id.to_string(),
                         hint: config
                             .keymap
+                            .get()
                             .keystrokes_for(c.id, stack)
                             .first()
                             .map(crate::keys::display_keystroke),
@@ -185,12 +187,10 @@ impl CommandPalette {
         if self.mode != Mode::Themes {
             return;
         }
-        if let Some(def) = self.row_at(position).map(|r| {
-            cx.global::<ShellConfig>()
-                .themes
-                .get_or_default(&r.id)
-                .clone()
-        }) {
+        if let Some(def) = self
+            .row_at(position)
+            .map(|r| cx.global::<AppState>().themes.get_or_default(&r.id).clone())
+        {
             set_theme(def, cx);
         }
     }
@@ -202,15 +202,13 @@ impl CommandPalette {
         let prev_focus = self.prev_focus.clone();
         match self.mode {
             Mode::Themes => {
-                let def = cx
-                    .global::<ShellConfig>()
-                    .themes
-                    .get_or_default(&id)
-                    .clone();
-                // Memory only; Task 10 writes it to the settings file.
-                cx.global_mut::<ShellConfig>().settings.theme = def.name.clone();
+                let def = cx.global::<AppState>().themes.get_or_default(&id).clone();
+                cx.global_mut::<AppState>().set_theme_name(&def.name);
                 self.settled = true;
-                set_theme(def, cx);
+                set_theme(def.clone(), cx);
+                if let Err(message) = persist_theme(&def.name) {
+                    window.push_notification(Notification::error(message), cx);
+                }
                 window.close_dialog(cx);
                 restore_focus(prev_focus, None, window, cx);
             }
@@ -223,7 +221,7 @@ impl CommandPalette {
 
     /// Put the original theme back unless the choice was confirmed.
     fn revert_preview(&mut self, cx: &mut App) {
-        if should_revert(self.mode, self.settled) && cx.try_global::<ShellConfig>().is_some() {
+        if should_revert(self.mode, self.settled) && cx.try_global::<AppState>().is_some() {
             set_theme(self.original_theme.clone(), cx);
         }
         self.settled = true;
@@ -236,11 +234,17 @@ impl CommandPalette {
     }
 }
 
+/// Save the chosen theme to `settings.json`; the error is a notification text.
+fn persist_theme(name: &str) -> Result<(), String> {
+    let dir = config_dir().ok_or("no config directory — theme not saved")?;
+    write_setting_theme(&dir, name).map_err(|e| format!("settings.json: {e} — theme not saved"))
+}
+
 /// Apply `def` to the whole app and make terminals repaint with it.
 fn set_theme(def: ThemeDef, cx: &mut App) {
-    let settings = cx.global::<ShellConfig>().settings.clone();
+    let settings = cx.global::<AppState>().settings.get().clone();
     apply_theme(&def, &settings, cx);
-    cx.global_mut::<ShellConfig>().theme = def;
+    cx.global_mut::<AppState>().theme = def;
     TerminalRegistry::notify_all(cx);
 }
 

@@ -14,11 +14,13 @@ use std::sync::Arc;
 use gpui_kit::base::Placement;
 use gpui_kit::base::dock::{DockPlacement, InsertTarget, NodeId, PaneRef, PanelId};
 use gpui_kit::component::dock::{DockArea, DockLayout, DockSkin, PanelHandle};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, TitleBar, WindowExt as _};
 use gpui_kit::*;
+use ms_config::{KEYMAP_FILE, SETTINGS_FILE, config_dir};
 
 use crate::actions::workspace as act;
-use crate::app_config::ShellConfig;
+use crate::app_state::{AppState, ensure_config_file};
 use crate::input_router::TerminalRegistry;
 use crate::palette::{self, Mode};
 use crate::terminal::{TerminalView, TerminalViewEvent};
@@ -48,8 +50,6 @@ pub struct Workspace {
     /// The process's cwd at launch; the cwd of terminals with no known one.
     root: PathBuf,
     tabs: Vec<Tab>,
-    /// `terminal_font_size` as loaded at startup, for `FontReset`.
-    startup_font_size: f32,
 }
 
 fn panel_id(view: &Entity<TerminalView>) -> PanelId {
@@ -59,14 +59,12 @@ fn panel_id(view: &Entity<TerminalView>) -> PanelId {
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-        let startup_font_size = cx.global::<ShellConfig>().settings.terminal_font_size;
         let dock = cx
             .new(|cx| DockArea::new("main", Some(1), window, cx).with_renderer(DockSkin::new(cx)));
         let mut this = Self {
             dock,
             root,
             tabs: Vec::new(),
-            startup_font_size,
         };
         let first = this.open_terminal(this.root.clone(), window, cx);
         let layout = DockLayout::h_split().child(
@@ -381,11 +379,10 @@ impl Workspace {
 
     /// Change the terminal font size (memory only) and make every terminal re-measure.
     fn set_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
-        let current = &mut cx.global_mut::<ShellConfig>().settings.terminal_font_size;
-        if *current == size {
+        if cx.global::<AppState>().settings.get().terminal_font_size == size {
             return;
         }
-        *current = size;
+        cx.global_mut::<AppState>().set_terminal_font_size(size);
         for tab in &self.tabs {
             tab.view.update(cx, |_, cx| cx.notify());
         }
@@ -393,11 +390,24 @@ impl Workspace {
 
     fn zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
         let size = zoomed(
-            cx.global::<ShellConfig>().settings.terminal_font_size,
+            cx.global::<AppState>().settings.get().terminal_font_size,
             delta,
         );
         self.set_font_size(size, cx);
     }
+}
+
+/// `OpenSettings` / `OpenKeymap`: make sure the file exists and say where it is
+/// (the built-in editor comes in Plan 3).
+fn open_config_file(name: &str, empty: &str, window: &mut Window, cx: &mut App) {
+    let note = match config_dir() {
+        None => Notification::error("No config directory is available"),
+        Some(dir) => match ensure_config_file(&dir, name, empty) {
+            Ok(path) => Notification::info(format!("{name}: {}", path.display())),
+            Err(e) => Notification::error(format!("{name}: {e}")),
+        },
+    };
+    window.push_notification(note, cx);
 }
 
 impl Render for Workspace {
@@ -449,7 +459,14 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &act::FontLarger, _, cx| this.zoom(1.0, cx)))
             .on_action(cx.listener(|this, _: &act::FontSmaller, _, cx| this.zoom(-1.0, cx)))
             .on_action(cx.listener(|this, _: &act::FontReset, _, cx| {
-                this.set_font_size(this.startup_font_size, cx)
+                let startup = cx.global::<AppState>().startup_font_size;
+                this.set_font_size(startup, cx)
+            }))
+            .on_action(cx.listener(|_, _: &act::OpenSettings, w, cx| {
+                open_config_file(SETTINGS_FILE, "{}", w, cx)
+            }))
+            .on_action(cx.listener(|_, _: &act::OpenKeymap, w, cx| {
+                open_config_file(KEYMAP_FILE, "[]", w, cx)
             }))
             .child(TitleBar::new().child("ms-terminal"))
             .child(div().flex_1().min_h_0().child(self.dock.clone()))

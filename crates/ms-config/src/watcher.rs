@@ -76,7 +76,8 @@ fn io_err(e: notify::Error) -> ConfigError {
 }
 
 fn classify(path: &Path, themes_dir: &Path) -> Option<ConfigChange> {
-    if path.parent() == Some(themes_dir) {
+    // The directory itself appearing (or vanishing) shows up as an event on `dir`.
+    if path == themes_dir || path.parent() == Some(themes_dir) {
         return Some(ConfigChange::Themes);
     }
     match path.file_name()?.to_str()? {
@@ -116,5 +117,31 @@ fn debounce_loop(rx: &std::sync::mpsc::Receiver<ConfigChange>, on_change: &impl 
                 on_change(change);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creating_the_themes_dir_is_a_themes_change() {
+        let dir = Path::new("/cfg");
+        let themes = dir.join(THEMES_DIR);
+        assert_eq!(classify(&themes, &themes), Some(ConfigChange::Themes));
+    }
+
+    #[test]
+    fn classifies_known_files_and_ignores_others() {
+        let themes = Path::new("/cfg/themes");
+        assert_eq!(
+            classify(Path::new("/cfg/settings.json"), themes),
+            Some(ConfigChange::Settings)
+        );
+        assert_eq!(
+            classify(Path::new("/cfg/themes/x.json"), themes),
+            Some(ConfigChange::Themes)
+        );
+        assert_eq!(classify(Path::new("/cfg/other"), themes), None);
     }
 }

@@ -4115,7 +4115,9 @@ dependencies = [
  "ms-keymap",
  "ms-term-core",
  "ms-theme",
+ "serde_json",
  "smol",
+ "tempfile",
  "unicode-width",
 ]
 
