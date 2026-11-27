@@ -3,6 +3,7 @@ mod app_config;
 mod input_router;
 mod keys;
 mod metrics;
+mod palette;
 mod terminal;
 mod theme_apply;
 mod workspace;
@@ -62,6 +63,7 @@ fn main() {
             cx.set_global(ShellConfig {
                 settings,
                 theme,
+                themes,
                 keymap,
                 registry,
             });

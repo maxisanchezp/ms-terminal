@@ -129,6 +129,19 @@ impl TerminalRegistry {
     }
 }
 
+impl TerminalRegistry {
+    /// Ask every live terminal to repaint (after a theme change).
+    pub fn notify_all(cx: &mut App) {
+        let live: Vec<_> = cx
+            .try_global::<Self>()
+            .map(|r| r.0.iter().filter_map(|w| w.upgrade()).collect())
+            .unwrap_or_default();
+        for terminal in live {
+            terminal.update(cx, |_, cx| cx.notify());
+        }
+    }
+}
+
 /// Owns the keystroke interceptor for the app's lifetime (stored as a Global).
 pub struct InputRouter {
     _interceptor: Subscription,
