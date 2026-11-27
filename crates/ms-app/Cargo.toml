@@ -1,0 +1,14 @@
+[package]
+name = "ms-app"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "ms-terminal"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = { version = "0.11" }
+ms-config = { path = "../ms-config" }
+ms-theme = { path = "../ms-theme" }
+ms-term-core = { path = "../ms-term-core" }
