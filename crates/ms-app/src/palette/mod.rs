@@ -3,4 +3,4 @@
 mod fuzzy;
 mod view;
 
-pub use view::{Mode, open};
+pub use view::{Mode, close, open};

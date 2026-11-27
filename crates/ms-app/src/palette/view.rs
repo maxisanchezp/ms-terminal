@@ -57,6 +57,20 @@ fn should_revert(mode: Mode, settled: bool) -> bool {
     mode == Mode::Themes && !settled
 }
 
+/// The open palette, so `close` can revert a theme preview. Weak: the dialog
+/// owns the palette.
+struct ActivePalette(WeakEntity<CommandPalette>);
+
+impl Global for ActivePalette {}
+
+/// Close the open palette (if any), undoing an unconfirmed theme preview.
+pub fn close(window: &mut Window, cx: &mut App) {
+    if let Some(active) = cx.try_global::<ActivePalette>().map(|a| a.0.clone()) {
+        let _ = active.update(cx, |palette, cx| palette.revert_preview(cx));
+    }
+    window.close_dialog(cx);
+}
+
 /// Open the palette as a dialog. Call before the dialog takes focus: the
 /// focused element decides the context stack used to look up shortcuts.
 pub fn open(mode: Mode, window: &mut Window, cx: &mut App) {
@@ -70,6 +84,7 @@ pub fn open(mode: Mode, window: &mut Window, cx: &mut App) {
             .detach();
         model
     });
+    cx.set_global(ActivePalette(palette.downgrade()));
     let initial_focus = Cell::new(true);
     window.open_dialog(cx, move |dialog, window, cx| {
         if initial_focus.replace(false) {
@@ -82,6 +97,14 @@ pub fn open(mode: Mode, window: &mut Window, cx: &mut App) {
             .close_button(false)
             // A backdrop click would dismiss without reverting a theme preview.
             .overlay_closable(mode == Mode::Commands)
+            // Runs on every close the dialog handles itself (Escape on the
+            // dialog, backdrop). `revert_preview` is a no-op once settled.
+            .on_close({
+                let palette = palette.downgrade();
+                move |_, _, cx| {
+                    let _ = palette.update(cx, |p, cx| p.revert_preview(cx));
+                }
+            })
             .child(palette.clone())
     });
 }
@@ -267,7 +290,9 @@ impl Render for CommandPalette {
                         }))
                 })
             });
-        let this = cx.entity();
+        // Weak: the callbacks live in `state`, which this palette owns; a strong
+        // handle would make a cycle and leak both.
+        let this = cx.weak_entity();
         let (on_query, on_select, on_confirm, on_cancel) =
             (this.clone(), this.clone(), this.clone(), this);
         Command::new(&self.state)
@@ -279,12 +304,18 @@ impl Render for CommandPalette {
                 Mode::Themes => "Select a theme...",
             })
             .items(items)
-            .on_query(move |query, _, cx| on_query.update(cx, |p, cx| p.set_query(query, cx)))
-            .on_select(move |ix, _, cx| on_select.update(cx, |p, cx| p.highlight(ix.row, cx)))
-            .on_confirm(move |ix, window, cx| {
-                on_confirm.update(cx, |p, cx| p.confirm(ix.row, window, cx))
+            .on_query(move |query, _, cx| {
+                let _ = on_query.update(cx, |p, cx| p.set_query(query, cx));
             })
-            .on_cancel(move |window, cx| on_cancel.update(cx, |p, cx| p.cancel(window, cx)))
+            .on_select(move |ix, _, cx| {
+                let _ = on_select.update(cx, |p, cx| p.highlight(ix.row, cx));
+            })
+            .on_confirm(move |ix, window, cx| {
+                let _ = on_confirm.update(cx, |p, cx| p.confirm(ix.row, window, cx));
+            })
+            .on_cancel(move |window, cx| {
+                let _ = on_cancel.update(cx, |p, cx| p.cancel(window, cx));
+            })
     }
 }
 

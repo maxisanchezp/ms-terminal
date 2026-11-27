@@ -411,7 +411,7 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|_, _: &crate::actions::command_palette::Toggle, w, cx| {
                     if w.has_active_dialog(cx) {
-                        w.close_dialog(cx);
+                        palette::close(w, cx);
                     } else {
                         palette::open(Mode::Commands, w, cx);
                     }
