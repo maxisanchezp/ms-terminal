@@ -8,7 +8,8 @@ pub const THEMES_DIR: &str = "themes";
 const APP_DIR: &str = "ms-terminal";
 
 /// Pure resolution of the config directory. An empty or relative
-/// `XDG_CONFIG_HOME` is ignored (the XDG spec requires absolute paths).
+/// `XDG_CONFIG_HOME` or `HOME` is treated as unset (the XDG spec requires
+/// absolute paths).
 pub fn config_dir_from(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
     if let Some(xdg) = xdg_config_home {
         let xdg = Path::new(xdg);
@@ -16,7 +17,9 @@ pub fn config_dir_from(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) ->
             return Some(xdg.join(APP_DIR));
         }
     }
-    home.map(|h| Path::new(h).join(".config").join(APP_DIR))
+    let home = Path::new(home?);
+    home.is_absolute()
+        .then(|| home.join(".config").join(APP_DIR))
 }
 
 /// Config directory for the current process environment.
@@ -33,9 +36,22 @@ mod tests {
 
     #[test]
     fn xdg_wins_then_home_fallback() {
-        assert_eq!(config_dir_from(Some("/x".as_ref()), Some("/h".as_ref())), Some("/x/ms-terminal".into()));
-        assert_eq!(config_dir_from(Some("".as_ref()), Some("/h".as_ref())), Some("/h/.config/ms-terminal".into()));
+        assert_eq!(
+            config_dir_from(Some("/x".as_ref()), Some("/h".as_ref())),
+            Some("/x/ms-terminal".into())
+        );
+        assert_eq!(
+            config_dir_from(Some("".as_ref()), Some("/h".as_ref())),
+            Some("/h/.config/ms-terminal".into())
+        );
         assert_eq!(config_dir_from(None, None), None);
+    }
+
+    #[test]
+    fn empty_or_relative_home_is_unset() {
+        assert_eq!(config_dir_from(None, Some("".as_ref())), None);
+        assert_eq!(config_dir_from(None, Some("rel/home".as_ref())), None);
+        assert_eq!(config_dir_from(Some("".as_ref()), Some("".as_ref())), None);
     }
 
     #[test]

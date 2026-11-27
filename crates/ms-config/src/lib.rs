@@ -2,6 +2,8 @@
 
 pub mod paths;
 pub mod settings;
+pub mod watcher;
 
 pub use paths::{KEYMAP_FILE, SETTINGS_FILE, THEMES_DIR, config_dir, config_dir_from};
 pub use settings::{ConfigError, Settings, UsageSettings, parse_settings};
+pub use watcher::{ConfigChange, ConfigWatcher};

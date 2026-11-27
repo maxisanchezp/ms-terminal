@@ -5,6 +5,7 @@ use std::fmt;
 pub enum ConfigError {
     Json(String),
     Invalid(String),
+    Io(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -12,6 +13,7 @@ impl fmt::Display for ConfigError {
         match self {
             ConfigError::Json(m) => write!(f, "invalid JSON: {m}"),
             ConfigError::Invalid(m) => write!(f, "{m}"),
+            ConfigError::Io(m) => write!(f, "I/O error: {m}"),
         }
     }
 }
@@ -69,7 +71,9 @@ fn validate(s: &Settings) -> Result<(), ConfigError> {
         ("terminal_font_size", s.terminal_font_size),
     ] {
         if !FONT_SIZE_RANGE.contains(&size) {
-            return Err(ConfigError::Invalid(format!("{name} must be between 6 and 72")));
+            return Err(ConfigError::Invalid(format!(
+                "{name} must be between 6 and 72"
+            )));
         }
     }
     if s.scrollback_lines > MAX_SCROLLBACK_LINES {
@@ -104,7 +108,10 @@ mod tests {
 
     #[test]
     fn out_of_range_font_size_is_invalid() {
-        assert!(matches!(parse_settings(r#"{"terminal_font_size":0}"#), Err(ConfigError::Invalid(_))));
+        assert!(matches!(
+            parse_settings(r#"{"terminal_font_size":0}"#),
+            Err(ConfigError::Invalid(_))
+        ));
     }
 
     #[test]
@@ -136,12 +143,18 @@ mod tests {
 
     #[test]
     fn boundaries_are_accepted() {
-        let s = parse_settings(r#"{"terminal_font_size":6,"buffer_font_size":72,"scrollback_lines":1000000}"#).unwrap();
+        let s = parse_settings(
+            r#"{"terminal_font_size":6,"buffer_font_size":72,"scrollback_lines":1000000}"#,
+        )
+        .unwrap();
         assert_eq!(s.scrollback_lines, 1_000_000);
     }
 
     #[test]
     fn wrong_type_is_json_error() {
-        assert!(matches!(parse_settings(r#"{"theme":5}"#), Err(ConfigError::Json(_))));
+        assert!(matches!(
+            parse_settings(r#"{"theme":5}"#),
+            Err(ConfigError::Json(_))
+        ));
     }
 }
