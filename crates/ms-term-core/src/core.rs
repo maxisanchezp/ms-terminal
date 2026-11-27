@@ -8,10 +8,11 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 
+use crate::osc7::Osc7Scanner;
 use crate::palette::{Palette, Rgb8};
 use crate::snapshot::{CellView, CursorView, ScreenSnapshot};
 
-/// Events surfaced to the UI. `Cwd` is produced by Task 8, `ChildExit` by Task 10.
+/// Events surfaced to the UI. `Cwd` comes from the OSC 7 scanner, `ChildExit` by Task 10.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TermEvent {
     Title(String),
@@ -78,6 +79,7 @@ fn size(cols: u16, rows: u16) -> GridSize {
 pub struct TerminalCore {
     term: Term<Proxy>,
     parser: Processor,
+    osc7: Osc7Scanner,
     events: EventQueue,
 }
 
@@ -98,12 +100,19 @@ impl TerminalCore {
         Self {
             term,
             parser: Processor::new(),
+            osc7: Osc7Scanner::new(),
             events,
         }
     }
 
     /// Feed PTY output. Partial escape/UTF-8 sequences persist across calls.
     pub fn feed(&mut self, bytes: &[u8]) {
+        let cwds = self.osc7.scan(bytes);
+        if !cwds.is_empty()
+            && let Ok(mut q) = self.events.lock()
+        {
+            q.extend(cwds.into_iter().map(TermEvent::Cwd));
+        }
         self.parser.advance(&mut self.term, bytes);
     }
 
@@ -359,6 +368,16 @@ mod tests {
         assert!(s.display_offset > 0);
         assert!(!s.cursor.visible);
         assert_eq!(s.row_text(0), "line11");
+    }
+    #[test]
+    fn core_emits_cwd_event() {
+        let mut t = core();
+        t.feed(b"\x1b]7;file://h/var\x07");
+        assert!(
+            t.take_events()
+                .iter()
+                .any(|e| matches!(e, TermEvent::Cwd(p) if p == std::path::Path::new("/var")))
+        );
     }
     #[test]
     fn sgr_attributes_set_cell_flags() {
