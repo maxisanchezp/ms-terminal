@@ -1,0 +1,24 @@
+{
+  "name": "ms-midnight",
+  "ui": {
+    "background": "#0f111a",
+    "panel": "#0b0d14",
+    "border": "#1f2233",
+    "foreground": "#a6accd",
+    "muted_foreground": "#676e95",
+    "selection": "#1f2233",
+    "accent": "#82aaff"
+  },
+  "terminal": {
+    "foreground": "#a6accd",
+    "background": "#0f111a",
+    "cursor": "#82aaff",
+    "selection": "#2a2f45",
+    "ansi": [
+      "#1b1e2b", "#ff5370", "#c3e88d", "#ffcb6b",
+      "#82aaff", "#c792ea", "#89ddff", "#a6accd",
+      "#464b5d", "#ff757f", "#d4f0a5", "#ffd98e",
+      "#a2c0ff", "#d7b0f5", "#a8e9ff", "#ffffff"
+    ]
+  }
+}
