@@ -1,0 +1,348 @@
+//! Our keymap is authoritative for every keystroke.
+//!
+//! One app-level interceptor (`cx.intercept_keystrokes`) runs before GPUI's own
+//! keymap, so gpui-kit's Root bindings (Tab, Shift-Tab, Ctrl-C) never see keys
+//! meant for the shell. See `route` for the decision table.
+
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::*;
+use ms_keymap::Keymap;
+use ms_term_core::{TermMode, encode_key};
+
+use crate::app_config::ShellConfig;
+use crate::keys::{is_text_input, to_ms_keystroke};
+use crate::terminal::TerminalView;
+
+/// Contexts that belong to this app, outermost first.
+const OURS: [&str; 3] = ["Workspace", "Editor", "Terminal"];
+
+/// Contexts of gpui-kit that sit above the focused view and are NOT overlays.
+/// Only gpui-base's `Root` (gpui-base-0.11.0/src/root.rs:12, applied at :285)
+/// exists: no dock, tab-panel or title-bar element sets a key context (searched
+/// gpui-base `dock/`, gpui-component `dock/`, `tab/`, `title_bar.rs`).
+const KIT_ALLOWED: [&str; 1] = ["Root"];
+
+/// What the interceptor does with one keystroke.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// An overlay (palette, dialog, ...) owns the key; do nothing.
+    Ignore,
+    /// Our keymap bound it: dispatch this action id and stop propagation.
+    Dispatch(String),
+    /// Unbound key in a terminal: write these bytes to the PTY and stop propagation.
+    Write(Vec<u8>),
+    /// Leave it to GPUI: no stop. Text arrives later via the input handler.
+    Propagate,
+}
+
+fn primary(ctx: &KeyContext) -> Option<&str> {
+    ctx.primary().map(|e| e.key.as_ref())
+}
+
+/// Our contexts (`Workspace`, `Editor`, `Terminal`), in stack order (outer to inner).
+pub fn context_stack(ctx: &[KeyContext]) -> Vec<&'static str> {
+    ctx.iter()
+        .filter_map(|c| {
+            let name = primary(c)?;
+            OURS.iter().find(|o| **o == name).copied()
+        })
+        .collect()
+}
+
+/// True if any context on the stack is neither ours nor gpui-kit's `Root`:
+/// a palette, dialog, popover or input widget owns the keyboard.
+/// Contexts without a primary name (the `os=linux` default) are ignored.
+pub fn overlay_active(ctx: &[KeyContext]) -> bool {
+    ctx.iter()
+        .filter_map(primary)
+        .any(|n| !OURS.contains(&n) && !KIT_ALLOWED.contains(&n))
+}
+
+/// Decide what to do with `k`. Order: overlays first, then our keymap, then
+/// terminal passthrough for unbound keys.
+///
+/// `composing` is true while the focused terminal holds IME preedit text; keys
+/// without Ctrl/Alt are then left to the IME.
+pub fn route(
+    keymap: &Keymap,
+    k: &gpui_kit::Keystroke,
+    contexts: &[KeyContext],
+    mode: TermMode,
+    composing: bool,
+) -> Route {
+    if overlay_active(contexts) {
+        return Route::Ignore;
+    }
+    let ours = context_stack(contexts);
+    // Workspace-level bindings apply even if no Workspace element is on the path.
+    let mut stack = ours.clone();
+    if stack.first() != Some(&"Workspace") {
+        stack.insert(0, "Workspace");
+    }
+    let ms = to_ms_keystroke(k);
+    if let Some(action) = keymap.resolve(&ms, &stack) {
+        return Route::Dispatch(action.to_string());
+    }
+    if ours.last() != Some(&"Terminal") {
+        return Route::Propagate;
+    }
+    // Typed text (plain, shifted, dead-key/compose result) reaches the PTY once,
+    // through the input handler. Encoding it here too would double it.
+    if is_text_input(k) || (composing && !ms.ctrl && !ms.alt) {
+        return Route::Propagate;
+    }
+    match encode_key(&ms, mode) {
+        Some(bytes) => Route::Write(bytes),
+        None => Route::Propagate,
+    }
+}
+
+/// Every live terminal, so the interceptor can find the focused one.
+#[derive(Default)]
+pub struct TerminalRegistry(Vec<WeakEntity<TerminalView>>);
+
+impl Global for TerminalRegistry {}
+
+impl TerminalRegistry {
+    pub fn register(view: WeakEntity<TerminalView>, cx: &mut App) {
+        let registry = cx.default_global::<Self>();
+        registry.0.retain(|w| w.upgrade().is_some());
+        registry.0.push(view);
+    }
+
+    fn focused(window: &Window, cx: &App) -> Option<Entity<TerminalView>> {
+        cx.try_global::<Self>()?
+            .0
+            .iter()
+            .filter_map(|w| w.upgrade())
+            .find(|t| t.read(cx).is_focused(window))
+    }
+}
+
+/// Owns the keystroke interceptor for the app's lifetime (stored as a Global).
+pub struct InputRouter {
+    _interceptor: Subscription,
+}
+
+impl Global for InputRouter {}
+
+impl InputRouter {
+    pub fn install(cx: &mut App) {
+        let interceptor = cx.intercept_keystrokes(on_keystroke);
+        cx.set_global(Self {
+            _interceptor: interceptor,
+        });
+    }
+}
+
+fn on_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
+    let terminal = TerminalRegistry::focused(window, cx);
+    let (mode, composing) = terminal.as_ref().map_or((TermMode::empty(), false), |t| {
+        let view = t.read(cx);
+        (view.handle().with_core(|c| c.mode()), view.is_composing())
+    });
+    let route = route(
+        &cx.global::<ShellConfig>().keymap,
+        &event.keystroke,
+        &event.context_stack,
+        mode,
+        composing,
+    );
+    match route {
+        Route::Ignore | Route::Propagate => {}
+        Route::Dispatch(name) => {
+            match cx.build_action(&name, None) {
+                Ok(action) => window.dispatch_action(action, cx),
+                Err(_) => window.defer(cx, move |window, cx| {
+                    window.push_notification(
+                        Notification::error(format!("Unknown command: {name}")),
+                        cx,
+                    );
+                }),
+            }
+            cx.stop_propagation();
+        }
+        Route::Write(bytes) => {
+            if let Some(terminal) = terminal {
+                terminal.read(cx).handle().write(bytes);
+                cx.stop_propagation();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::tests::gk;
+    // `gpui_kit::*` also exports a `test` attribute macro; keep the std one.
+    use std::prelude::v1::test;
+
+    fn ctx(names: &[&str]) -> Vec<KeyContext> {
+        names
+            .iter()
+            .map(|n| KeyContext::parse(n).unwrap())
+            .collect()
+    }
+    fn in_terminal() -> Vec<KeyContext> {
+        ctx(&["Root", "Workspace", "Terminal"])
+    }
+    fn go(k: gpui_kit::Keystroke, contexts: &[KeyContext]) -> Route {
+        route(&Keymap::defaults(), &k, contexts, TermMode::empty(), false)
+    }
+    fn write(bytes: &[u8]) -> Route {
+        Route::Write(bytes.to_vec())
+    }
+
+    #[test]
+    fn context_stack_keeps_ours_in_order() {
+        let c = ctx(&["Root", "Workspace", "TabPanel", "Terminal"]);
+        assert_eq!(context_stack(&c), ["Workspace", "Terminal"]);
+        let c = ctx(&["Root", "Workspace", "Editor"]);
+        assert_eq!(context_stack(&c), ["Workspace", "Editor"]);
+    }
+
+    #[test]
+    fn context_stack_uses_the_primary_name_only() {
+        let c = vec![KeyContext::parse("Terminal mode=normal").unwrap()];
+        assert_eq!(context_stack(&c), ["Terminal"]);
+        assert!(context_stack(&[KeyContext::parse("Input mode=editor").unwrap()]).is_empty());
+    }
+
+    #[test]
+    fn root_and_ours_are_not_overlays() {
+        assert!(!overlay_active(&in_terminal()));
+        assert!(!overlay_active(&[]));
+        // The default os= context has no primary name.
+        let os = KeyContext::new_with_defaults(gpui_kit::OperatingSystem::Linux);
+        let mut c = vec![os];
+        c.extend(in_terminal());
+        assert!(!overlay_active(&c));
+    }
+
+    #[test]
+    fn palette_context_is_overlay() {
+        assert!(overlay_active(&ctx(&["Root", "Workspace", "Command"])));
+        assert!(overlay_active(&ctx(&[
+            "Root",
+            "Dialog",
+            "Input mode=editor"
+        ])));
+    }
+
+    #[test]
+    fn ctrl_p_in_terminal_resolves_to_none() {
+        let ks = crate::keys::to_ms_keystroke(&gk("c", "p", None));
+        assert_eq!(
+            Keymap::defaults().resolve(&ks, &["Workspace", "Terminal"]),
+            None
+        );
+    }
+
+    #[test]
+    fn overlay_ignores_everything() {
+        let c = ctx(&["Root", "Workspace", "Command"]);
+        assert_eq!(go(gk("cs", "p", None), &c), Route::Ignore);
+        assert_eq!(go(gk("", "tab", None), &c), Route::Ignore);
+    }
+
+    #[test]
+    fn bound_keys_dispatch_even_in_a_terminal() {
+        let c = in_terminal();
+        assert_eq!(
+            go(gk("cs", "p", None), &c),
+            Route::Dispatch("command_palette::Toggle".into())
+        );
+        assert_eq!(
+            go(gk("cs", "c", None), &c),
+            Route::Dispatch("terminal::Copy".into())
+        );
+        assert_eq!(
+            go(gk("cs", "v", None), &c),
+            Route::Dispatch("terminal::Paste".into())
+        );
+        assert_eq!(
+            go(gk("c", "tab", None), &c),
+            Route::Dispatch("workspace::NextTab".into())
+        );
+    }
+
+    #[test]
+    fn unbound_keys_in_a_terminal_reach_the_shell_as_bytes() {
+        let c = in_terminal();
+        assert_eq!(go(gk("", "tab", None), &c), write(b"\t"));
+        assert_eq!(go(gk("s", "tab", None), &c), write(b"\x1b[Z"));
+        assert_eq!(go(gk("c", "c", None), &c), write(&[0x03]));
+        assert_eq!(go(gk("c", "p", None), &c), write(&[0x10]));
+        assert_eq!(go(gk("c", "n", None), &c), write(&[0x0e]));
+        assert_eq!(go(gk("c", "f", None), &c), write(&[0x06]));
+        assert_eq!(go(gk("", "enter", None), &c), write(b"\r"));
+        assert_eq!(go(gk("", "up", None), &c), write(b"\x1b[A"));
+        assert_eq!(go(gk("a", "b", Some("b")), &c), write(b"\x1bb"));
+        assert_eq!(go(gk("a", "f", Some("f")), &c), write(b"\x1bf"));
+    }
+
+    #[test]
+    fn arrows_follow_application_cursor_mode() {
+        let r = route(
+            &Keymap::defaults(),
+            &gk("", "up", None),
+            &in_terminal(),
+            TermMode::APP_CURSOR,
+            false,
+        );
+        assert_eq!(r, write(b"\x1bOA"));
+    }
+
+    #[test]
+    fn ctrl_q_quits_outside_a_terminal_only() {
+        assert_eq!(
+            go(gk("c", "q", None), &ctx(&["Root", "Workspace"])),
+            Route::Dispatch("workspace::Quit".into())
+        );
+        assert_eq!(go(gk("c", "q", None), &in_terminal()), write(&[0x11]));
+    }
+
+    #[test]
+    fn typed_text_is_left_to_the_input_handler() {
+        let c = in_terminal();
+        assert_eq!(go(gk("", "a", Some("a")), &c), Route::Propagate);
+        assert_eq!(go(gk("s", "a", Some("A")), &c), Route::Propagate);
+        assert_eq!(go(gk("", "space", Some(" ")), &c), Route::Propagate);
+        // Dead key + e composed to é: key is the keysym name, never "e".
+        assert_eq!(go(gk("", "eacute", Some("é")), &c), Route::Propagate);
+        // The dead key press itself carries no text.
+        assert_eq!(go(gk("", "dead_acute", None), &c), Route::Propagate);
+    }
+
+    #[test]
+    fn keys_while_composing_are_left_to_the_ime() {
+        let c = in_terminal();
+        let r = |k| route(&Keymap::defaults(), &k, &c, TermMode::empty(), true);
+        assert_eq!(r(gk("", "enter", None)), Route::Propagate);
+        assert_eq!(r(gk("", "backspace", None)), Route::Propagate);
+        // Control chords still reach the shell.
+        assert_eq!(r(gk("c", "c", None)), write(&[0x03]));
+    }
+
+    #[test]
+    fn unbound_keys_outside_a_terminal_are_left_alone() {
+        let c = ctx(&["Root", "Workspace", "Editor"]);
+        assert_eq!(go(gk("", "tab", None), &c), Route::Propagate);
+        assert_eq!(go(gk("c", "c", None), &c), Route::Propagate);
+        assert_eq!(
+            go(gk("c", "f", None), &c),
+            Route::Dispatch("editor::Find".into())
+        );
+    }
+
+    #[test]
+    fn bindings_work_with_no_focused_element() {
+        let c = ctx(&["Root"]);
+        assert_eq!(
+            go(gk("cs", "p", None), &c),
+            Route::Dispatch("command_palette::Toggle".into())
+        );
+    }
+}

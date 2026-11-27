@@ -5,7 +5,21 @@
       "ctrl-shift-f": "workspace::SearchAllFiles",
       "ctrl-p": "file_finder::Toggle",
       "ctrl-shift-e": "workspace::ToggleExplorer",
-      "ctrl-shift-g": "workspace::ToggleGitPanel"
+      "ctrl-shift-g": "workspace::ToggleGitPanel",
+      "ctrl-shift-t": "workspace::NewTerminal",
+      "ctrl-shift-w": "workspace::CloseTab",
+      "ctrl-shift-d": "workspace::SplitRight",
+      "ctrl-shift-alt-d": "workspace::SplitDown",
+      "ctrl-tab": "workspace::NextTab",
+      "ctrl-shift-tab": "workspace::PrevTab",
+      "ctrl-alt-left": "workspace::FocusPaneLeft",
+      "ctrl-alt-right": "workspace::FocusPaneRight",
+      "ctrl-alt-up": "workspace::FocusPaneUp",
+      "ctrl-alt-down": "workspace::FocusPaneDown",
+      "ctrl-=": "workspace::FontLarger",
+      "ctrl--": "workspace::FontSmaller",
+      "ctrl-0": "workspace::FontReset",
+      "ctrl-q": "workspace::Quit"
     }
   },
   {
@@ -18,6 +32,7 @@
     "context": "Terminal",
     "bindings": {
       "ctrl-p": null,
+      "ctrl-q": null,
       "ctrl-shift-c": "terminal::Copy",
       "ctrl-shift-v": "terminal::Paste"
     }
