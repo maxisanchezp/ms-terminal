@@ -1,6 +1,6 @@
 //! Terminal cell metrics and grid sizing.
 
-use gpui_kit::{Pixels, Size, Window, font, px};
+use gpui_kit::{Pixels, SharedString, Size, Window, font, px};
 
 /// Size of one terminal cell in logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -10,43 +10,113 @@ pub struct CellMetrics {
     pub ascent: Pixels,
 }
 
-/// First candidate for which `is_direct` holds.
-fn pick_direct<'a>(
-    candidates: &[&'a str],
-    mut is_direct: impl FnMut(&str) -> bool,
-) -> Option<&'a str> {
-    candidates.iter().copied().find(|c| is_direct(c))
+const MONO_FALLBACKS: [&str; 5] = [
+    "JetBrains Mono",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Noto Sans Mono",
+    "Lilex",
+];
+
+/// Candidate family names in priority order, without duplicates.
+///
+/// The literal "monospace" is skipped: GPUI's Linux backend matches
+/// names literally and never consults fontconfig aliases.
+fn mono_candidates(requested: &str, fontconfig: Option<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let all = std::iter::once(requested.to_string())
+        .chain(fontconfig)
+        .chain(MONO_FALLBACKS.iter().map(|s| s.to_string()))
+        .chain(std::iter::once(".ZedMono".to_string()));
+    for name in all {
+        let name = name.trim().to_string();
+        if name.is_empty() || name == "monospace" || out.contains(&name) {
+            continue;
+        }
+        out.push(name);
+    }
+    out
+}
+
+/// The family fontconfig picks for `pattern`, if `fc-match` works.
+fn fontconfig_family(pattern: &str) -> Option<String> {
+    let out = std::process::Command::new("fc-match")
+        .arg("-f")
+        .arg("%{family[0]}")
+        .arg(pattern)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    // `family[0]` may still hold a comma-separated list; take the first.
+    let first = text.split(',').next()?.trim().to_string();
+    (!first.is_empty()).then_some(first)
+}
+
+/// Resolve a concrete monospace family name.
+///
+/// Use the returned name for both measuring and painting.
+/// Order:
+/// 1. `requested`, if it resolves directly.
+/// 2. The family `fc-match` picks for `requested`
+///    (or "monospace"), if it resolves directly.
+/// 3. JetBrains Mono, DejaVu Sans Mono, Liberation Mono,
+///    Noto Sans Mono, Lilex, then ".ZedMono".
+/// 4. GPUI's own fallback for `requested` (starts with .ZedMono).
+///
+/// A family counts only if `get_font_for_id` reports that family,
+/// because GPUI silently substitutes a fallback font otherwise.
+pub fn resolve_mono_family(requested: &str, window: &Window) -> SharedString {
+    let ts = window.text_system();
+    let is_direct = |name: &str| {
+        let id = ts.resolve_font(&font(name.to_string()));
+        ts.get_font_for_id(id)
+            .is_some_and(|f| f.family.as_ref() == name)
+    };
+    // Cheap path first: skip `fc-match` when the request resolves.
+    if requested != "monospace"
+        && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| is_direct(requested)))
+            .unwrap_or(false)
+    {
+        return requested.to_string().into();
+    }
+    let pattern = if requested.is_empty() {
+        "monospace"
+    } else {
+        requested
+    };
+    for name in mono_candidates(requested, fontconfig_family(pattern)) {
+        if is_direct(&name) {
+            return name.into();
+        }
+    }
+    // Last resort: GPUI's own fallback stack. `resolve_font` panics only
+    // if the whole stack is missing, so the catch is reachable only then.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let id = ts.resolve_font(&font(requested.to_string()));
+        ts.get_font_for_id(id)
+            .map(|f| f.family)
+            .unwrap_or_else(|| requested.to_string().into())
+    }))
+    .unwrap_or_else(|_| ".ZedMono".into())
 }
 
 /// Measure the cell for `font_family` at `font_size`.
 ///
-/// Tries `font_family`, then "monospace".
-/// A family counts only if it resolves directly,
-/// because GPUI silently substitutes its UI font otherwise.
-/// If neither resolves, GPUI's default font stack is used.
-/// If even that is missing, the cell is approximated.
-/// Never panics.
+/// Measures the family from [`resolve_mono_family`].
+/// Painting code must call that function too and use the same name.
+/// If measuring fails, the cell is approximated. Never panics.
 pub fn measure_cell(font_family: &str, font_size: f32, window: &Window) -> CellMetrics {
     let size = px(font_size);
+    let family = resolve_mono_family(font_family, window);
     let ts = window.text_system();
-    let measure = |family: &str| {
-        let id = ts.resolve_font(&font(family.to_string()));
+    let measured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let id = ts.resolve_font(&font(family.clone()));
         let width = ts.advance(id, size, 'm').ok()?.width;
         Some((width, ts.ascent(id, size)))
-    };
-    let direct = pick_direct(&[font_family, "monospace"], |family| {
-        let name = family.to_string();
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let id = ts.resolve_font(&font(name.clone()));
-            ts.get_font_for_id(id)
-                .is_some_and(|f| f.family.as_ref() == name)
-        }))
-        .unwrap_or(false)
-    });
-    // `resolve_font` panics only if the whole fallback stack is missing,
-    // so the catch below is a last resort.
-    let family = direct.unwrap_or(".SystemUIFont");
-    let measured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| measure(family)));
+    }));
     if let Ok(Some((width, ascent))) = measured {
         return CellMetrics {
             width,
@@ -88,11 +158,26 @@ mod tests {
     }
 
     #[test]
-    fn pick_direct_skips_non_direct() {
-        let got = pick_direct(&["Missing", "monospace"], |f| f == "monospace");
-        assert_eq!(got, Some("monospace"));
-        assert_eq!(pick_direct(&["a", "b"], |_| false), None);
-        assert_eq!(pick_direct(&["a", "b"], |_| true), Some("a"));
+    fn candidates_put_request_then_fontconfig_first() {
+        let c = mono_candidates("Fira Code", Some("Iosevka".into()));
+        assert_eq!(&c[..3], ["Fira Code", "Iosevka", "JetBrains Mono"]);
+        assert_eq!(c.last().map(String::as_str), Some(".ZedMono"));
+    }
+
+    #[test]
+    fn candidates_skip_literal_monospace() {
+        let c = mono_candidates("monospace", Some("JetBrainsMono Nerd Font".into()));
+        assert_eq!(c[0], "JetBrainsMono Nerd Font");
+        assert!(!c.iter().any(|n| n == "monospace"));
+    }
+
+    #[test]
+    fn candidates_dedupe_and_ignore_empty_fontconfig() {
+        let c = mono_candidates("DejaVu Sans Mono", Some("DejaVu Sans Mono".into()));
+        assert_eq!(c.iter().filter(|n| *n == "DejaVu Sans Mono").count(), 1);
+        assert_eq!(c[0], "DejaVu Sans Mono");
+        let d = mono_candidates("monospace", Some("  ".into()));
+        assert_eq!(d[0], "JetBrains Mono");
     }
 
     #[test]
