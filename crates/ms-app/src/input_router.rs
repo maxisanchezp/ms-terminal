@@ -92,6 +92,12 @@ pub fn route(
     if is_text_input(k) || (composing && !ms.ctrl && !ms.alt) {
         return Route::Propagate;
     }
+    // On Linux a plain printable key always carries key_char. One without it
+    // was consumed by an xkb compose sequence (e.g. the `'` in Compose ' e);
+    // the composed text arrives later through the input handler.
+    if !ms.ctrl && !ms.alt && !ms.super_key && ms.key.chars().count() == 1 {
+        return Route::Propagate;
+    }
     match encode_key(&ms, mode) {
         Some(bytes) => Route::Write(bytes),
         None => Route::Propagate,
@@ -314,6 +320,17 @@ mod tests {
         assert_eq!(go(gk("", "eacute", Some("é")), &c), Route::Propagate);
         // The dead key press itself carries no text.
         assert_eq!(go(gk("", "dead_acute", None), &c), Route::Propagate);
+    }
+
+    #[test]
+    fn compose_consumed_keys_do_not_leak_to_the_pty() {
+        let c = in_terminal();
+        // Compose ' e: the middle key has no key_char and no preedit.
+        assert_eq!(go(gk("", "'", None), &c), Route::Propagate);
+        assert_eq!(go(gk("s", "a", None), &c), Route::Propagate);
+        // Alt chords and plain typed text are unaffected.
+        assert_eq!(go(gk("a", "'", None), &c), write(b"\x1b'"));
+        assert_eq!(go(gk("", "a", Some("a")), &c), Route::Propagate);
     }
 
     #[test]
