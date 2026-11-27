@@ -3,7 +3,11 @@
 use alacritty_terminal::term::TermMode;
 use ms_keymap::Keystroke;
 
-/// Encode a keystroke for the PTY. `None` means nothing should be sent.
+/// Encode a keystroke for the PTY.
+///
+/// Handles named keys and single chars only: the UI must send typed/IME text
+/// directly, and shifted symbols arrive as the already-shifted char.
+/// `None` means nothing should be sent.
 pub fn encode_key(k: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
     if k.super_key {
         return None;
@@ -124,7 +128,7 @@ pub fn encode_paste(text: &str, mode: TermMode) -> Vec<u8> {
         out.extend(END.as_bytes());
         out
     } else {
-        text.replace('\n', "\r").into_bytes()
+        text.replace("\r\n", "\n").replace('\n', "\r").into_bytes()
     }
 }
 
@@ -266,6 +270,10 @@ mod tests {
         assert_eq!(out, b"\x1b[200~xy\x1b[201~".to_vec());
         let body = &out[6..out.len() - 6];
         assert!(!body.windows(6).any(|w| w == b"\x1b[201~"));
+    }
+    #[test]
+    fn plain_paste_normalizes_crlf() {
+        assert_eq!(encode_paste("a\r\nb", TermMode::empty()), b"a\rb".to_vec());
     }
     #[test]
     fn plain_paste_converts_newlines() {
