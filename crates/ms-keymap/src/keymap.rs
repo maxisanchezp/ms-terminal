@@ -234,6 +234,12 @@ mod tests {
     }
 
     #[test]
+    fn non_string_binding_value_is_error() {
+        let r = Keymap::with_user_overrides(&Keymap::defaults(), r#"[{"bindings":{"ctrl-k":42}}]"#);
+        assert!(r.is_err());
+    }
+
+    #[test]
     fn empty_user_file_equals_defaults() {
         let km = Keymap::with_user_overrides(&Keymap::defaults(), "[]").unwrap();
         assert_eq!(
