@@ -12,3 +12,5 @@ gpui-kit = { version = "0.11" }
 ms-config = { path = "../ms-config" }
 ms-theme = { path = "../ms-theme" }
 ms-term-core = { path = "../ms-term-core" }
+smol = "2"
+unicode-width = "0.2"
