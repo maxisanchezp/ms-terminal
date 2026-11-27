@@ -195,6 +195,9 @@ impl TerminalHandle {
 
     /// Flush buffered synchronized output if its deadline has passed.
     /// Returns true if it flushed.
+    ///
+    /// Does not invoke the wakeup callback: the caller must repaint when this
+    /// returns true.
     pub fn flush_sync_if_due(&self, now: Instant) -> bool {
         let evs = {
             let mut c = lock(&self.core);

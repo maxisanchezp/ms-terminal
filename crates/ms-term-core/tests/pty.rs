@@ -109,6 +109,18 @@ fn resize_with_cell_size_reaches_child() {
 }
 
 #[test]
+fn flush_sync_if_due_flushes_only_when_due() {
+    let h = TerminalHandle::spawn(sh("printf '\\033[?2026hstuck'; sleep 2"), || {}).unwrap();
+    assert!(wait_until(|| h.with_core(|c| c.sync_deadline().is_some())));
+    assert_eq!(rows(&h)[0], "");
+    assert!(!h.flush_sync_if_due(Instant::now() - Duration::from_secs(1)));
+    assert_eq!(rows(&h)[0], "");
+    assert!(h.flush_sync_if_due(Instant::now() + Duration::from_secs(1)));
+    assert_eq!(rows(&h)[0], "stuck");
+    assert!(!h.flush_sync_if_due(Instant::now() + Duration::from_secs(1)));
+}
+
+#[test]
 fn resize_zero_does_not_panic() {
     let h = TerminalHandle::spawn(sh("sleep 1"), || {}).unwrap();
     h.resize(GridSize::new(0, 0, 0, 0));
