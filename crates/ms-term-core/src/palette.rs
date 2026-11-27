@@ -98,4 +98,48 @@ mod tests {
         );
         assert_eq!(p.resolve_indexed(1), p.ansi[1]);
     }
+
+    #[test]
+    fn cube_channel_order_is_rgb() {
+        let p = Palette::default_dark();
+        assert_eq!(p.resolve_indexed(21), Rgb8 { r: 0, g: 0, b: 255 });
+        assert_eq!(p.resolve_indexed(46), Rgb8 { r: 0, g: 255, b: 0 });
+    }
+
+    #[test]
+    fn default_dark_constants() {
+        let p = Palette::default_dark();
+        assert_eq!(
+            p.ansi[1],
+            Rgb8 {
+                r: 0xe0,
+                g: 0x6c,
+                b: 0x75
+            }
+        );
+        assert_eq!(
+            p.foreground,
+            Rgb8 {
+                r: 0xab,
+                g: 0xb2,
+                b: 0xbf
+            }
+        );
+        assert_eq!(
+            p.background,
+            Rgb8 {
+                r: 0x28,
+                g: 0x2c,
+                b: 0x34
+            }
+        );
+        assert_eq!(
+            p.cursor,
+            Rgb8 {
+                r: 0x52,
+                g: 0x8b,
+                b: 0xff
+            }
+        );
+    }
 }
