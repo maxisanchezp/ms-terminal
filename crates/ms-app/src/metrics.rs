@@ -10,27 +10,49 @@ pub struct CellMetrics {
     pub ascent: Pixels,
 }
 
+/// First candidate for which `is_direct` holds.
+fn pick_direct<'a>(
+    candidates: &[&'a str],
+    mut is_direct: impl FnMut(&str) -> bool,
+) -> Option<&'a str> {
+    candidates.iter().copied().find(|c| is_direct(c))
+}
+
 /// Measure the cell for `font_family` at `font_size`.
 ///
-/// Falls back to "monospace", then to GPUI's default UI font stack (no `App` is available here for the theme mono font), if the family
-/// cannot be resolved. Never panics.
+/// Tries `font_family`, then "monospace".
+/// A family counts only if it resolves directly,
+/// because GPUI silently substitutes its UI font otherwise.
+/// If neither resolves, GPUI's default font stack is used.
+/// If even that is missing, the cell is approximated.
+/// Never panics.
 pub fn measure_cell(font_family: &str, font_size: f32, window: &Window) -> CellMetrics {
     let size = px(font_size);
     let ts = window.text_system();
-    let candidates = [font_family, "monospace", ".SystemUIFont"];
-    for family in candidates {
-        let resolved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let id = ts.resolve_font(&font(family.to_string()));
-            let width = ts.advance(id, size, 'm').ok()?.width;
-            Some((width, ts.ascent(id, size)))
-        }));
-        if let Ok(Some((width, ascent))) = resolved {
-            return CellMetrics {
-                width,
-                height: px((font_size * 1.3).round()),
-                ascent,
-            };
-        }
+    let measure = |family: &str| {
+        let id = ts.resolve_font(&font(family.to_string()));
+        let width = ts.advance(id, size, 'm').ok()?.width;
+        Some((width, ts.ascent(id, size)))
+    };
+    let direct = pick_direct(&[font_family, "monospace"], |family| {
+        let name = family.to_string();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let id = ts.resolve_font(&font(name.clone()));
+            ts.get_font_for_id(id)
+                .is_some_and(|f| f.family.as_ref() == name)
+        }))
+        .unwrap_or(false)
+    });
+    // `resolve_font` panics only if the whole fallback stack is missing,
+    // so the catch below is a last resort.
+    let family = direct.unwrap_or(".SystemUIFont");
+    let measured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| measure(family)));
+    if let Ok(Some((width, ascent))) = measured {
+        return CellMetrics {
+            width,
+            height: px((font_size * 1.3).round()),
+            ascent,
+        };
     }
     // Last resort: approximate a monospace cell from the font size.
     CellMetrics {
@@ -63,6 +85,14 @@ mod tests {
             height: px(18.0),
             ascent: px(14.0),
         }
+    }
+
+    #[test]
+    fn pick_direct_skips_non_direct() {
+        let got = pick_direct(&["Missing", "monospace"], |f| f == "monospace");
+        assert_eq!(got, Some("monospace"));
+        assert_eq!(pick_direct(&["a", "b"], |_| false), None);
+        assert_eq!(pick_direct(&["a", "b"], |_| true), Some("a"));
     }
 
     #[test]
