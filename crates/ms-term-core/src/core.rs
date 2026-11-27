@@ -1,0 +1,363 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
+
+use crate::palette::{Palette, Rgb8};
+use crate::snapshot::{CellView, CursorView, ScreenSnapshot};
+
+/// Events surfaced to the UI. `Cwd` is produced by Task 8, `ChildExit` by Task 10.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TermEvent {
+    Title(String),
+    ResetTitle,
+    Bell,
+    ClipboardStore(String),
+    PtyWrite(String),
+    Cwd(PathBuf),
+    ChildExit(Option<i32>),
+    Wakeup,
+}
+
+type EventQueue = Arc<Mutex<Vec<TermEvent>>>;
+
+#[derive(Clone)]
+struct Proxy {
+    queue: EventQueue,
+}
+
+impl EventListener for Proxy {
+    fn send_event(&self, event: Event) {
+        // Wakeup is mapped (not dropped) so callers can use it as a redraw hint.
+        // ClipboardLoad (OSC 52 read) is ignored on purpose: it would let any
+        // program read the user's clipboard.
+        let mapped = match event {
+            Event::Title(t) => TermEvent::Title(t),
+            Event::ResetTitle => TermEvent::ResetTitle,
+            Event::Bell => TermEvent::Bell,
+            Event::ClipboardStore(_, text) => TermEvent::ClipboardStore(text),
+            Event::PtyWrite(s) => TermEvent::PtyWrite(s),
+            Event::Wakeup => TermEvent::Wakeup,
+            _ => return,
+        };
+        if let Ok(mut q) = self.queue.lock() {
+            q.push(mapped);
+        }
+    }
+}
+
+struct GridSize {
+    cols: usize,
+    rows: usize,
+}
+
+impl Dimensions for GridSize {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+fn size(cols: u16, rows: u16) -> GridSize {
+    GridSize {
+        cols: cols.max(1) as usize,
+        rows: rows.max(1) as usize,
+    }
+}
+
+pub struct TerminalCore {
+    term: Term<Proxy>,
+    parser: Processor,
+    events: EventQueue,
+}
+
+impl TerminalCore {
+    pub fn new(cols: u16, rows: u16, scrollback: usize) -> Self {
+        let events: EventQueue = Arc::default();
+        let config = Config {
+            scrolling_history: scrollback,
+            ..Default::default()
+        };
+        let term = Term::new(
+            config,
+            &size(cols, rows),
+            Proxy {
+                queue: events.clone(),
+            },
+        );
+        Self {
+            term,
+            parser: Processor::new(),
+            events,
+        }
+    }
+
+    /// Feed PTY output. Partial escape/UTF-8 sequences persist across calls.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.parser.advance(&mut self.term, bytes);
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.term.resize(size(cols, rows));
+    }
+
+    pub fn take_events(&mut self) -> Vec<TermEvent> {
+        match self.events.lock() {
+            Ok(mut q) => std::mem::take(&mut *q),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn mode(&self) -> TermMode {
+        *self.term.mode()
+    }
+
+    pub fn scroll_display(&mut self, delta_lines: i32) {
+        self.term.scroll_display(Scroll::Delta(delta_lines));
+    }
+
+    pub fn snapshot(&self, palette: &Palette) -> ScreenSnapshot {
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let rows = grid.screen_lines();
+        let offset = grid.display_offset();
+        let colors = self.term.colors();
+
+        let resolve = |color: Color, is_fg: bool| -> Rgb8 {
+            match color {
+                Color::Spec(c) => Rgb8 {
+                    r: c.r,
+                    g: c.g,
+                    b: c.b,
+                },
+                Color::Indexed(i) => match colors[i as usize] {
+                    Some(c) => Rgb8 {
+                        r: c.r,
+                        g: c.g,
+                        b: c.b,
+                    },
+                    None => palette.resolve_indexed(i),
+                },
+                Color::Named(n) => match n {
+                    NamedColor::Foreground => palette.foreground,
+                    NamedColor::Background => palette.background,
+                    NamedColor::Cursor => palette.cursor,
+                    n if (n as usize) < 16 => palette.ansi[n as usize],
+                    NamedColor::BrightForeground | NamedColor::DimForeground => palette.foreground,
+                    _ => {
+                        // Dim* ANSI colours: fall back to fg/bg per the ruling.
+                        if is_fg {
+                            palette.foreground
+                        } else {
+                            palette.background
+                        }
+                    }
+                },
+            }
+        };
+
+        let cells = (0..rows)
+            .map(|r| {
+                let line = Line(r as i32 - offset as i32);
+                (0..cols)
+                    .map(|c| {
+                        let cell = &grid[line][Column(c)];
+                        CellView {
+                            ch: cell.c,
+                            fg: resolve(cell.fg, true),
+                            bg: resolve(cell.bg, false),
+                            bold: cell.flags.contains(Flags::BOLD),
+                            italic: cell.flags.contains(Flags::ITALIC),
+                            underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
+                            inverse: cell.flags.contains(Flags::INVERSE),
+                            wide: cell.flags.contains(Flags::WIDE_CHAR),
+                            wide_spacer: cell.flags.contains(Flags::WIDE_CHAR_SPACER),
+                            hyperlink: cell.hyperlink().map(|h| h.uri().to_string()),
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let point = grid.cursor.point;
+        let cursor = CursorView {
+            row: (point.line.0.max(0) as u16).min(rows.saturating_sub(1) as u16),
+            col: point.column.0 as u16,
+            visible: self.term.mode().contains(TermMode::SHOW_CURSOR) && offset == 0,
+        };
+
+        ScreenSnapshot {
+            cols: cols as u16,
+            rows: rows as u16,
+            cells,
+            cursor,
+            display_offset: offset,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn core() -> TerminalCore {
+        TerminalCore::new(20, 5, 100)
+    }
+    fn dark() -> Palette {
+        Palette::default_dark()
+    }
+
+    #[test]
+    fn plain_text_appears() {
+        let mut t = core();
+        t.feed(b"hello");
+        assert_eq!(t.snapshot(&dark()).row_text(0), "hello");
+    }
+    #[test]
+    fn crlf_moves_to_next_row() {
+        let mut t = core();
+        t.feed(b"a\r\nb");
+        let s = t.snapshot(&dark());
+        assert_eq!((s.row_text(0).as_str(), s.row_text(1).as_str()), ("a", "b"));
+    }
+    #[test]
+    fn truecolor_foreground() {
+        let mut t = core();
+        t.feed(b"\x1b[38;2;10;20;30mX");
+        assert_eq!(
+            t.snapshot(&dark()).cells[0][0].fg,
+            Rgb8 {
+                r: 10,
+                g: 20,
+                b: 30
+            }
+        );
+    }
+    #[test]
+    fn indexed_256_colour_uses_cube() {
+        let mut t = core();
+        t.feed(b"\x1b[38;5;196mX");
+        assert_eq!(
+            t.snapshot(&dark()).cells[0][0].fg,
+            Rgb8 { r: 255, g: 0, b: 0 }
+        );
+    }
+    #[test]
+    fn osc4_overrides_indexed_colour() {
+        let mut t = core();
+        t.feed(b"\x1b]4;196;rgb:11/22/33\x07\x1b[38;5;196mX");
+        assert_eq!(
+            t.snapshot(&dark()).cells[0][0].fg,
+            Rgb8 {
+                r: 0x11,
+                g: 0x22,
+                b: 0x33
+            }
+        );
+    }
+    #[test]
+    fn named_colour_uses_palette() {
+        let mut t = core();
+        t.feed(b"\x1b[31mX");
+        let p = dark();
+        assert_eq!(t.snapshot(&p).cells[0][0].fg, p.ansi[1]);
+    }
+    #[test]
+    fn utf8_split_across_feeds() {
+        let mut t = core();
+        let bytes = "héllo🚀".as_bytes();
+        for b in bytes {
+            t.feed(std::slice::from_ref(b));
+        }
+        assert_eq!(t.snapshot(&dark()).row_text(0), "héllo🚀");
+    }
+    #[test]
+    fn wide_char_marks_spacer() {
+        let mut t = core();
+        t.feed("日".as_bytes());
+        let s = t.snapshot(&dark());
+        assert!(s.cells[0][0].wide && s.cells[0][1].wide_spacer);
+    }
+    #[test]
+    fn cursor_position_tracks_output() {
+        let mut t = core();
+        t.feed(b"abc");
+        let c = t.snapshot(&dark()).cursor;
+        assert_eq!((c.row, c.col), (0, 3));
+        assert!(c.visible);
+    }
+    #[test]
+    fn hidden_cursor_is_not_visible() {
+        let mut t = core();
+        t.feed(b"\x1b[?25l");
+        assert!(!t.snapshot(&dark()).cursor.visible);
+    }
+    #[test]
+    fn title_event() {
+        let mut t = core();
+        t.feed(b"\x1b]0;my title\x07");
+        assert!(
+            t.take_events()
+                .iter()
+                .any(|e| matches!(e, TermEvent::Title(s) if s == "my title"))
+        );
+    }
+    #[test]
+    fn device_status_report_produces_pty_write() {
+        let mut t = core();
+        t.feed(b"\x1b[6n");
+        assert!(
+            t.take_events()
+                .iter()
+                .any(|e| matches!(e, TermEvent::PtyWrite(s) if s == "\x1b[1;1R"))
+        );
+    }
+    #[test]
+    fn osc8_hyperlink_on_cell() {
+        let mut t = core();
+        t.feed(b"\x1b]8;;https://example.com\x1b\\L\x1b]8;;\x1b\\");
+        assert_eq!(
+            t.snapshot(&dark()).cells[0][0].hyperlink.as_deref(),
+            Some("https://example.com")
+        );
+    }
+    #[test]
+    fn clipboard_load_is_ignored() {
+        let mut t = core();
+        t.feed(b"\x1b]52;c;?\x07");
+        assert!(
+            t.take_events()
+                .iter()
+                .all(|e| !matches!(e, TermEvent::PtyWrite(_)))
+        );
+    }
+    #[test]
+    fn resize_to_zero_is_clamped() {
+        let mut t = core();
+        t.resize(0, 0);
+        let s = t.snapshot(&dark());
+        assert_eq!((s.cols, s.rows), (1, 1));
+    }
+    #[test]
+    fn scrollback_is_reachable() {
+        let mut t = core();
+        for i in 0..20 {
+            t.feed(format!("line{i}\r\n").as_bytes());
+        }
+        t.scroll_display(5);
+        let s = t.snapshot(&dark());
+        assert!(s.display_offset > 0);
+        assert!(!s.cursor.visible);
+        assert_eq!(s.row_text(0), "line11");
+    }
+}
