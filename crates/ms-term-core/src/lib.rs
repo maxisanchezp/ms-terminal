@@ -6,6 +6,7 @@ mod input;
 mod osc7;
 mod palette;
 mod pty;
+mod selection;
 mod snapshot;
 
 pub use alacritty_terminal::term::TermMode;
@@ -13,4 +14,26 @@ pub use core::{TermEvent, TerminalCore};
 pub use input::{encode_key, encode_paste};
 pub use palette::{Palette, Rgb8};
 pub use pty::{SpawnOptions, TerminalHandle};
+pub use selection::{GridPoint, SelectionKind};
 pub use snapshot::{CellView, CursorView, ScreenSnapshot};
+
+/// Terminal grid size in cells plus the pixel size of one cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridSize {
+    pub cols: u16,
+    pub rows: u16,
+    pub cell_width: u16,
+    pub cell_height: u16,
+}
+
+impl GridSize {
+    /// Builds a size with every field clamped to at least 1.
+    pub fn new(cols: u16, rows: u16, cell_width: u16, cell_height: u16) -> Self {
+        Self {
+            cols: cols.max(1),
+            rows: rows.max(1),
+            cell_width: cell_width.max(1),
+            cell_height: cell_height.max(1),
+        }
+    }
+}

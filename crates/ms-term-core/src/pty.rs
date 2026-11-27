@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use alacritty_terminal::event::{OnResize, WindowSize};
 use alacritty_terminal::tty::{self, Options, Pty, Shell};
 
+use crate::GridSize;
 use crate::core::{TermEvent, TerminalCore};
 
 const EVENT_QUEUE_CAP: usize = 1024;
@@ -33,12 +34,13 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn window_size(cols: u16, rows: u16) -> WindowSize {
+fn window_size(size: GridSize) -> WindowSize {
+    let size = GridSize::new(size.cols, size.rows, size.cell_width, size.cell_height);
     WindowSize {
-        num_lines: rows.max(1),
-        num_cols: cols.max(1),
-        cell_width: 1,
-        cell_height: 1,
+        num_lines: size.rows,
+        num_cols: size.cols,
+        cell_width: size.cell_width,
+        cell_height: size.cell_height,
     }
 }
 
@@ -71,7 +73,11 @@ impl TerminalHandle {
             drain_on_exit: false,
             env,
         };
-        let pty = tty::new(&options, window_size(opts.cols, opts.rows), 0)?;
+        let pty = tty::new(
+            &options,
+            window_size(GridSize::new(opts.cols, opts.rows, 1, 1)),
+            0,
+        )?;
         // alacritty sets O_NONBLOCK for its poll loop; our threads use blocking I/O.
         let master_fd = pty.file().as_raw_fd();
         // SAFETY: fd is valid and owned by `pty`, which is alive here.
@@ -179,11 +185,34 @@ impl TerminalHandle {
         }
     }
 
-    pub fn resize(&self, cols: u16, rows: u16) {
-        lock(&self.core).resize(cols, rows);
+    pub fn resize(&self, size: GridSize) {
+        let size = GridSize::new(size.cols, size.rows, size.cell_width, size.cell_height);
+        lock(&self.core).resize(size.cols, size.rows);
         if let Some(pty) = lock(&self.pty).as_mut() {
-            pty.on_resize(window_size(cols, rows));
+            pty.on_resize(window_size(size));
         }
+    }
+
+    /// Flush buffered synchronized output if its deadline has passed.
+    /// Returns true if it flushed.
+    pub fn flush_sync_if_due(&self, now: Instant) -> bool {
+        let evs = {
+            let mut c = lock(&self.core);
+            match c.sync_deadline() {
+                Some(d) if d <= now => {}
+                _ => return false,
+            }
+            c.flush_sync();
+            c.take_events()
+        };
+        for ev in evs {
+            match ev {
+                TermEvent::PtyWrite(s) => self.write(s.into_bytes()),
+                TermEvent::Wakeup => {}
+                other => push_event(&self.events, other),
+            }
+        }
+        true
     }
 
     /// Run `f` with exclusive access to the core.
