@@ -94,6 +94,29 @@ impl Keymap {
     }
 }
 
+impl Keymap {
+    /// Every bound (non-null) action, lowest-precedence block first.
+    pub(crate) fn bound_actions(&self) -> impl Iterator<Item = &str> {
+        self.blocks
+            .iter()
+            .flat_map(|b| b.bindings.iter())
+            .filter_map(|(_, a)| a.as_deref())
+    }
+
+    /// Keystrokes bound to `action` in any block, highest-precedence block first.
+    pub(crate) fn candidate_keystrokes<'a>(
+        &'a self,
+        action: &'a str,
+    ) -> impl Iterator<Item = &'a Keystroke> {
+        self.blocks
+            .iter()
+            .rev()
+            .flat_map(|b| b.bindings.iter())
+            .filter(move |(_, a)| a.as_deref() == Some(action))
+            .map(|(k, _)| k)
+    }
+}
+
 fn parse_blocks(json: &str) -> Result<Vec<Block>, KeymapError> {
     let raw: Vec<RawBlock> =
         serde_json::from_str(json).map_err(|e| KeymapError::Json(e.to_string()))?;
