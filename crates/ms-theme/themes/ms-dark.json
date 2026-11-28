@@ -20,5 +20,21 @@
       "#5c6370", "#e06c75", "#98c379", "#e5c07b",
       "#61afef", "#c678dd", "#56b6c2", "#ffffff"
     ]
+  },
+  "syntax": {
+    "keyword": "#c678dd",
+    "string": "#98c379",
+    "comment": "#7f848e",
+    "function": "#61afef",
+    "type": "#e5c07b",
+    "number": "#d19a66",
+    "constant": "#d19a66",
+    "variable": "#e06c75",
+    "operator": "#56b6c2",
+    "punctuation": "#abb2bf",
+    "property": "#e06c75",
+    "tag": "#e06c75",
+    "attribute": "#d19a66",
+    "comment_italic": true
   }
 }

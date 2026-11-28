@@ -18,13 +18,35 @@ pub struct UiColors {
     pub accent: Rgb8,
 }
 
-/// A complete theme: chrome colours plus terminal palette.
+/// Syntax highlight colours for the editor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyntaxColors {
+    pub keyword: Rgb8,
+    pub string: Rgb8,
+    pub comment: Rgb8,
+    pub function: Rgb8,
+    /// JSON key `"type"`.
+    pub ty: Rgb8,
+    pub number: Rgb8,
+    pub constant: Rgb8,
+    pub variable: Rgb8,
+    pub operator: Rgb8,
+    pub punctuation: Rgb8,
+    pub property: Rgb8,
+    pub tag: Rgb8,
+    pub attribute: Rgb8,
+    /// Render comments in italics. JSON key `"comment_italic"`, default true.
+    pub comment_italic: bool,
+}
+
+/// A complete theme: chrome colours, terminal palette and syntax colours.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThemeDef {
     pub name: String,
     pub ui: UiColors,
     pub terminal: Palette,
     pub selection: Rgb8,
+    pub syntax: SyntaxColors,
 }
 
 #[derive(Deserialize)]
@@ -32,6 +54,33 @@ struct RawTheme {
     name: String,
     ui: RawUi,
     terminal: RawTerminal,
+    syntax: Option<RawSyntax>,
+}
+
+/// Every colour is optional here so a missing key can be reported as
+/// `syntax.<key>` rather than as a serde field error.
+#[derive(Deserialize)]
+struct RawSyntax {
+    keyword: Option<String>,
+    string: Option<String>,
+    comment: Option<String>,
+    function: Option<String>,
+    #[serde(rename = "type")]
+    ty: Option<String>,
+    number: Option<String>,
+    constant: Option<String>,
+    variable: Option<String>,
+    operator: Option<String>,
+    punctuation: Option<String>,
+    property: Option<String>,
+    tag: Option<String>,
+    attribute: Option<String>,
+    #[serde(default = "default_true")]
+    comment_italic: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -68,6 +117,40 @@ fn colour(field: &str, value: &str) -> Result<Rgb8, ConfigError> {
     })
 }
 
+fn syntax_colour(key: &str, value: &Option<String>) -> Result<Rgb8, ConfigError> {
+    let field = format!("syntax.{key}");
+    match value {
+        Some(v) => colour(&field, v),
+        None => Err(ConfigError::Invalid(format!("{field}: missing"))),
+    }
+}
+
+fn parse_syntax(r: &RawSyntax) -> Result<SyntaxColors, ConfigError> {
+    Ok(SyntaxColors {
+        keyword: syntax_colour("keyword", &r.keyword)?,
+        string: syntax_colour("string", &r.string)?,
+        comment: syntax_colour("comment", &r.comment)?,
+        function: syntax_colour("function", &r.function)?,
+        ty: syntax_colour("type", &r.ty)?,
+        number: syntax_colour("number", &r.number)?,
+        constant: syntax_colour("constant", &r.constant)?,
+        variable: syntax_colour("variable", &r.variable)?,
+        operator: syntax_colour("operator", &r.operator)?,
+        punctuation: syntax_colour("punctuation", &r.punctuation)?,
+        property: syntax_colour("property", &r.property)?,
+        tag: syntax_colour("tag", &r.tag)?,
+        attribute: syntax_colour("attribute", &r.attribute)?,
+        comment_italic: r.comment_italic,
+    })
+}
+
+/// `ms-dark`'s syntax colours, used by themes that have no `"syntax"` key.
+fn ms_dark_syntax() -> SyntaxColors {
+    let raw: RawTheme = serde_json::from_str(include_str!("../themes/ms-dark.json"))
+        .expect("bundled theme is valid");
+    parse_syntax(&raw.syntax.expect("ms-dark has syntax")).expect("bundled theme is valid")
+}
+
 /// Parse and validate a theme from JSON.
 pub fn parse_theme(json: &str) -> Result<ThemeDef, ConfigError> {
     let raw: RawTheme = serde_json::from_str(json).map_err(|e| ConfigError::Json(e.to_string()))?;
@@ -101,6 +184,10 @@ pub fn parse_theme(json: &str) -> Result<ThemeDef, ConfigError> {
             cursor: colour("terminal.cursor", &t.cursor)?,
         },
         selection: colour("terminal.selection", &t.selection)?,
+        syntax: match &raw.syntax {
+            Some(r) => parse_syntax(r)?,
+            None => ms_dark_syntax(),
+        },
     })
 }
 
@@ -309,5 +396,107 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (t, e) = load_user_themes(&dir.path().join("nope"));
         assert!(t.is_empty() && e.is_empty());
+    }
+
+    fn syntax_json(extra: &str) -> String {
+        let keys = [
+            "keyword",
+            "string",
+            "comment",
+            "function",
+            "type",
+            "number",
+            "constant",
+            "variable",
+            "operator",
+            "punctuation",
+            "property",
+            "tag",
+            "attribute",
+        ];
+        let body: Vec<String> = keys
+            .iter()
+            .map(|k| format!("\"{k}\":\"#010203\""))
+            .collect();
+        format!("{{{}{extra}}}", body.join(","))
+    }
+
+    /// `dark_json` with a `"syntax"` object spliced in.
+    fn with_syntax(syntax: &str) -> String {
+        let base = dark_json(16, "#61afef");
+        let trimmed = base.trim_end().strip_suffix('}').unwrap();
+        format!("{trimmed},\"syntax\":{syntax}}}")
+    }
+
+    #[test]
+    fn bundled_themes_have_syntax() {
+        let t = bundled_themes();
+        assert_eq!(
+            t[0].syntax.keyword,
+            Rgb8 {
+                r: 0xc6,
+                g: 0x78,
+                b: 0xdd
+            }
+        );
+        assert_eq!(
+            t[0].syntax.ty,
+            Rgb8 {
+                r: 0xe5,
+                g: 0xc0,
+                b: 0x7b
+            }
+        );
+        assert_eq!(
+            t[1].syntax.keyword,
+            Rgb8 {
+                r: 0xc7,
+                g: 0x92,
+                b: 0xea
+            }
+        );
+        assert_eq!(
+            t[1].syntax.attribute,
+            Rgb8 {
+                r: 0xff,
+                g: 0xcb,
+                b: 0x6b
+            }
+        );
+        assert!(t[0].syntax.comment_italic && t[1].syntax.comment_italic);
+    }
+
+    #[test]
+    fn missing_syntax_falls_back_to_ms_dark() {
+        let t = parse_theme(&dark_json(16, "#61afef")).unwrap();
+        assert_eq!(t.syntax, bundled_themes()[0].syntax);
+    }
+
+    #[test]
+    fn bad_syntax_colour_is_invalid() {
+        let json =
+            with_syntax(&syntax_json("").replace("\"keyword\":\"#010203\"", "\"keyword\":\"#12\""));
+        match parse_theme(&json) {
+            Err(ConfigError::Invalid(m)) => assert!(m.contains("syntax.keyword"), "{m}"),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn partial_syntax_names_the_missing_key() {
+        let json = with_syntax(&syntax_json("").replace(",\"type\":\"#010203\"", ""));
+        match parse_theme(&json) {
+            Err(ConfigError::Invalid(m)) => assert!(m.contains("syntax.type"), "{m}"),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn comment_italic_defaults_true_and_can_be_disabled() {
+        let on = parse_theme(&with_syntax(&syntax_json(""))).unwrap();
+        assert!(on.syntax.comment_italic);
+        assert_eq!(on.syntax.ty, Rgb8 { r: 1, g: 2, b: 3 });
+        let off = parse_theme(&with_syntax(&syntax_json(",\"comment_italic\":false"))).unwrap();
+        assert!(!off.syntax.comment_italic);
     }
 }
