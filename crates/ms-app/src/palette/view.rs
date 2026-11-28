@@ -263,7 +263,7 @@ fn set_theme(def: ThemeDef, cx: &mut App) {
 fn restore_focus(
     prev: Option<FocusHandle>,
     was_terminal: bool,
-        command: Option<String>,
+    command: Option<String>,
     window: &mut Window,
     cx: &mut App,
 ) {
