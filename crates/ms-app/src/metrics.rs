@@ -136,7 +136,11 @@ pub fn measure_cell(font_family: &str, font_size: f32, window: &Window) -> CellM
 pub fn grid_for(bounds: Size<Pixels>, cell: &CellMetrics) -> (u16, u16) {
     let fit = |extent: Pixels, step: Pixels, min: u16| -> u16 {
         let n = (f32::from(extent) / f32::from(step)).floor();
-        if n.is_finite() { (n as u16).max(min) } else { min }
+        if n.is_finite() {
+            (n as u16).max(min)
+        } else {
+            min
+        }
     };
     (
         fit(bounds.width, cell.width, 2),

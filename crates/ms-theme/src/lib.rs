@@ -162,12 +162,13 @@ pub fn load_user_themes(themes_dir: &Path) -> (Vec<ThemeDef>, Vec<String>) {
     )
 }
 
+/// `(file name, theme)` successes and `(file name, error)` failures.
+pub type ThemeFiles = (Vec<(String, ThemeDef)>, Vec<(String, String)>);
+
 /// Like [`load_user_themes`] but keyed by file name: valid `(file name, theme)`
 /// pairs and `(file name, error)` failures, so callers can keep a broken
 /// file's previous theme.
-pub fn load_user_theme_files(
-    themes_dir: &Path,
-) -> (Vec<(String, ThemeDef)>, Vec<(String, String)>) {
+pub fn load_user_theme_files(themes_dir: &Path) -> ThemeFiles {
     let Ok(entries) = std::fs::read_dir(themes_dir) else {
         return (vec![], vec![]);
     };
