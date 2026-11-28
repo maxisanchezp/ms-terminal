@@ -31,10 +31,10 @@ pub struct GridSize {
 }
 
 impl GridSize {
-    /// Builds a size with every field clamped to at least 1.
+    /// Builds a size with cols clamped to at least 2 (alacritty's minimum) and every other field to at least 1.
     pub fn new(cols: u16, rows: u16, cell_width: u16, cell_height: u16) -> Self {
         Self {
-            cols: cols.max(1),
+            cols: cols.max(2),
             rows: rows.max(1),
             cell_width: cell_width.max(1),
             cell_height: cell_height.max(1),

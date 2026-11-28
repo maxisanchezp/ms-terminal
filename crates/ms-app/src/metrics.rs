@@ -132,15 +132,15 @@ pub fn measure_cell(font_family: &str, font_size: f32, window: &Window) -> CellM
     }
 }
 
-/// Columns and rows that fit in `bounds`, each at least 1.
+/// Columns (at least 2, alacritty's minimum) and rows (at least 1) that fit in `bounds`.
 pub fn grid_for(bounds: Size<Pixels>, cell: &CellMetrics) -> (u16, u16) {
-    let fit = |extent: Pixels, step: Pixels| -> u16 {
+    let fit = |extent: Pixels, step: Pixels, min: u16| -> u16 {
         let n = (f32::from(extent) / f32::from(step)).floor();
-        if n.is_finite() { (n as u16).max(1) } else { 1 }
+        if n.is_finite() { (n as u16).max(min) } else { min }
     };
     (
-        fit(bounds.width, cell.width),
-        fit(bounds.height, cell.height),
+        fit(bounds.width, cell.width, 2),
+        fit(bounds.height, cell.height, 1),
     )
 }
 
@@ -187,6 +187,6 @@ mod tests {
 
     #[test]
     fn grid_never_zero() {
-        assert_eq!(grid_for(size(px(3.0), px(0.0)), &cell()), (1, 1));
+        assert_eq!(grid_for(size(px(3.0), px(0.0)), &cell()), (2, 1));
     }
 }
