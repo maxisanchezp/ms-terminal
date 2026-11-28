@@ -19,13 +19,19 @@
       "ctrl-=": "workspace::FontLarger",
       "ctrl--": "workspace::FontSmaller",
       "ctrl-0": "workspace::FontReset",
-      "ctrl-q": "workspace::Quit"
+      "ctrl-q": "workspace::Quit",
+      "ctrl-alt-f": "terminal::SearchScrollback"
     }
   },
   {
     "context": "Editor",
     "bindings": {
-      "ctrl-f": "editor::Find"
+      "ctrl-f": "editor::Find",
+      "ctrl-s": "editor::Save",
+      "ctrl-shift-z": "editor::Redo",
+      "alt-z": "editor::ToggleSoftWrap",
+      "ctrl-d": "editor::SelectNextOccurrence",
+      "ctrl-alt-f": null
     }
   },
   {

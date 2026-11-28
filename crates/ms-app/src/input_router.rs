@@ -53,10 +53,31 @@ pub fn context_stack(ctx: &[KeyContext]) -> Vec<&'static str> {
 /// True if any context on the stack is neither ours nor gpui-kit's `Root`:
 /// a palette, dialog, popover or input widget owns the keyboard.
 /// Contexts without a primary name (the `os=linux` default) are ignored.
+///
+/// Exception: while one of our `Editor` contexts is on the stack, the kit's
+/// editor internals are not overlays: the editor body (`Input mode=editor`),
+/// its find bar (`SearchPanel`) and the plain `Input` fields nested after it.
 pub fn overlay_active(ctx: &[KeyContext]) -> bool {
-    ctx.iter()
-        .filter_map(primary)
-        .any(|n| !OURS.contains(&n) && !KIT_ALLOWED.contains(&n))
+    let in_editor = ctx.iter().filter_map(primary).any(|n| n == "Editor");
+    let mut in_search_panel = false;
+    ctx.iter().any(|c| {
+        let Some(n) = primary(c) else { return false };
+        if OURS.contains(&n) || KIT_ALLOWED.contains(&n) {
+            return false;
+        }
+        if !in_editor {
+            return true;
+        }
+        match n {
+            "Input" if c.get("mode").is_some_and(|m| m == "editor") => false,
+            "SearchPanel" => {
+                in_search_panel = true;
+                false
+            }
+            "Input" => !in_search_panel,
+            _ => true,
+        }
+    })
 }
 
 /// Decide what to do with `k`. Order: overlays first, then our keymap, then
@@ -397,6 +418,140 @@ mod tests {
             go(gk("c", "f", None), &c),
             Route::Dispatch("editor::Find".into())
         );
+    }
+
+    fn editor_stack() -> Vec<KeyContext> {
+        ctx(&["Root", "Workspace", "Editor", "Input mode=editor"])
+    }
+
+    #[test]
+    fn editor_body_is_not_overlay() {
+        assert!(!overlay_active(&editor_stack()));
+    }
+
+    #[test]
+    fn editor_find_bar_is_not_overlay() {
+        let c = ctx(&[
+            "Root",
+            "Workspace",
+            "Editor",
+            "Input mode=editor",
+            "SearchPanel",
+            "Input",
+        ]);
+        assert!(!overlay_active(&c));
+    }
+
+    #[test]
+    fn stray_editor_input_without_editor_ancestor_is_overlay() {
+        assert!(overlay_active(&ctx(&[
+            "Root",
+            "Dialog",
+            "Input mode=editor"
+        ])));
+        assert!(overlay_active(&ctx(&[
+            "Root",
+            "Workspace",
+            "Input mode=editor"
+        ])));
+    }
+
+    #[test]
+    fn plain_input_without_search_panel_stays_overlay() {
+        assert!(overlay_active(&ctx(&[
+            "Root",
+            "Workspace",
+            "Editor",
+            "Input mode=editor",
+            "Input"
+        ])));
+    }
+
+    #[test]
+    fn list_and_popup_remain_overlays() {
+        for name in ["PopupMenu", "List", "Command", "Dialog"] {
+            let c = ctx(&["Root", "Workspace", "Editor", "Input mode=editor", name]);
+            assert!(overlay_active(&c), "{name}");
+        }
+    }
+
+    #[test]
+    fn ctrl_s_in_editor_routes_to_save() {
+        assert_eq!(
+            go(gk("c", "s", None), &editor_stack()),
+            Route::Dispatch("editor::Save".into())
+        );
+    }
+
+    #[test]
+    fn new_editor_bindings_dispatch() {
+        let c = editor_stack();
+        let d = |s: &str| Route::Dispatch(s.into());
+        assert_eq!(go(gk("cs", "z", None), &c), d("editor::Redo"));
+        assert_eq!(go(gk("a", "z", None), &c), d("editor::ToggleSoftWrap"));
+        assert_eq!(
+            go(gk("c", "d", None), &c),
+            d("editor::SelectNextOccurrence")
+        );
+    }
+
+    #[test]
+    fn ctrl_z_in_editor_propagates_to_kit() {
+        assert_eq!(go(gk("c", "z", None), &editor_stack()), Route::Propagate);
+        assert_eq!(go(gk("c", "a", None), &editor_stack()), Route::Propagate);
+    }
+
+    #[test]
+    fn ctrl_p_in_editor_opens_file_finder() {
+        assert_eq!(
+            go(gk("c", "p", None), &editor_stack()),
+            Route::Dispatch("file_finder::Toggle".into())
+        );
+    }
+
+    #[test]
+    fn app_shortcuts_work_in_the_find_bar() {
+        let c = ctx(&[
+            "Root",
+            "Workspace",
+            "Editor",
+            "Input mode=editor",
+            "SearchPanel",
+            "Input",
+        ]);
+        assert_eq!(
+            go(gk("c", "s", None), &c),
+            Route::Dispatch("editor::Save".into())
+        );
+        assert_eq!(
+            go(gk("c", "tab", None), &c),
+            Route::Dispatch("workspace::NextTab".into())
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_f_searches_scrollback_in_terminal_but_not_in_editor() {
+        assert_eq!(
+            go(gk("ca", "f", None), &in_terminal()),
+            Route::Dispatch("terminal::SearchScrollback".into())
+        );
+        assert_eq!(go(gk("ca", "f", None), &editor_stack()), Route::Propagate);
+    }
+
+    #[test]
+    fn editor_never_encodes_for_a_pty() {
+        // Unbound keys with the editor innermost never become PTY bytes,
+        // even if a Terminal context sits further out.
+        let c = ctx(&[
+            "Root",
+            "Workspace",
+            "Terminal",
+            "Editor",
+            "Input mode=editor",
+        ]);
+        assert_eq!(go(gk("", "tab", None), &c), Route::Propagate);
+        assert_eq!(go(gk("", "enter", None), &c), Route::Propagate);
+        assert_eq!(go(gk("", "up", None), &c), Route::Propagate);
     }
 
     #[test]
