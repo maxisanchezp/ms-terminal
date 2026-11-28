@@ -176,6 +176,45 @@ mod tests {
     }
 
     #[test]
+    fn every_capture_and_editor_slot_maps_to_its_theme_colour() {
+        for t in ms_theme::bundled_themes() {
+            let ht: HighlightTheme = serde_json::from_value(highlight_theme_json(&t)).unwrap();
+            let sx = &t.syntax;
+            let captures = [
+                ("keyword", sx.keyword),
+                ("string", sx.string),
+                ("comment", sx.comment),
+                ("function", sx.function),
+                ("type", sx.ty),
+                ("number", sx.number),
+                ("constant", sx.constant),
+                ("variable", sx.variable),
+                ("operator", sx.operator),
+                ("punctuation", sx.punctuation),
+                ("property", sx.property),
+                ("tag", sx.tag),
+                ("attribute", sx.attribute),
+            ];
+            for (name, expected) in captures {
+                let got = ht
+                    .style(name)
+                    .unwrap_or_else(|| panic!("{}: no style for {name}", t.name))
+                    .color
+                    .unwrap_or_else(|| panic!("{}: no colour for {name}", t.name));
+                assert!(close(got, hsla(expected)), "{}: {name}", t.name);
+            }
+            let line_number = ht.style.editor_line_number.expect("line number colour");
+            assert!(
+                close(line_number, hsla(t.ui.muted_foreground)),
+                "{}",
+                t.name
+            );
+            let active = ht.style.editor_active_line.expect("active line colour");
+            assert!(close(active, hsla(t.ui.panel)), "{}", t.name);
+        }
+    }
+
+    #[test]
     fn comment_italic_can_be_turned_off() {
         let mut t = ms_theme::bundled_themes().remove(0);
         t.syntax.comment_italic = false;
