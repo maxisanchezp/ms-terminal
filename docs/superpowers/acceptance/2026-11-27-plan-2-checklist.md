@@ -29,6 +29,7 @@ Tick each box only after observing the expected result.
 - [ ] Press Ctrl+P / Ctrl+N. Expect: history recalls up / down.
 - [ ] Use arrows, Alt+B and Alt+F. Expect: cursor and word movement work.
 - [ ] Press Ctrl+Q in the terminal. Expect: shell receives ^Q, the app does not quit (Ctrl+Q quits only outside a terminal context).
+- [ ] Run `cat -v`, press Shift+Tab, then Ctrl+F, then Ctrl+C to leave. Expect: `^[[Z` and `^F` are printed (both keys reach the program).
 - [ ] Type é via a dead key (`'` then `e` on a US-intl layout) or Compose. Expect: exactly one é, with no stray `'`; underlined preedit shows at the cursor and the IME popup sits at the cursor (Wayland and X11).
 - [ ] Run `echo '🚀 日本語'`. Expect: emoji and CJK render correctly, wide characters take two cells.
 
@@ -55,6 +56,10 @@ Tick each box only after observing the expected result.
 - [ ] Change a tab title via OSC title. Expect: tab title updates.
 - [ ] Resize the window (also very small), then `tput cols`. Expect: value changes with the window; shell reflows.
 - [ ] Run a sync-output TUI. Expect: no freeze.
+- [ ] Run `printf '\e[?2026hX'; sleep 2`. Expect: X appears within about 1 s without further output.
+- [ ] Open three tabs; in a background (non-focused) tab run `exit` (e.g. via a second window or `kill -HUP` of its shell). Expect: only that tab closes; the others and focus are untouched.
+- [ ] Run `echo bye; exit`. Expect: `bye` is visible before the tab closes (or the tab closes only after drawing it).
+- [ ] Split, then drag the divider until a pane is only a column or two wide, then also try a one-row pane. Expect: no crash; content stays intact after widening again.
 
 ## 5. Palette & themes
 
@@ -67,6 +72,8 @@ Tick each box only after observing the expected result.
 - [ ] Type `mid` in the theme picker. Expect: ms-midnight previews live. Note whether the first highlight previews the first theme at open (harmless).
 - [ ] In the theme picker press Escape. Expect: original theme reverts. Enter keeps the theme.
 - [ ] In the theme picker: (a) click dialog padding then Escape, (b) Ctrl+Shift+P to toggle closed, (c) in command mode click the backdrop. Expect: each reverts a previewed theme (may lag a few frames).
+- [ ] With the palette open, press Ctrl+Shift+P. Expect: the palette closes and a previewed theme reverts; focus returns to the terminal.
+- [ ] Open the palette, then make the terminal exit (e.g. `sleep 3; exit` typed before opening) while it is open, then press Escape. Expect: focus lands on another live terminal and typing works.
 - [ ] Open the palette many times (optional). Expect: memory does not grow (no leak).
 
 ## 6. Live config
@@ -75,6 +82,7 @@ Tick each box only after observing the expected result.
 - [ ] Bind a bad id, e.g. `"ctrl-k": "nope::X"`. Expect: "Unknown command" notification.
 - [ ] Break the JSON in keymap or settings. Expect: notification, old bindings keep working.
 - [ ] Change `terminal_font_size` in `settings.json`. Expect: terminals resize live.
+- [ ] Select a user theme from `themes/`, then break that theme's JSON (e.g. save `{`) and also try saving an empty file. Expect: a notification names the file; the active theme and colours stay unchanged.
 - [ ] Pick a theme in the palette, quit and relaunch. Expect: theme persisted.
 - [ ] Zoom the font, then pick a theme. Expect: zoom survives the settings write.
 - [ ] Copy `ms-dark.json` to `~/.config/ms-terminal/themes/` under a new name. Expect: shows in Select Theme.
