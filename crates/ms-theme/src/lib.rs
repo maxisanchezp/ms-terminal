@@ -152,6 +152,22 @@ impl ThemeSet {
 /// Load every `*.json` theme in `themes_dir`, sorted by file name.
 /// Returns the valid themes and one `"<file name>: <error>"` per failure.
 pub fn load_user_themes(themes_dir: &Path) -> (Vec<ThemeDef>, Vec<String>) {
+    let (files, failures) = load_user_theme_files(themes_dir);
+    (
+        files.into_iter().map(|(_, t)| t).collect(),
+        failures
+            .into_iter()
+            .map(|(file, e)| format!("{file}: {e}"))
+            .collect(),
+    )
+}
+
+/// Like [`load_user_themes`] but keyed by file name: valid `(file name, theme)`
+/// pairs and `(file name, error)` failures, so callers can keep a broken
+/// file's previous theme.
+pub fn load_user_theme_files(
+    themes_dir: &Path,
+) -> (Vec<(String, ThemeDef)>, Vec<(String, String)>) {
     let Ok(entries) = std::fs::read_dir(themes_dir) else {
         return (vec![], vec![]);
     };
@@ -172,8 +188,8 @@ pub fn load_user_themes(themes_dir: &Path) -> (Vec<ThemeDef>, Vec<String>) {
             .map_err(|e| ConfigError::Io(e.to_string()))
             .and_then(|s| parse_theme(&s))
         {
-            Ok(t) => themes.push(t),
-            Err(e) => errors.push(format!("{file}: {}", describe(&e))),
+            Ok(t) => themes.push((file, t)),
+            Err(e) => errors.push((file, describe(&e))),
         }
     }
     (themes, errors)
