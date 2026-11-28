@@ -364,7 +364,8 @@ impl Workspace {
             });
         }
         // The dock hands focus on by itself; this covers the cases it does not.
-        if had_focus && self.focused(window, cx).is_none() {
+        // The closing terminal may still be found as focused: count that as none.
+        if had_focus && self.focused(window, cx).is_none_or(|f| f == *term) {
             let target = fallback.unwrap_or_else(|| self.tabs[0].view.clone());
             self.focus_terminal(&target, window, cx);
         }
