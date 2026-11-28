@@ -4,7 +4,11 @@ use std::path::Path;
 /// to a `#!` sniff of `first_line`, then `"text"`.
 pub fn language_for(path: &Path, first_line: Option<&str>) -> &'static str {
     by_name_or_extension(path)
-        .or_else(|| first_line.and_then(by_shebang))
+        .or_else(|| {
+            first_line
+                .map(|l| l.strip_prefix('\u{feff}').unwrap_or(l))
+                .and_then(by_shebang)
+        })
         .unwrap_or("text")
 }
 
@@ -133,6 +137,14 @@ mod tests {
         assert_eq!(sb("#!/usr/bin/env node"), "javascript");
         assert_eq!(sb("#!/usr/bin/env ruby"), "text");
         assert_eq!(sb("not a shebang bash"), "text");
+    }
+
+    #[test]
+    fn leading_bom_is_ignored_for_shebang() {
+        assert_eq!(
+            language_for(Path::new("run"), Some("\u{feff}#!/bin/bash")),
+            "bash"
+        );
     }
 
     #[test]

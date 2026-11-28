@@ -8,7 +8,7 @@ name = "ms-terminal"
 path = "src/main.rs"
 
 [dependencies]
-gpui-kit = { version = "0.11", features = ["tree-sitter"] }
+gpui-kit = { version = "0.11", features = ["tree-sitter", "tree-sitter-rust", "tree-sitter-toml", "tree-sitter-markdown", "tree-sitter-markdown-inline", "tree-sitter-bash", "tree-sitter-python", "tree-sitter-javascript", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-yaml", "tree-sitter-css", "tree-sitter-html", "tree-sitter-go", "tree-sitter-c", "tree-sitter-cpp", "tree-sitter-diff", "tree-sitter-lua", "tree-sitter-sql"] }
 ms-config = { path = "../ms-config" }
 ms-files = { path = "../ms-files" }
 ms-keymap = { path = "../ms-keymap" }

@@ -1,5 +1,6 @@
 mod actions;
 mod app_state;
+mod editor;
 mod input_router;
 mod keys;
 mod live_config;

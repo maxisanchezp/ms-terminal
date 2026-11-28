@@ -1,4 +1,5 @@
 use crate::disk::DiskState;
+use std::io::Read;
 use std::path::Path;
 
 /// Files larger than this open as a read-only notice.
@@ -51,14 +52,32 @@ pub fn classify(bytes: &[u8]) -> Loaded {
     }
 }
 
-/// Load `path`, checking the size before reading the content.
+/// Load `path`, checking the size before reading the content. Non-regular
+/// files (FIFOs, devices, directories) are rejected before any open.
 pub fn load_file(path: &Path) -> std::io::Result<(Loaded, DiskState)> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     let state = DiskState::read(path)?;
     if state.len > MAX_EDIT_BYTES {
         return Ok((Loaded::TooLarge { bytes: state.len }, state));
     }
-    let bytes = std::fs::read(path)?;
-    Ok((classify(&bytes), state))
+    Ok((read_capped(path, MAX_EDIT_BYTES)?, state))
+}
+
+/// Read at most `limit + 1` bytes of `path`; more than `limit` is `TooLarge`.
+fn read_capped(path: &Path, limit: u64) -> std::io::Result<Loaded> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Ok(Loaded::TooLarge { bytes: limit + 1 });
+    }
+    Ok(classify(&bytes))
 }
 
 /// Convert editor text (`\n` only) back to the on-disk line ending. Never
@@ -184,6 +203,45 @@ mod tests {
         let (loaded, state) = load_file(&p).unwrap();
         assert!(matches!(loaded, Loaded::Text { ref text, .. } if text == "hi\n"));
         assert_eq!(state.len, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_is_rejected_without_blocking() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&p)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load_file(&p));
+        });
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("load_file blocked on a FIFO");
+        let err = res.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(err.to_string(), "not a regular file");
+    }
+
+    #[test]
+    fn directory_is_rejected() {
+        let d = tempfile::tempdir().unwrap();
+        let err = load_file(d.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn read_is_capped_when_file_grows_after_stat() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("grew");
+        std::fs::write(&p, b"abcdefgh").unwrap();
+        // read_capped is what load_file uses after the stat.
+        assert_eq!(read_capped(&p, 3).unwrap(), Loaded::TooLarge { bytes: 4 });
+        assert!(matches!(read_capped(&p, 8).unwrap(), Loaded::Text { .. }));
     }
 
     #[test]

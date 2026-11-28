@@ -1,14 +1,16 @@
-//! The workspace: a dock of terminal tabs and splits below the title bar.
+//! The workspace: a dock of terminal and editor tabs and splits below the
+//! title bar.
 //!
-//! The dock's tree (`DockArea::layout`) is the source of truth for which
-//! terminals share a tab group. Focus lives in `TerminalRegistry`.
+//! The dock's tree (`DockArea::layout`) is the source of truth for which tabs
+//! share a group. Terminal focus lives in `TerminalRegistry`; an editor is
+//! focused when focus is inside it.
 //!
 //! Pane navigation: the dock gives no access to a group's painted bounds, so
 //! each `TerminalView` records the bounds it last painted. A group's rect is
 //! the bounds of its active terminal (the only one that paints); groups whose
 //! terminal has not painted yet are left out.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::base::Placement;
@@ -21,26 +23,71 @@ use ms_config::{KEYMAP_FILE, SETTINGS_FILE, config_dir};
 
 use crate::actions::workspace as act;
 use crate::app_state::{AppState, ensure_config_file};
+use crate::editor::{EditorView, EditorViewEvent};
 use crate::input_router::TerminalRegistry;
 use crate::palette::{self, Mode};
 use crate::terminal::{TerminalView, TerminalViewEvent};
 use crate::workspace_model::{Dir, PaneRect, neighbour, next_index, zoomed};
 
-/// One terminal tab. The subscription ends when the tab is dropped.
+/// What a dock tab holds: a terminal or an editor.
+#[derive(Clone, PartialEq)]
+enum Item {
+    Terminal(Entity<TerminalView>),
+    Editor(Entity<EditorView>),
+}
+
+impl Item {
+    fn id(&self) -> PanelId {
+        match self {
+            Item::Terminal(v) => PanelId::from(v.entity_id()),
+            Item::Editor(v) => PanelId::from(v.entity_id()),
+        }
+    }
+
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match self {
+            Item::Terminal(v) => v.focus_handle(cx),
+            Item::Editor(v) => v.focus_handle(cx),
+        }
+    }
+
+    fn panel(&self) -> Arc<PanelHandle> {
+        match self {
+            Item::Terminal(v) => Arc::new(PanelHandle::new(v.clone())),
+            Item::Editor(v) => Arc::new(PanelHandle::new(v.clone())),
+        }
+    }
+
+    fn painted_bounds(&self, cx: &App) -> Bounds<Pixels> {
+        match self {
+            Item::Terminal(v) => v.read(cx).painted_bounds(),
+            Item::Editor(v) => v.read(cx).painted_bounds(),
+        }
+    }
+
+    fn terminal(&self) -> Option<&Entity<TerminalView>> {
+        match self {
+            Item::Terminal(v) => Some(v),
+            Item::Editor(_) => None,
+        }
+    }
+}
+
+/// One tab. The subscription ends when the tab is dropped.
 struct Tab {
-    view: Entity<TerminalView>,
+    item: Item,
     _events: Subscription,
 }
 
 /// A tab group in the center dock, in layout order.
 struct Group {
     node: NodeId,
-    panels: Vec<Entity<TerminalView>>,
+    panels: Vec<Item>,
     active: usize,
 }
 
 impl Group {
-    fn active_view(&self) -> Option<&Entity<TerminalView>> {
+    fn active_item(&self) -> Option<&Item> {
         self.panels.get(self.active)
     }
 }
@@ -50,10 +97,6 @@ pub struct Workspace {
     /// The process's cwd at launch; the cwd of terminals with no known one.
     root: PathBuf,
     tabs: Vec<Tab>,
-}
-
-fn panel_id(view: &Entity<TerminalView>) -> PanelId {
-    PanelId::from(view.entity_id())
 }
 
 impl Workspace {
@@ -67,10 +110,8 @@ impl Workspace {
             tabs: Vec::new(),
         };
         let first = this.open_terminal(this.root.clone(), window, cx);
-        let layout = DockLayout::h_split().child(
-            DockLayout::tabs().panel_view(Arc::new(PanelHandle::new(first.clone())), cx),
-            None,
-        );
+        let layout =
+            DockLayout::h_split().child(DockLayout::tabs().panel_view(first.panel(), cx), None);
         this.dock
             .update(cx, |dock, cx| dock.set_center(layout, window, cx));
         window.focus(&first.focus_handle(cx), cx);
@@ -78,12 +119,7 @@ impl Workspace {
     }
 
     /// Create a terminal and start tracking its events. It is not in the dock yet.
-    fn open_terminal(
-        &mut self,
-        cwd: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<TerminalView> {
+    fn open_terminal(&mut self, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Item {
         let view = cx.new(|cx| TerminalView::new(Some(cwd), window, cx));
         let events = cx.subscribe_in(
             &view,
@@ -94,25 +130,58 @@ impl Workspace {
                     let term = term.clone();
                     cx.on_next_frame(window, move |this, window, cx| {
                         if term.read(cx).has_exited() {
-                            this.close_terminal(&term, window, cx);
+                            this.close_item(&Item::Terminal(term), window, cx);
                         }
                     });
                 }
                 TerminalViewEvent::TitleChanged => this.dock.update(cx, |_, cx| cx.notify()),
             },
         );
+        let item = Item::Terminal(view);
         self.tabs.push(Tab {
-            view: view.clone(),
+            item: item.clone(),
             _events: events,
         });
-        view
+        item
     }
 
-    fn view_for(&self, id: PanelId) -> Option<Entity<TerminalView>> {
+    /// Create an editor for `path` and start tracking its events. It is not in
+    /// the dock yet.
+    fn create_editor(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Item {
+        let view = EditorView::open(path, window, cx);
+        let events = cx.subscribe_in(
+            &view,
+            window,
+            |this, editor, event: &EditorViewEvent, _, cx| match event {
+                // The tab title carries the dirty marker.
+                EditorViewEvent::DirtyChanged | EditorViewEvent::Saved => {
+                    this.dock.update(cx, |_, cx| cx.notify())
+                }
+                // The dock closed the tab itself; forget it.
+                EditorViewEvent::Closed => {
+                    let item = Item::Editor(editor.clone());
+                    this.tabs.retain(|t| t.item != item);
+                }
+            },
+        );
+        let item = Item::Editor(view);
+        self.tabs.push(Tab {
+            item: item.clone(),
+            _events: events,
+        });
+        item
+    }
+
+    fn item_for(&self, id: PanelId) -> Option<Item> {
         self.tabs
             .iter()
-            .map(|t| &t.view)
-            .find(|v| panel_id(v) == id)
+            .map(|t| &t.item)
+            .find(|i| i.id() == id)
             .cloned()
     }
 
@@ -124,7 +193,7 @@ impl Workspace {
                 if let PaneRef::Tabs { panels, active_ix } = node.kind() {
                     groups.push(Group {
                         node: node.id(),
-                        panels: panels.iter().filter_map(|p| self.view_for(*p)).collect(),
+                        panels: panels.iter().filter_map(|p| self.item_for(*p)).collect(),
                         active: active_ix,
                     });
                 }
@@ -133,13 +202,13 @@ impl Workspace {
         groups
     }
 
-    /// Active terminal of every group that has painted, with its rect.
-    fn pane_rects(&self, cx: &App) -> Vec<(Entity<TerminalView>, PaneRect)> {
+    /// Active item of every group that has painted, with its rect.
+    fn pane_rects(&self, cx: &App) -> Vec<(Item, PaneRect)> {
         self.groups(cx)
             .iter()
-            .filter_map(|g| g.active_view().cloned())
-            .filter_map(|view| {
-                let b = view.read(cx).painted_bounds();
+            .filter_map(|g| g.active_item().cloned())
+            .filter_map(|item| {
+                let b = item.painted_bounds(cx);
                 let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
                 (w > 0.0 && h > 0.0).then(|| {
                     let rect = PaneRect {
@@ -148,44 +217,39 @@ impl Workspace {
                         w,
                         h,
                     };
-                    (view, rect)
+                    (item, rect)
                 })
             })
             .collect()
     }
 
-    /// Show `view` in its group and give it keyboard focus.
-    fn focus_terminal(
-        &mut self,
-        view: &Entity<TerminalView>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let id = panel_id(view);
+    /// Show `item` in its group and give it keyboard focus.
+    fn focus_item(&mut self, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
+        let id = item.id();
         self.dock
             .update(cx, |dock, cx| dock.select_panel(id, window, cx));
-        window.focus(&view.focus_handle(cx), cx);
+        window.focus(&item.focus_handle(cx), cx);
     }
 
-    /// Add `view` to the dock: as a tab of `group`, or in a new pane beside it.
+    /// Add `item` to the dock: as a tab of `group`, or in a new pane beside it.
     fn place(
         &mut self,
-        view: &Entity<TerminalView>,
+        item: &Item,
         target: Option<InsertTarget>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let id = panel_id(view);
+        let id = item.id();
         // `add_panel_view` always joins (and activates in) the first group;
         // remember what that group showed so a move away can restore it.
         let first = self.groups(cx).into_iter().next();
-        let first_shown = first.as_ref().and_then(|g| g.active_view()).map(panel_id);
+        let first_shown = first.as_ref().and_then(|g| g.active_item()).map(Item::id);
         let moves_away = match (&target, &first) {
             (Some(InsertTarget::Tabs { node, .. }), Some(g)) => *node != g.node,
             (Some(InsertTarget::Split { .. }), _) => true,
             _ => false,
         };
-        let handle = Arc::new(PanelHandle::new(view.clone()));
+        let handle = item.panel();
         self.dock.update(cx, |dock, cx| {
             dock.add_panel_view(handle, DockPlacement::Center, None, window, cx);
             if let Some(target) = target
@@ -199,40 +263,91 @@ impl Workspace {
                 dock.select_panel(shown, window, cx);
             }
         });
-        self.focus_terminal(view, window, cx);
+        self.focus_item(item, window, cx);
     }
 
-    fn focused(&self, window: &Window, cx: &mut Context<Self>) -> Option<Entity<TerminalView>> {
-        TerminalRegistry::focused(window, cx)
+    /// The tab that has keyboard focus.
+    fn focused(&self, window: &Window, cx: &mut Context<Self>) -> Option<Item> {
+        if let Some(term) = TerminalRegistry::focused(window, cx) {
+            return Some(Item::Terminal(term));
+        }
+        self.tabs
+            .iter()
+            .map(|t| &t.item)
+            .find(|i| matches!(i, Item::Editor(e) if e.read(cx).has_focus_within(window, cx)))
+            .cloned()
     }
 
     /// cwd for a new terminal: the focused one's last OSC 7 directory, else the root.
-    fn new_terminal_cwd(&self, focused: Option<&Entity<TerminalView>>, cx: &App) -> PathBuf {
+    fn new_terminal_cwd(&self, focused: Option<&Item>, cx: &App) -> PathBuf {
         focused
+            .and_then(Item::terminal)
             .and_then(|t| t.read(cx).last_cwd().cloned())
             .unwrap_or_else(|| self.root.clone())
     }
 
-    fn group_of(&self, view: &Entity<TerminalView>, cx: &App) -> Option<NodeId> {
+    fn group_of(&self, item: &Item, cx: &App) -> Option<NodeId> {
         self.dock
             .read(cx)
             .layout(DockPlacement::Center)?
-            .find_panel_node(panel_id(view))
+            .find_panel_node(item.id())
     }
 
-    fn new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let focused = self.focused(window, cx);
-        let cwd = self.new_terminal_cwd(focused.as_ref(), cx);
-        let target = focused
-            .as_ref()
+    fn tabs_target(&self, focused: Option<&Item>, cx: &App) -> Option<InsertTarget> {
+        focused
             .and_then(|t| self.group_of(t, cx))
             .map(|node| InsertTarget::Tabs {
                 node,
                 ix: None,
                 activate: true,
-            });
-        let view = self.open_terminal(cwd, window, cx);
-        self.place(&view, target, window, cx);
+            })
+    }
+
+    fn new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.focused(window, cx);
+        let cwd = self.new_terminal_cwd(focused.as_ref(), cx);
+        let target = self.tabs_target(focused.as_ref(), cx);
+        let item = self.open_terminal(cwd, window, cx);
+        self.place(&item, target, window, cx);
+    }
+
+    /// Open `path` (relative paths resolve against the workspace root) in an
+    /// editor tab. A file that is already open is focused instead. `line` is
+    /// 1-based.
+    pub fn open_file(
+        &mut self,
+        path: &Path,
+        line: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let joined = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.root.join(path)
+        };
+        let path = std::fs::canonicalize(&joined).unwrap_or(joined);
+        let existing = self
+            .tabs
+            .iter()
+            .find(|t| matches!(&t.item, Item::Editor(e) if e.read(cx).path() == path))
+            .map(|t| t.item.clone());
+        let item = match existing {
+            Some(item) => {
+                self.focus_item(&item, window, cx);
+                item
+            }
+            None => {
+                let focused = self.focused(window, cx);
+                let target = self.tabs_target(focused.as_ref(), cx);
+                let item = self.create_editor(path, window, cx);
+                self.place(&item, target, window, cx);
+                item
+            }
+        };
+        if let (Some(line), Item::Editor(editor)) = (line, &item) {
+            editor.update(cx, |e, cx| e.goto_line(line, window, cx));
+        }
     }
 
     fn split(&mut self, placement: Placement, window: &mut Window, cx: &mut Context<Self>) {
@@ -245,13 +360,13 @@ impl Workspace {
         else {
             return;
         };
-        let view = self.open_terminal(cwd, window, cx);
+        let item = self.open_terminal(cwd, window, cx);
         let target = InsertTarget::Split {
             node,
             placement,
             size: None,
         };
-        self.place(&view, Some(target), window, cx);
+        self.place(&item, Some(target), window, cx);
     }
 
     fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -271,7 +386,7 @@ impl Workspace {
         let next = next_index(group.panels.len(), current, forward);
         if next != current {
             let target = group.panels[next].clone();
-            self.focus_terminal(&target, window, cx);
+            self.focus_item(&target, window, cx);
         }
     }
 
@@ -286,17 +401,13 @@ impl Workspace {
         let rects: Vec<PaneRect> = panes.iter().map(|(_, r)| *r).collect();
         if let Some(to) = neighbour(&rects, from, dir) {
             let target = panes[to].0.clone();
-            self.focus_terminal(&target, window, cx);
+            self.focus_item(&target, window, cx);
         }
     }
 
     /// Where focus goes when `closing` goes away: the next tab of its group
-    /// (else the previous), else a neighbouring pane, else any other terminal.
-    fn focus_target_after(
-        &self,
-        closing: &Entity<TerminalView>,
-        cx: &App,
-    ) -> Option<Entity<TerminalView>> {
+    /// (else the previous), else a neighbouring pane, else any other tab.
+    fn focus_target_after(&self, closing: &Item, cx: &App) -> Option<Item> {
         let group = self
             .groups(cx)
             .into_iter()
@@ -319,62 +430,59 @@ impl Workspace {
             .or_else(|| {
                 self.tabs
                     .iter()
-                    .map(|t| &t.view)
-                    .find(|v| *v != closing)
+                    .map(|t| &t.item)
+                    .find(|i| *i != closing)
                     .cloned()
             })
     }
 
-    /// Remove a terminal's tab. Dropping the last handle hangs up its shell.
-    /// Quits when no terminal is left.
-    fn close_terminal(
-        &mut self,
-        term: &Entity<TerminalView>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(pos) = self.tabs.iter().position(|t| t.view == *term) else {
+    /// Remove a tab. Dropping the last handle of a terminal hangs up its
+    /// shell. Quits when no tab is left.
+    fn close_item(&mut self, closing: &Item, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pos) = self.tabs.iter().position(|t| t.item == *closing) else {
             return;
         };
-        let had_focus = term.focus_handle(cx).contains_focused(window, cx);
+        let had_focus = closing.focus_handle(cx).contains_focused(window, cx);
         let fallback = if had_focus {
-            self.focus_target_after(term, cx)
+            self.focus_target_after(closing, cx)
         } else {
             None
         };
         let tab = self.tabs.remove(pos);
-        self.dock.update(cx, |dock, cx| {
-            dock.remove_panel(tab.view.clone(), window, cx)
+        self.dock.update(cx, |dock, cx| match &tab.item {
+            Item::Terminal(v) => dock.remove_panel(v.clone(), window, cx),
+            Item::Editor(v) => dock.remove_panel(v.clone(), window, cx),
         });
         if self.tabs.is_empty() {
             cx.quit();
             return;
         }
         // The dock may refuse to drop its last group; never leave the center
-        // empty while terminals exist.
+        // empty while tabs exist.
         let center_empty = self
             .dock
             .read(cx)
             .layout(DockPlacement::Center)
             .is_none_or(|tree| tree.panels().next().is_none());
         if center_empty {
-            let handle = Arc::new(PanelHandle::new(self.tabs[0].view.clone()));
+            let handle = self.tabs[0].item.panel();
             self.dock.update(cx, |dock, cx| {
                 dock.add_panel_view(handle, DockPlacement::Center, None, window, cx)
             });
         }
         // The dock hands focus on by itself; this covers the cases it does not.
-        // The closing terminal may still be found as focused: count that as none.
-        if had_focus && self.focused(window, cx).is_none_or(|f| f == *term) {
-            let target = fallback.unwrap_or_else(|| self.tabs[0].view.clone());
-            self.focus_terminal(&target, window, cx);
+        // The closing tab may still be found as focused: count that as none.
+        if had_focus && self.focused(window, cx).is_none_or(|f| f == *closing) {
+            let target = fallback.unwrap_or_else(|| self.tabs[0].item.clone());
+            self.focus_item(&target, window, cx);
         }
         cx.notify();
     }
 
     fn close_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(term) = self.focused(window, cx) {
-            self.close_terminal(&term, window, cx);
+        if let Some(item) = self.focused(window, cx) {
+            // Task 6: ask Save / Discard / Cancel when an editor is dirty.
+            self.close_item(&item, window, cx);
         }
     }
 
@@ -384,8 +492,8 @@ impl Workspace {
             return;
         }
         cx.global_mut::<AppState>().set_terminal_font_size(size);
-        for tab in &self.tabs {
-            tab.view.update(cx, |_, cx| cx.notify());
+        for term in self.tabs.iter().filter_map(|t| t.item.terminal()) {
+            term.update(cx, |_, cx| cx.notify());
         }
     }
 
@@ -396,19 +504,30 @@ impl Workspace {
         );
         self.set_font_size(size, cx);
     }
-}
 
-/// `OpenSettings` / `OpenKeymap`: make sure the file exists and say where it is
-/// (the built-in editor comes in Plan 3).
-fn open_config_file(name: &str, empty: &str, window: &mut Window, cx: &mut App) {
-    let note = match config_dir() {
-        None => Notification::error("No config directory is available"),
-        Some(dir) => match ensure_config_file(&dir, name, empty) {
-            Ok(path) => Notification::info(format!("{name}: {}", path.display())),
-            Err(e) => Notification::error(format!("{name}: {e}")),
-        },
-    };
-    window.push_notification(note, cx);
+    /// `OpenSettings` / `OpenKeymap`: create the file if missing, then open it
+    /// in an editor tab.
+    fn open_config_file(
+        &mut self,
+        name: &str,
+        empty: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let error = match config_dir() {
+            None => Some("No config directory is available".to_string()),
+            Some(dir) => match ensure_config_file(&dir, name, empty) {
+                Ok(path) => {
+                    self.open_file(&path, None, window, cx);
+                    None
+                }
+                Err(e) => Some(format!("{name}: {e}")),
+            },
+        };
+        if let Some(message) = error {
+            window.push_notification(Notification::error(message), cx);
+        }
+    }
 }
 
 impl Render for Workspace {
@@ -463,11 +582,11 @@ impl Render for Workspace {
                 let startup = cx.global::<AppState>().startup_font_size;
                 this.set_font_size(startup, cx)
             }))
-            .on_action(cx.listener(|_, _: &act::OpenSettings, w, cx| {
-                open_config_file(SETTINGS_FILE, "{}", w, cx)
+            .on_action(cx.listener(|this, _: &act::OpenSettings, w, cx| {
+                this.open_config_file(SETTINGS_FILE, "{}", w, cx)
             }))
-            .on_action(cx.listener(|_, _: &act::OpenKeymap, w, cx| {
-                open_config_file(KEYMAP_FILE, "[]", w, cx)
+            .on_action(cx.listener(|this, _: &act::OpenKeymap, w, cx| {
+                this.open_config_file(KEYMAP_FILE, "[]", w, cx)
             }))
             .child(TitleBar::new().child("ms-terminal"))
             .child(div().flex_1().min_h_0().child(self.dock.clone()))
