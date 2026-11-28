@@ -1,6 +1,7 @@
 //! Live application state: settings, keymap and themes, each with its last good
 //! value, plus the file helpers behind theme persistence and "open settings".
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::Global;
@@ -9,7 +10,7 @@ use ms_config::{
     read_config_file,
 };
 use ms_keymap::{CommandRegistry, Keymap, KeymapError};
-use ms_theme::{ThemeDef, ThemeSet, load_user_themes};
+use ms_theme::{ThemeDef, ThemeSet, load_user_theme_files};
 
 /// The active settings, keymap, themes and theme. Read by the router, the
 /// palette and the terminals; updated by the config reload loop.
@@ -25,6 +26,8 @@ pub struct AppState {
     /// What `settings.json` last parsed to; reloads are compared against it so
     /// an in-memory change (font zoom) survives an unrelated file edit.
     file_settings: Settings,
+    /// Theme per file name from the last good load of each `themes/*.json`.
+    theme_files: HashMap<String, ThemeDef>,
 }
 
 impl Global for AppState {}
@@ -68,6 +71,7 @@ impl AppState {
         let mut state = Self {
             startup_font_size: settings.terminal_font_size,
             file_settings: settings.clone(),
+            theme_files: HashMap::new(),
             settings: LastGood::new(settings),
             keymap: LastGood::new(Keymap::defaults()),
             themes: ThemeSet::new(Vec::new()),
@@ -133,8 +137,20 @@ impl AppState {
     /// Rebuild the theme set from `themes/` and re-select the active theme by
     /// name. Files that fail to load are reported in one note.
     pub fn reload_themes(&mut self, dir: &Path) -> Reload {
-        let (user, errors) = load_user_themes(&dir.join(THEMES_DIR));
-        self.themes = ThemeSet::new(user);
+        let (good, failed) = load_user_theme_files(&dir.join(THEMES_DIR));
+        let errors: Vec<String> = failed.iter().map(|(f, e)| format!("{f}: {e}")).collect();
+        // Good files replace their entry, broken files keep the last good one,
+        // files that are gone drop out.
+        let mut files: HashMap<String, ThemeDef> = good.into_iter().collect();
+        for (file, _) in &failed {
+            if let Some(previous) = self.theme_files.remove(file) {
+                files.insert(file.clone(), previous);
+            }
+        }
+        self.theme_files = files;
+        let mut ordered: Vec<(&String, &ThemeDef)> = self.theme_files.iter().collect();
+        ordered.sort_by_key(|(file, _)| *file);
+        self.themes = ThemeSet::new(ordered.into_iter().map(|(_, t)| t.clone()).collect());
         let theme = self
             .themes
             .get_or_default(&self.settings.get().theme)
@@ -481,5 +497,56 @@ mod tests {
         assert_eq!(r.notes.len(), 1, "{:?}", r.notes);
         assert!(r.notes[0].contains("a.json") && r.notes[0].contains("b.json"));
         assert!(r.notes[0].ends_with(" — keeping previous themes"));
+    }
+
+    fn themes_with_user_file(d: &Path) -> AppState {
+        let (mut state, _) = AppState::load(Some(d));
+        let themes = d.join("themes");
+        fs::create_dir(&themes).unwrap();
+        fs::write(
+            themes.join("good.json"),
+            include_str!("../../ms-theme/themes/ms-dark.json")
+                .replace("\"ms-dark\"", "\"my-copy\""),
+        )
+        .unwrap();
+        state.set_theme_name("my-copy");
+        assert!(state.reload_themes(d).notes.is_empty());
+        assert_eq!(state.theme.name, "my-copy");
+        state
+    }
+
+    #[test]
+    fn broken_active_theme_file_keeps_previous_theme() {
+        let d = tempfile::tempdir().unwrap();
+        let mut state = themes_with_user_file(d.path());
+        let before = state.theme.clone();
+        fs::write(d.path().join("themes/good.json"), "{").unwrap();
+        let r = state.reload_themes(d.path());
+        assert_eq!(state.theme, before);
+        assert!(!r.changed);
+        assert_eq!(r.notes.len(), 1, "{:?}", r.notes);
+        assert!(r.notes[0].contains("good.json"));
+    }
+
+    #[test]
+    fn empty_active_theme_file_keeps_previous_theme() {
+        let d = tempfile::tempdir().unwrap();
+        let mut state = themes_with_user_file(d.path());
+        let before = state.theme.clone();
+        fs::write(d.path().join("themes/good.json"), "").unwrap();
+        let r = state.reload_themes(d.path());
+        assert_eq!(state.theme, before);
+        assert!(state.themes.names().contains(&"my-copy".to_string()));
+        assert_eq!(r.notes.len(), 1, "{:?}", r.notes);
+    }
+
+    #[test]
+    fn deleted_theme_file_is_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let mut state = themes_with_user_file(d.path());
+        fs::remove_file(d.path().join("themes/good.json")).unwrap();
+        let r = state.reload_themes(d.path());
+        assert!(r.notes.is_empty());
+        assert!(!state.themes.names().contains(&"my-copy".to_string()));
     }
 }
