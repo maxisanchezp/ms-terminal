@@ -46,6 +46,8 @@ pub struct CommandPalette {
     ranked: Vec<usize>,
     /// Focus before the dialog took it; restored when the palette closes.
     prev_focus: Option<FocusHandle>,
+    /// Whether `prev_focus` was a terminal (which may have exited meanwhile).
+    prev_was_terminal: bool,
     /// Theme to go back to when the theme picker is dismissed.
     original_theme: ThemeDef,
     /// True once the theme choice is final: confirmed, or already reverted.
@@ -165,6 +167,7 @@ impl CommandPalette {
             haystack,
             ranked,
             prev_focus,
+            prev_was_terminal: in_terminal,
             original_theme: config.theme.clone(),
             settled: false,
         }
@@ -200,6 +203,7 @@ impl CommandPalette {
             return;
         };
         let prev_focus = self.prev_focus.clone();
+        let was_terminal = self.prev_was_terminal;
         match self.mode {
             Mode::Themes => {
                 let def = cx.global::<AppState>().themes.get_or_default(&id).clone();
@@ -210,11 +214,11 @@ impl CommandPalette {
                     window.push_notification(Notification::error(message), cx);
                 }
                 window.close_dialog(cx);
-                restore_focus(prev_focus, None, window, cx);
+                restore_focus(prev_focus, was_terminal, None, window, cx);
             }
             Mode::Commands => {
                 window.close_dialog(cx);
-                restore_focus(prev_focus, Some(id), window, cx);
+                restore_focus(prev_focus, was_terminal, Some(id), window, cx);
             }
         }
     }
@@ -230,7 +234,13 @@ impl CommandPalette {
     /// Escape: leave the palette, undoing any theme preview.
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.revert_preview(cx);
-        restore_focus(self.prev_focus.clone(), None, window, cx);
+        restore_focus(
+            self.prev_focus.clone(),
+            self.prev_was_terminal,
+            None,
+            window,
+            cx,
+        );
     }
 }
 
@@ -252,12 +262,25 @@ fn set_theme(def: ThemeDef, cx: &mut App) {
 /// Deferred so it lands after the dialog's own focus handling.
 fn restore_focus(
     prev: Option<FocusHandle>,
-    command: Option<String>,
+    was_terminal: bool,
+        command: Option<String>,
     window: &mut Window,
     cx: &mut App,
 ) {
     window.defer(cx, move |window, cx| {
-        if let Some(handle) = &prev {
+        // A terminal that exited while the palette was open leaves a dead
+        // handle; focus a live terminal instead of leaving the keyboard dead.
+        let live = TerminalRegistry::live(cx);
+        let stale = was_terminal
+            && prev
+                .as_ref()
+                .is_some_and(|h| !live.iter().any(|t| t.focus_handle(cx) == *h));
+        if stale {
+            if let Some(t) = live.first() {
+                let handle = t.focus_handle(cx);
+                window.focus(&handle, cx);
+            }
+        } else if let Some(handle) = &prev {
             window.focus(handle, cx);
         }
         let Some(id) = command else { return };

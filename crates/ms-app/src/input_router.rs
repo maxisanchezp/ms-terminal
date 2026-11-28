@@ -136,6 +136,13 @@ impl TerminalRegistry {
 }
 
 impl TerminalRegistry {
+    /// Every terminal that is still alive.
+    pub fn live(cx: &App) -> Vec<Entity<TerminalView>> {
+        cx.try_global::<Self>()
+            .map(|r| r.0.iter().filter_map(|w| w.upgrade()).collect())
+            .unwrap_or_default()
+    }
+
     /// Ask every live terminal to repaint (after a theme change).
     pub fn notify_all(cx: &mut App) {
         let live: Vec<_> = cx
@@ -180,6 +187,13 @@ fn on_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
     match route {
         Route::Ignore | Route::Propagate => {}
         Route::Dispatch(name) => {
+            // The dialog is not under the Workspace element, so an action
+            // dispatched from its focus would never reach Workspace's handler.
+            if name == "command_palette::Toggle" && window.has_active_dialog(cx) {
+                crate::palette::close(window, cx);
+                cx.stop_propagation();
+                return;
+            }
             match cx.build_action(&name, None) {
                 Ok(action) => window.dispatch_action(action, cx),
                 Err(_) => window.defer(cx, move |window, cx| {
