@@ -182,11 +182,9 @@ impl AppState {
 
 /// Set only `"theme"` in `dir/settings.json`, keeping every other key and the
 /// key order. Creates the file if missing; refuses to touch invalid JSON.
-/// Writes a temp file and renames it over the target.
+/// Saved with `ms_files::atomic_write` (temp file, fsync, rename).
 pub fn write_setting_theme(dir: &Path, name: &str) -> Result<(), ConfigError> {
-    let link = dir.join(SETTINGS_FILE);
-    // Write through a symlink (dotfile managers) instead of replacing it.
-    let path = std::fs::canonicalize(&link).unwrap_or(link);
+    let path = dir.join(SETTINGS_FILE);
     let io = |e: std::io::Error| ConfigError::Io(format!("{}: {e}", path.display()));
     let mut value = match read_config_file(dir, SETTINGS_FILE)? {
         Some(text) if !text.trim().is_empty() => {
@@ -203,12 +201,7 @@ pub fn write_setting_theme(dir: &Path, name: &str) -> Result<(), ConfigError> {
     let text =
         serde_json::to_string_pretty(&value).map_err(|e| ConfigError::Json(e.to_string()))?;
     std::fs::create_dir_all(dir).map_err(io)?;
-    let tmp = path.with_file_name(format!("{SETTINGS_FILE}.tmp"));
-    std::fs::write(&tmp, text + "\n").map_err(io)?;
-    if let Ok(meta) = std::fs::metadata(&path) {
-        std::fs::set_permissions(&tmp, meta.permissions()).map_err(io)?;
-    }
-    std::fs::rename(&tmp, &path).map_err(io)
+    ms_files::atomic_write(&path, (text + "\n").as_bytes()).map_err(io)
 }
 
 /// Make sure `dir/name` exists, creating the directory and the file (with

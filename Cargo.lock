@@ -4112,6 +4112,7 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "ms-config",
+ "ms-files",
  "ms-keymap",
  "ms-term-core",
  "ms-theme",
@@ -4128,6 +4129,13 @@ dependencies = [
  "notify 9.0.0",
  "serde",
  "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "ms-files"
+version = "0.1.0"
+dependencies = [
  "tempfile",
 ]
 

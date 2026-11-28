@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 gpui-kit = { version = "0.11" }
 ms-config = { path = "../ms-config" }
+ms-files = { path = "../ms-files" }
 ms-keymap = { path = "../ms-keymap" }
 ms-theme = { path = "../ms-theme" }
 ms-term-core = { path = "../ms-term-core" }
