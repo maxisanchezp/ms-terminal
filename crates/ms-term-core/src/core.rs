@@ -74,9 +74,12 @@ impl Dimensions for Dims {
     }
 }
 
+/// alacritty panics when resizing populated content below 2 columns (MIN_COLUMNS).
+pub(crate) const MIN_COLS: u16 = 2;
+
 fn size(cols: u16, rows: u16) -> Dims {
     Dims {
-        cols: cols.max(1) as usize,
+        cols: cols.max(MIN_COLS) as usize,
         rows: rows.max(1) as usize,
     }
 }
@@ -437,7 +440,20 @@ mod tests {
         let mut t = core();
         t.resize(0, 0);
         let s = t.snapshot(&dark());
-        assert_eq!((s.cols, s.rows), (1, 1));
+        assert_eq!((s.cols, s.rows), (2, 1));
+    }
+    #[test]
+    fn narrow_resize_with_content_does_not_panic() {
+        let mut t = core();
+        for i in 0..30 {
+            t.feed(format!("line {i} 日本🚀 wide text\r\n").as_bytes());
+        }
+        for (c, r) in [(1, 1), (1, 5), (1, 24)] {
+            t.resize(c, r);
+            let s = t.snapshot(&dark());
+            assert_eq!(s.cols, 2);
+            assert_eq!(s.rows, r);
+        }
     }
     #[test]
     fn scrollback_is_reachable() {
