@@ -26,7 +26,7 @@ const KIT_ALLOWED: [&str; 1] = ["Root"];
 /// What the interceptor does with one keystroke.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
-    /// An overlay (palette, dialog, ...) owns the key; do nothing.
+    /// An overlay (palette, dialog, ...) owns the key; do nothing (except the palette toggle).
     Ignore,
     /// Our keymap bound it: dispatch this action id and stop propagation.
     Dispatch(String),
@@ -72,7 +72,13 @@ pub fn route(
     composing: bool,
 ) -> Route {
     if overlay_active(contexts) {
-        return Route::Ignore;
+        // The only key we still honour over an overlay: the palette toggle, so
+        // the same shortcut that opens the palette also closes it.
+        let ms = to_ms_keystroke(k);
+        return match keymap.resolve(&ms, &["Workspace"]) {
+            Some(action @ "command_palette::Toggle") => Route::Dispatch(action.to_string()),
+            _ => Route::Ignore,
+        };
     }
     let ours = context_stack(contexts);
     // Workspace-level bindings apply even if no Workspace element is on the path.
@@ -265,8 +271,17 @@ mod tests {
     #[test]
     fn overlay_ignores_everything() {
         let c = ctx(&["Root", "Workspace", "Command"]);
-        assert_eq!(go(gk("cs", "p", None), &c), Route::Ignore);
+        assert_eq!(go(gk("cs", "t", None), &c), Route::Ignore);
         assert_eq!(go(gk("", "tab", None), &c), Route::Ignore);
+    }
+
+    #[test]
+    fn overlay_still_lets_palette_toggle_close_it() {
+        let c = ctx(&["Root", "Dialog", "Command", "Input mode=editor"]);
+        assert_eq!(
+            go(gk("cs", "p", None), &c),
+            Route::Dispatch("command_palette::Toggle".into())
+        );
     }
 
     #[test]
