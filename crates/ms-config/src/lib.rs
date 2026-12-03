@@ -7,5 +7,5 @@ pub mod watcher;
 
 pub use loader::{LastGood, load_settings, read_config_file};
 pub use paths::{KEYMAP_FILE, SETTINGS_FILE, THEMES_DIR, config_dir, config_dir_from};
-pub use settings::{ConfigError, Settings, UsageSettings, parse_settings};
+pub use settings::{ConfigError, EditorSettings, Settings, UsageSettings, parse_settings};
 pub use watcher::{ConfigChange, ConfigWatcher};

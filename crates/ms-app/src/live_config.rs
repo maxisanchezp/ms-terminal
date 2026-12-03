@@ -9,6 +9,7 @@ use gpui_kit::*;
 use ms_config::{ConfigChange, ConfigWatcher, THEMES_DIR};
 
 use crate::app_state::AppState;
+use crate::editor::apply_settings_to_all;
 use crate::input_router::TerminalRegistry;
 use crate::theme_apply::apply_theme;
 
@@ -86,6 +87,9 @@ fn apply(change: ConfigChange, dir: &Path, cx: &mut App) -> Vec<String> {
         apply_theme(&theme, &settings, cx);
         // Terminals re-read theme and font on render and resize their grid.
         TerminalRegistry::notify_all(cx);
+    }
+    if change == ConfigChange::Settings && reload.changed {
+        apply_settings_to_all(cx);
     }
     reload.notes
 }

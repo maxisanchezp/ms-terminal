@@ -2,6 +2,7 @@
 //! notice for files that cannot be edited.
 
 use std::cell::Cell;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -11,9 +12,11 @@ use gpui_kit::component::input::{Editor, EditorState, InputEvent, Position, Redo
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::*;
+use ms_config::EditorSettings;
 use ms_files::{DiskState, Loaded, atomic_write, language_for, load_file};
 
 use super::buffer::BufferMeta;
+use super::occurrence::{next_occurrence, word_range_at};
 use crate::actions::editor as actions;
 use crate::app_state::AppState;
 use crate::metrics::resolve_mono_family;
@@ -30,6 +33,21 @@ pub enum EditorViewEvent {
     DirtyChanged,
     Saved,
     Closed,
+}
+
+/// Every live editor, so a settings reload can reach them.
+#[derive(Default)]
+struct EditorRegistry(Vec<WeakEntity<EditorView>>);
+
+impl Global for EditorRegistry {}
+
+/// Selections added by Ctrl+D. The kit only exposes the primary selection, so
+/// the extra ones are remembered here and trusted while the primary
+/// selection and the text length still match.
+struct Occurrences {
+    primary: Range<usize>,
+    text_len: usize,
+    selected: Vec<Range<usize>>,
 }
 
 enum Body {
@@ -50,6 +68,10 @@ pub struct EditorView {
     dirty: bool,
     saving: bool,
     soft_wrap: bool,
+    /// Settings last applied to the editor; a reload only touches fields that
+    /// differ from these, so the Alt+Z override survives unrelated changes.
+    applied: EditorSettings,
+    occurrences: Option<Occurrences>,
     dirty_task: Option<Task<()>>,
     painted_bounds: Rc<Cell<Bounds<Pixels>>>,
     _subs: Vec<Subscription>,
@@ -75,6 +97,7 @@ impl EditorView {
 
     fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subs = Vec::new();
+        let settings = cx.global::<AppState>().settings.get().editor;
         let body = match load_file(&path) {
             Err(e) => Body::Notice(format!("Couldn't open {}: {e}", file_name(&path)).into()),
             Ok((Loaded::Binary, _)) => Body::Notice(BINARY_NOTICE.into()),
@@ -92,9 +115,10 @@ impl EditorView {
                 let state = cx.new(|cx| {
                     let mut state = EditorState::new(window, cx)
                         .language(language)
-                        .soft_wrap(false)
+                        .soft_wrap(settings.soft_wrap)
+                        .line_number(settings.line_numbers)
                         .tab_size(TabSize {
-                            tab_size: 4,
+                            tab_size: settings.tab_size.into(),
                             hard_tabs: false,
                         });
                     state.set_value(text.clone(), window, cx);
@@ -114,13 +138,16 @@ impl EditorView {
                 Body::Text { state, meta }
             }
         };
+        EditorRegistry::register(cx.weak_entity(), cx);
         Self {
             path,
             body,
             root_focus: cx.focus_handle(),
             dirty: false,
             saving: false,
-            soft_wrap: false,
+            soft_wrap: settings.soft_wrap,
+            applied: settings,
+            occurrences: None,
             dirty_task: None,
             painted_bounds: Rc::new(Cell::new(Bounds::default())),
             _subs: subs,
@@ -254,6 +281,77 @@ impl EditorView {
         }
     }
 
+    /// Apply the editor settings fields that changed since last time.
+    fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = cx.global::<AppState>().settings.get().editor;
+        let prev = std::mem::replace(&mut self.applied, next);
+        let Body::Text { state, .. } = &self.body else {
+            return;
+        };
+        if next.soft_wrap != prev.soft_wrap {
+            self.soft_wrap = next.soft_wrap;
+            state.update(cx, |s, cx| s.set_soft_wrap(next.soft_wrap, window, cx));
+        }
+        if next.line_numbers != prev.line_numbers {
+            state.update(cx, |s, cx| s.set_line_number(next.line_numbers, window, cx));
+        }
+        if next.tab_size != prev.tab_size {
+            let tab = TabSize {
+                tab_size: next.tab_size.into(),
+                hard_tabs: false,
+            };
+            state.update(cx, |s, cx| s.set_tab_size(tab, cx));
+        }
+    }
+
+    /// Ctrl+D: select the word under the cursor, or add the next occurrence
+    /// of the selected text as another cursor (wrapping around). A no-op once
+    /// every occurrence is selected.
+    fn select_next_occurrence(&mut self, cx: &mut Context<Self>) {
+        let Body::Text { state, .. } = &self.body else {
+            return;
+        };
+        let state = state.clone();
+        let tracked = self.occurrences.take();
+        let next = state.update(cx, |s, cx| {
+            let text = s.value();
+            let primary = s.selected_range();
+            let tracked = tracked.filter(|o| o.primary == primary && o.text_len == text.len());
+            if tracked.is_none() && primary.is_empty() {
+                let word = word_range_at(&text, primary.start)?;
+                s.set_selected_range(word, cx);
+                let primary = s.selected_range();
+                return Some(Occurrences {
+                    selected: vec![primary.clone()],
+                    primary,
+                    text_len: text.len(),
+                });
+            }
+            let mut o = tracked.unwrap_or_else(|| Occurrences {
+                selected: vec![primary.clone()],
+                primary: primary.clone(),
+                text_len: text.len(),
+            });
+            let needle = text.get(o.primary.clone())?;
+            let mut after = o.selected.last()?.end;
+            for _ in 0..=o.selected.len() {
+                let found = next_occurrence(&text, needle, after)?;
+                if o.selected
+                    .iter()
+                    .any(|r| r.start < found.end && found.start < r.end)
+                {
+                    after = found.end;
+                    continue;
+                }
+                s.add_selection(found.clone(), cx);
+                o.selected.push(found);
+                break;
+            }
+            Some(o)
+        });
+        self.occurrences = next;
+    }
+
     fn tab_title(&self) -> SharedString {
         let name = file_name(&self.path);
         if self.dirty {
@@ -261,6 +359,30 @@ impl EditorView {
         } else {
             name.into()
         }
+    }
+}
+
+impl EditorRegistry {
+    fn register(view: WeakEntity<EditorView>, cx: &mut App) {
+        let registry = cx.default_global::<Self>();
+        registry.0.retain(|w| w.upgrade().is_some());
+        registry.0.push(view);
+    }
+}
+
+/// Apply the current editor settings to every open editor.
+pub fn apply_settings_to_all(cx: &mut App) {
+    let live: Vec<_> = cx
+        .try_global::<EditorRegistry>()
+        .map(|r| r.0.iter().filter_map(|w| w.upgrade()).collect())
+        .unwrap_or_default();
+    let Some(window) = cx.windows().into_iter().next() else {
+        return;
+    };
+    for editor in live {
+        let _ = window.update(cx, |_, window, cx| {
+            editor.update(cx, |e, cx| e.apply_settings(window, cx));
+        });
     }
 }
 
@@ -307,6 +429,11 @@ impl Render for EditorView {
             .on_action(cx.listener(|this, _: &actions::Save, w, cx| this.save_with_notice(w, cx)))
             .on_action(cx.listener(|this, _: &actions::Find, _, cx| this.find(cx)))
             .on_action(cx.listener(|this, _: &actions::Redo, w, cx| this.redo(w, cx)))
+            .on_action(
+                cx.listener(|this, _: &actions::SelectNextOccurrence, _, cx| {
+                    this.select_next_occurrence(cx)
+                }),
+            )
             .on_action(
                 cx.listener(|this, _: &actions::ToggleSoftWrap, w, cx| {
                     this.toggle_soft_wrap(w, cx)

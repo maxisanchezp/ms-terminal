@@ -26,6 +26,24 @@ pub struct UsageSettings {
     pub claude_limits_opt_in: bool,
 }
 
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
+pub struct EditorSettings {
+    pub soft_wrap: bool,
+    pub tab_size: u8,
+    pub line_numbers: bool,
+}
+
+impl Default for EditorSettings {
+    fn default() -> Self {
+        Self {
+            soft_wrap: false,
+            tab_size: 4,
+            line_numbers: true,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -37,6 +55,7 @@ pub struct Settings {
     pub scrollback_lines: usize,
     pub cursor_blink: bool,
     pub usage: UsageSettings,
+    pub editor: EditorSettings,
 }
 
 impl Default for Settings {
@@ -50,11 +69,13 @@ impl Default for Settings {
             scrollback_lines: 10_000,
             cursor_blink: true,
             usage: UsageSettings::default(),
+            editor: EditorSettings::default(),
         }
     }
 }
 
 const FONT_SIZE_RANGE: std::ops::RangeInclusive<f32> = 6.0..=72.0;
+const TAB_SIZE_RANGE: std::ops::RangeInclusive<u8> = 1..=16;
 const MAX_SCROLLBACK_LINES: usize = 1_000_000;
 
 /// Parse `settings.json` content, merging with defaults and validating ranges.
@@ -82,6 +103,11 @@ fn validate(s: &Settings) -> Result<(), ConfigError> {
         return Err(ConfigError::Invalid(format!(
             "scrollback_lines must be at most {MAX_SCROLLBACK_LINES}"
         )));
+    }
+    if !TAB_SIZE_RANGE.contains(&s.editor.tab_size) {
+        return Err(ConfigError::Invalid(
+            "editor.tab_size must be between 1 and 16".into(),
+        ));
     }
     Ok(())
 }
@@ -159,5 +185,31 @@ mod tests {
             parse_settings(r#"{"theme":5}"#),
             Err(ConfigError::Json(_))
         ));
+    }
+
+    #[test]
+    fn editor_settings_defaults_and_validation() {
+        let d = Settings::default().editor;
+        assert!(!d.soft_wrap);
+        assert_eq!(d.tab_size, 4);
+        assert!(d.line_numbers);
+
+        let s = parse_settings(r#"{"editor":{"soft_wrap":true}}"#).unwrap();
+        assert!(s.editor.soft_wrap);
+        assert_eq!(s.editor.tab_size, 4);
+        assert!(s.editor.line_numbers);
+
+        for bad in [0, 17] {
+            let e = parse_settings(&format!(r#"{{"editor":{{"tab_size":{bad}}}}}"#)).unwrap_err();
+            assert_eq!(e.to_string(), "editor.tab_size must be between 1 and 16");
+            assert!(matches!(e, ConfigError::Invalid(_)));
+        }
+        assert_eq!(
+            parse_settings(r#"{"editor":{"tab_size":16}}"#)
+                .unwrap()
+                .editor
+                .tab_size,
+            16
+        );
     }
 }
