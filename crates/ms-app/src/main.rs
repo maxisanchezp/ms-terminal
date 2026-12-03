@@ -6,6 +6,7 @@ mod keys;
 mod live_config;
 mod metrics;
 mod palette;
+mod picker;
 mod terminal;
 mod theme_apply;
 mod workspace;

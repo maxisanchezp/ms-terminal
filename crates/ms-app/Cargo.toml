@@ -12,6 +12,7 @@ gpui-kit = { version = "0.11", features = ["tree-sitter", "tree-sitter-rust", "t
 ms-config = { path = "../ms-config" }
 ms-files = { path = "../ms-files" }
 ms-keymap = { path = "../ms-keymap" }
+ms-search = { path = "../ms-search" }
 ms-theme = { path = "../ms-theme" }
 ms-term-core = { path = "../ms-term-core" }
 notify = "9"

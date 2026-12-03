@@ -260,7 +260,7 @@ fn set_theme(def: ThemeDef, cx: &mut App) {
 
 /// Give focus back to the element that had it, then run `command` there.
 /// Deferred so it lands after the dialog's own focus handling.
-fn restore_focus(
+pub(crate) fn restore_focus(
     prev: Option<FocusHandle>,
     was_terminal: bool,
     command: Option<String>,

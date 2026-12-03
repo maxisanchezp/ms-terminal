@@ -36,6 +36,45 @@ pub enum Route {
     Propagate,
 }
 
+/// What the interceptor does with an app toggle while a dialog is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialogToggle {
+    /// No dialog is in the way: dispatch the action as usual.
+    Normal,
+    /// The palette toggle with the palette open: close it.
+    ClosePalette,
+    /// The file-finder toggle with the picker open: close it.
+    ClosePicker,
+    /// The palette toggle with the picker open: close the picker, then open
+    /// the palette. Dialogs never stack.
+    PickerToPalette,
+    /// Drop the key: a question about unsaved work, or another dialog, is up.
+    Swallow,
+}
+
+/// Decide `action` (an app toggle) while dialogs may be open.
+pub fn dialog_toggle(
+    action: &str,
+    dialog_active: bool,
+    picker_open: bool,
+    prompt_open: bool,
+) -> DialogToggle {
+    const PALETTE: &str = "command_palette::Toggle";
+    const PICKER: &str = "file_finder::Toggle";
+    if !dialog_active || (action != PALETTE && action != PICKER) {
+        return DialogToggle::Normal;
+    }
+    if prompt_open {
+        return DialogToggle::Swallow;
+    }
+    match (action, picker_open) {
+        (PALETTE, true) => DialogToggle::PickerToPalette,
+        (PALETTE, false) => DialogToggle::ClosePalette,
+        (_, true) => DialogToggle::ClosePicker,
+        (_, false) => DialogToggle::Swallow,
+    }
+}
+
 fn primary(ctx: &KeyContext) -> Option<&str> {
     ctx.primary().map(|e| e.key.as_ref())
 }
@@ -93,12 +132,18 @@ pub fn route(
     composing: bool,
 ) -> Route {
     if overlay_active(contexts) {
-        // The only key we still honour over an overlay: the palette toggle, so
-        // the same shortcut that opens the palette also closes it.
+        // The only keys we still honour over an overlay: the palette and
+        // file-finder toggles, so the shortcut that opens either also closes
+        // it. Ctrl+P is bound for `Editor` only, so look there too.
         let ms = to_ms_keystroke(k);
-        return match keymap.resolve(&ms, &["Workspace"]) {
-            Some(action @ "command_palette::Toggle") => Route::Dispatch(action.to_string()),
-            _ => Route::Ignore,
+        let toggle = |stack: &[&str]| {
+            keymap
+                .resolve(&ms, stack)
+                .filter(|a| matches!(*a, "command_palette::Toggle" | "file_finder::Toggle"))
+        };
+        return match toggle(&["Workspace"]).or_else(|| toggle(&["Workspace", "Editor"])) {
+            Some(action) => Route::Dispatch(action.to_string()),
+            None => Route::Ignore,
         };
     }
     let ours = context_stack(contexts);
@@ -210,13 +255,34 @@ fn on_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
         Route::Dispatch(name) => {
             // The dialog is not under the Workspace element, so an action
             // dispatched from its focus would never reach Workspace's handler.
-            if name == "command_palette::Toggle" && window.has_active_dialog(cx) {
-                // A question about unsaved work is not the palette: leave it.
-                if !crate::editor::prompt::is_open(cx) {
+            let dialog_active = window.has_active_dialog(cx);
+            let toggle = dialog_toggle(
+                &name,
+                dialog_active,
+                crate::picker::is_open(cx),
+                crate::editor::prompt::is_open(cx),
+            );
+            match toggle {
+                DialogToggle::Normal => {}
+                DialogToggle::ClosePalette => {
                     crate::palette::close(window, cx);
+                    cx.stop_propagation();
+                    return;
                 }
-                cx.stop_propagation();
-                return;
+                DialogToggle::ClosePicker => {
+                    crate::picker::close(window, cx, None);
+                    cx.stop_propagation();
+                    return;
+                }
+                DialogToggle::PickerToPalette => {
+                    crate::picker::close(window, cx, Some("command_palette::Toggle".into()));
+                    cx.stop_propagation();
+                    return;
+                }
+                DialogToggle::Swallow => {
+                    cx.stop_propagation();
+                    return;
+                }
             }
             match cx.build_action(&name, None) {
                 Ok(action) => window.dispatch_action(action, cx),
@@ -319,6 +385,68 @@ mod tests {
         assert_eq!(
             go(gk("cs", "p", None), &c),
             Route::Dispatch("command_palette::Toggle".into())
+        );
+    }
+
+    #[test]
+    fn overlay_lets_file_finder_toggle_close_the_picker() {
+        let c = ctx(&["Root", "Dialog", "List", "Input mode=editor"]);
+        assert_eq!(
+            go(gk("c", "p", None), &c),
+            Route::Dispatch("file_finder::Toggle".into())
+        );
+    }
+
+    #[test]
+    fn overlay_still_ignores_other_bound_keys() {
+        let c = ctx(&["Root", "Dialog", "List", "Input mode=editor"]);
+        assert_eq!(go(gk("c", "s", None), &c), Route::Ignore);
+        assert_eq!(go(gk("c", "tab", None), &c), Route::Ignore);
+    }
+
+    #[test]
+    fn dialog_toggle_without_a_dialog_is_normal() {
+        for a in ["command_palette::Toggle", "file_finder::Toggle"] {
+            assert_eq!(dialog_toggle(a, false, false, false), DialogToggle::Normal);
+        }
+    }
+
+    #[test]
+    fn palette_toggle_closes_palette_or_swaps_out_the_picker() {
+        let a = "command_palette::Toggle";
+        assert_eq!(
+            dialog_toggle(a, true, false, false),
+            DialogToggle::ClosePalette
+        );
+        assert_eq!(
+            dialog_toggle(a, true, true, false),
+            DialogToggle::PickerToPalette
+        );
+    }
+
+    #[test]
+    fn file_finder_toggle_closes_the_picker_but_never_stacks() {
+        let a = "file_finder::Toggle";
+        assert_eq!(
+            dialog_toggle(a, true, true, false),
+            DialogToggle::ClosePicker
+        );
+        // Palette (or any other dialog) open: Ctrl+P does nothing.
+        assert_eq!(dialog_toggle(a, true, false, false), DialogToggle::Swallow);
+    }
+
+    #[test]
+    fn an_unsaved_work_prompt_swallows_every_toggle() {
+        for a in ["command_palette::Toggle", "file_finder::Toggle"] {
+            assert_eq!(dialog_toggle(a, true, false, true), DialogToggle::Swallow);
+        }
+    }
+
+    #[test]
+    fn other_actions_are_left_alone_by_dialog_toggle() {
+        assert_eq!(
+            dialog_toggle("workspace::Quit", true, false, false),
+            DialogToggle::Normal
         );
     }
 

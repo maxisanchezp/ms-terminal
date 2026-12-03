@@ -4132,6 +4132,7 @@ dependencies = [
  "ms-config",
  "ms-files",
  "ms-keymap",
+ "ms-search",
  "ms-term-core",
  "ms-theme",
  "notify 9.0.0",

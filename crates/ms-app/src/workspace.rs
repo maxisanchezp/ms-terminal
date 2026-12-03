@@ -11,7 +11,9 @@
 //! terminal has not painted yet are left out.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui_kit::base::Placement;
 use gpui_kit::base::dock::{DockPlacement, InsertTarget, NodeId, PaneRef, PanelId};
@@ -20,6 +22,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, TitleBar, WindowExt as _};
 use gpui_kit::*;
 use ms_config::{KEYMAP_FILE, SETTINGS_FILE, config_dir};
+use ms_search::FileList;
 
 use crate::actions::workspace as act;
 use crate::app_state::{AppState, ensure_config_file};
@@ -27,6 +30,7 @@ use crate::editor::prompt::{self, Kind, Prompt};
 use crate::editor::{EditorView, EditorViewEvent, SaveResult};
 use crate::input_router::TerminalRegistry;
 use crate::palette::{self, Mode};
+use crate::picker::{self, PickerInit};
 use crate::terminal::{TerminalView, TerminalViewEvent};
 use crate::workspace_model::{
     Dir, PaneRect, QuitDecision, neighbour, next_index, quit_decision, unsaved_lines, zoomed,
@@ -111,6 +115,9 @@ pub struct Workspace {
     tabs: Vec<Tab>,
     /// "Save All" of a quit is running; further quit requests are ignored.
     quit_saving: bool,
+    /// The last complete file listing for the open-file picker, and when it
+    /// was built. Never a cancelled (partial) listing.
+    file_cache: Option<(Arc<FileList>, Instant)>,
 }
 
 impl Workspace {
@@ -123,6 +130,7 @@ impl Workspace {
             root,
             tabs: Vec::new(),
             quit_saving: false,
+            file_cache: None,
         };
         // Closing the window goes through the same unsaved-work check as Ctrl+Q.
         let weak = cx.weak_entity();
@@ -346,6 +354,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_file_from(path, line, None, window, cx);
+    }
+
+    /// Like `open_file`, but a new tab joins the group of `origin` (the tab
+    /// that was focused before a dialog took focus) instead of the focused one.
+    fn open_file_from(
+        &mut self,
+        path: &Path,
+        line: Option<u32>,
+        origin: Option<Item>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let joined = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -368,7 +389,7 @@ impl Workspace {
                 item
             }
             None => {
-                let focused = self.focused(window, cx);
+                let focused = origin.or_else(|| self.focused(window, cx));
                 let target = self.tabs_target(focused.as_ref(), cx);
                 let item = self.create_editor(path, window, cx);
                 self.place(&item, target, window, cx);
@@ -378,6 +399,38 @@ impl Workspace {
         if let (Some(line), Item::Editor(editor)) = (line, &item) {
             editor.update(cx, |e, cx| e.goto_line(line, window, cx));
         }
+    }
+
+    /// `file_finder::Toggle`: open the file picker over the workspace root.
+    fn open_file_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Dialogs never stack, and an unsaved-work prompt must stay on top.
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let origin = self.focused(window, cx);
+        let cached = self
+            .file_cache
+            .as_ref()
+            .filter(|(_, built)| picker::is_fresh(*built, Instant::now()))
+            .map(|(files, _)| files.clone());
+        let weak = cx.weak_entity();
+        let open_file: picker::OpenFile = Rc::new(move |path, window, cx| {
+            let _ = weak.update(cx, |ws, cx| {
+                ws.open_file_from(&path, None, origin.clone(), window, cx)
+            });
+        });
+        let init = PickerInit {
+            root: self.root.clone(),
+            cached,
+            workspace: cx.weak_entity(),
+            open_file,
+        };
+        picker::open(init, window, cx);
+    }
+
+    /// Remember a complete file listing for the picker.
+    pub(crate) fn store_file_cache(&mut self, files: Arc<FileList>) {
+        self.file_cache = Some((files, Instant::now()));
     }
 
     fn split(&mut self, placement: Placement, window: &mut Window, cx: &mut Context<Self>) {
@@ -753,6 +806,11 @@ impl Render for Workspace {
                     } else {
                         palette::open(Mode::Commands, w, cx);
                     }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::actions::file_finder::Toggle, w, cx| {
+                    this.open_file_picker(w, cx)
                 }),
             )
             .on_action(cx.listener(|_, _: &crate::actions::theme::Select, w, cx| {
