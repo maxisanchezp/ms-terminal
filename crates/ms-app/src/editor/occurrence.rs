@@ -2,6 +2,37 @@
 
 use std::ops::Range;
 
+/// Selections added by Ctrl+D. The kit only exposes the primary selection, so
+/// the extra ones are remembered here and trusted only while the primary
+/// selection and the text length still match.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Occurrences {
+    pub primary: Range<usize>,
+    pub text_len: usize,
+    pub selected: Vec<Range<usize>>,
+}
+
+#[derive(Default)]
+pub struct OccurrenceTracker(Option<Occurrences>);
+
+impl OccurrenceTracker {
+    /// Take the tracked selections if they still describe the editor.
+    pub fn take_valid(&mut self, primary: &Range<usize>, text_len: usize) -> Option<Occurrences> {
+        self.0
+            .take()
+            .filter(|o| o.primary == *primary && o.text_len == text_len)
+    }
+
+    pub fn set(&mut self, o: Option<Occurrences>) {
+        self.0 = o;
+    }
+
+    /// Forget everything (Escape, any edit).
+    pub fn reset(&mut self) {
+        self.0 = None;
+    }
+}
+
 /// First match of `needle` at or after byte offset `after`, wrapping to the
 /// start of `text`. Case-sensitive and literal. `after` may sit inside a
 /// multibyte char (it moves forward to the next boundary); an empty needle
@@ -120,5 +151,37 @@ mod tests {
         assert_eq!(word_range_at("héllo wörld", 9), Some(7..13));
         // inside a multibyte char
         assert_eq!(word_range_at("héllo", 2), Some(0..6));
+    }
+
+    fn tracked() -> OccurrenceTracker {
+        let mut t = OccurrenceTracker::default();
+        t.set(Some(Occurrences {
+            primary: 0..2,
+            text_len: 10,
+            selected: vec![0..2, 5..7],
+        }));
+        t
+    }
+
+    #[test]
+    fn tracker_returns_state_when_primary_and_length_match() {
+        let mut t = tracked();
+        assert_eq!(
+            t.take_valid(&(0..2), 10).unwrap().selected,
+            vec![0..2, 5..7]
+        );
+    }
+
+    #[test]
+    fn tracker_drops_state_when_primary_or_length_differ() {
+        assert!(tracked().take_valid(&(1..3), 10).is_none());
+        assert!(tracked().take_valid(&(0..2), 11).is_none());
+    }
+
+    #[test]
+    fn tracker_reset_clears_state() {
+        let mut t = tracked();
+        t.reset();
+        assert!(t.take_valid(&(0..2), 10).is_none());
     }
 }

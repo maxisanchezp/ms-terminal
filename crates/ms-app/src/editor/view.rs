@@ -2,13 +2,14 @@
 //! notice for files that cannot be edited.
 
 use std::cell::Cell;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::base::dock::PanelEvent;
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, Position, Redo, TabSize};
+use gpui_kit::component::input::{
+    Editor, EditorState, Escape, InputEvent, Position, Redo, TabSize,
+};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::*;
@@ -16,7 +17,7 @@ use ms_config::EditorSettings;
 use ms_files::{DiskState, Loaded, atomic_write, language_for, load_file};
 
 use super::buffer::BufferMeta;
-use super::occurrence::{next_occurrence, word_range_at};
+use super::occurrence::{OccurrenceTracker, Occurrences, next_occurrence, word_range_at};
 use crate::actions::editor as actions;
 use crate::app_state::AppState;
 use crate::metrics::resolve_mono_family;
@@ -41,15 +42,6 @@ struct EditorRegistry(Vec<WeakEntity<EditorView>>);
 
 impl Global for EditorRegistry {}
 
-/// Selections added by Ctrl+D. The kit only exposes the primary selection, so
-/// the extra ones are remembered here and trusted while the primary
-/// selection and the text length still match.
-struct Occurrences {
-    primary: Range<usize>,
-    text_len: usize,
-    selected: Vec<Range<usize>>,
-}
-
 enum Body {
     Text {
         state: Entity<EditorState>,
@@ -71,7 +63,7 @@ pub struct EditorView {
     /// Settings last applied to the editor; a reload only touches fields that
     /// differ from these, so the Alt+Z override survives unrelated changes.
     applied: EditorSettings,
-    occurrences: Option<Occurrences>,
+    occurrences: OccurrenceTracker,
     dirty_task: Option<Task<()>>,
     painted_bounds: Rc<Cell<Bounds<Pixels>>>,
     _subs: Vec<Subscription>,
@@ -129,6 +121,7 @@ impl EditorView {
                     window,
                     |this, _, event: &InputEvent, window, cx| {
                         if matches!(event, InputEvent::Change) {
+                            this.occurrences.reset();
                             this.schedule_dirty_check(window, cx);
                         }
                     },
@@ -147,7 +140,7 @@ impl EditorView {
             saving: false,
             soft_wrap: settings.soft_wrap,
             applied: settings,
-            occurrences: None,
+            occurrences: OccurrenceTracker::default(),
             dirty_task: None,
             painted_bounds: Rc::new(Cell::new(Bounds::default())),
             _subs: subs,
@@ -312,11 +305,11 @@ impl EditorView {
             return;
         };
         let state = state.clone();
-        let tracked = self.occurrences.take();
+        let tracker = &mut self.occurrences;
         let next = state.update(cx, |s, cx| {
             let text = s.value();
             let primary = s.selected_range();
-            let tracked = tracked.filter(|o| o.primary == primary && o.text_len == text.len());
+            let tracked = tracker.take_valid(&primary, text.len());
             if tracked.is_none() && primary.is_empty() {
                 let word = word_range_at(&text, primary.start)?;
                 s.set_selected_range(word, cx);
@@ -349,7 +342,7 @@ impl EditorView {
             }
             Some(o)
         });
-        self.occurrences = next;
+        tracker.set(next);
     }
 
     fn tab_title(&self) -> SharedString {
@@ -429,6 +422,9 @@ impl Render for EditorView {
             .on_action(cx.listener(|this, _: &actions::Save, w, cx| this.save_with_notice(w, cx)))
             .on_action(cx.listener(|this, _: &actions::Find, _, cx| this.find(cx)))
             .on_action(cx.listener(|this, _: &actions::Redo, w, cx| this.redo(w, cx)))
+            // Capture runs before the kit's Escape handler collapses extra
+            // cursors; propagation continues so the kit still handles it.
+            .capture_action(cx.listener(|this, _: &Escape, _, _| this.occurrences.reset()))
             .on_action(
                 cx.listener(|this, _: &actions::SelectNextOccurrence, _, cx| {
                     this.select_next_occurrence(cx)
