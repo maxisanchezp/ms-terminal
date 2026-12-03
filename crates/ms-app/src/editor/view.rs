@@ -22,6 +22,7 @@ use ms_files::{Loaded, language_for};
 
 use super::banner::{self, Banner};
 use super::buffer::BufferMeta;
+use super::conflict::ProbeGate;
 use super::occurrence::{OccurrenceTracker, Occurrences, next_selectable, word_range_at};
 use super::sync::{SaveResult, SaveState};
 use super::watch::WatchHandle;
@@ -85,14 +86,12 @@ pub struct EditorView {
     /// Ctrl+S arrived while a save was running: save once more after it.
     pub(super) resave_queued: bool,
     pub(super) waiters: Vec<smol::channel::Sender<super::sync::SaveResult>>,
-    /// Bumped by every disk probe; an older probe's answer is dropped.
-    pub(super) probe_gen: u64,
+    /// Decides which background disk reads may still be applied.
+    pub(super) gate: ProbeGate,
     pub(super) probe_task: Option<Task<()>>,
     /// A reload the user asked for, or a retry of a notice. Kept apart from
     /// `probe_task` so watcher events don't cancel it.
     pub(super) reload_task: Option<Task<()>>,
-    /// A disk event arrived while a save was running or being confirmed.
-    pub(super) recheck: bool,
     pub(super) watch: Option<WatchHandle>,
     pub(super) watch_task: Option<Task<()>>,
 }
@@ -133,10 +132,9 @@ impl EditorView {
             save_state: SaveState::Idle,
             resave_queued: false,
             waiters: Vec::new(),
-            probe_gen: 0,
+            gate: ProbeGate::default(),
             probe_task: None,
             reload_task: None,
-            recheck: false,
             watch: None,
             watch_task: None,
         };

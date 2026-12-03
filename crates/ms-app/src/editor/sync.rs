@@ -13,7 +13,7 @@ use ms_files::{DiskState, Loaded, Observed, atomic_write, hash_bytes, load_file_
 
 use super::banner::Banner;
 use super::buffer::{hash_text, line_col, offset_at};
-use super::conflict::{DiskEvent, SaveDecision, observed_event, observed_save_decision};
+use super::conflict::{DiskEvent, SaveDecision, Verdict, observed_event, observed_save_decision};
 use super::prompt::{self, Kind, Prompt};
 use super::view::{Body, EditorView, EditorViewEvent, file_name};
 use super::watch;
@@ -82,6 +82,8 @@ impl EditorView {
                         }
                     }
                 }));
+                // The file may have changed between the load and now.
+                self.on_disk_event(window, cx);
             }
             Err(message) => {
                 if hub.first_failure() {
@@ -106,12 +108,10 @@ impl EditorView {
         let Body::Text { meta, .. } = &self.body else {
             return;
         };
-        if self.save_state != SaveState::Idle {
-            self.recheck = true;
+        if !self.gate.on_event() {
             return;
         }
-        self.probe_gen += 1;
-        let generation = self.probe_gen;
+        let generation = self.gate.begin_probe();
         let path = meta.path.clone();
         self.probe_task = Some(cx.spawn_in(window, async move |this, cx| {
             let found = cx
@@ -131,11 +131,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.save_state != SaveState::Idle {
-            self.recheck = true;
-            return;
-        }
-        if generation != self.probe_gen {
+        if self.gate.verdict(generation) == Verdict::Drop {
             return;
         }
         let Body::Text { state, meta } = &mut self.body else {
@@ -233,6 +229,7 @@ impl EditorView {
         }
         let path = meta.path.clone();
         let at_click = hash_text(&state.read(cx).value());
+        let ticket = self.gate.begin_reload();
         self.reload_task = Some(cx.spawn_in(window, async move |this, cx| {
             let found = cx
                 .background_executor()
@@ -243,7 +240,7 @@ impl EditorView {
                 // they would discard. The banner stays; they can click again.
                 let unchanged = matches!(&this.body, Body::Text { state, .. }
                     if hash_text(&state.read(cx).value()) == at_click);
-                if !unchanged || this.save_state != SaveState::Idle {
+                if !unchanged || !this.gate.reload_valid(ticket) {
                     return;
                 }
                 match found {
@@ -322,6 +319,7 @@ impl EditorView {
             return;
         };
         self.save_state = SaveState::Writing;
+        self.gate.save_started();
         let text = state.read(cx).value().to_string();
         let bytes = meta.disk_text(&text).into_bytes();
         let hash = hash_bytes(&bytes);
@@ -385,16 +383,21 @@ impl EditorView {
                     self.begin_save(false, window, cx);
                     return;
                 }
+                self.gate.save_finished();
                 self.finish_waiters(SaveResult::Saved);
                 self.run_pending_recheck(window, cx);
             }
             Job::NeedsConfirm => {
                 self.save_state = SaveState::Confirming;
+                // Overwrite re-reads the live text when it starts, so a queued
+                // re-save would only write the same thing twice.
+                self.resave_queued = false;
                 self.ask_overwrite(window, cx);
             }
             Job::Failed(message) => {
                 self.save_state = SaveState::Idle;
                 self.resave_queued = false;
+                self.gate.save_finished();
                 self.finish_waiters(SaveResult::Failed(message));
                 self.run_pending_recheck(window, cx);
             }
@@ -429,6 +432,7 @@ impl EditorView {
     fn decline_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.save_state = SaveState::Idle;
         self.resave_queued = false;
+        self.gate.save_finished();
         self.finish_waiters(SaveResult::Declined);
         self.run_pending_recheck(window, cx);
     }
@@ -441,7 +445,7 @@ impl EditorView {
 
     /// Disk events that arrived during a save are looked at once it is over.
     fn run_pending_recheck(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.recheck) {
+        if self.gate.take_recheck() {
             self.on_disk_event(window, cx);
         }
     }

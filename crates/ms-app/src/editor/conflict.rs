@@ -76,6 +76,81 @@ pub fn observed_save_decision(
     }
 }
 
+/// What to do with a finished background probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Apply,
+    Drop,
+}
+
+/// Bookkeeping that keeps stale disk reads from being applied. A probe's
+/// answer is only good if nothing newer started, and no save began or ran
+/// since it was launched; a dropped answer is made up for by a re-probe once
+/// saving ends (`take_recheck`).
+#[derive(Debug, Default)]
+pub struct ProbeGate {
+    generation: u64,
+    save_epoch: u64,
+    saving: bool,
+    recheck: bool,
+}
+
+impl ProbeGate {
+    /// A watcher event wants a probe. False while saving: it is remembered
+    /// and run after the save.
+    pub fn on_event(&mut self) -> bool {
+        if self.saving {
+            self.recheck = true;
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Start a probe; returns its ticket.
+    pub fn begin_probe(&mut self) -> u64 {
+        self.generation += 1;
+        self.generation
+    }
+
+    pub fn verdict(&mut self, ticket: u64) -> Verdict {
+        if self.saving {
+            self.recheck = true;
+            Verdict::Drop
+        } else if ticket != self.generation {
+            Verdict::Drop
+        } else {
+            Verdict::Apply
+        }
+    }
+
+    /// A save (or its overwrite confirmation) starts: older reads are stale,
+    /// and whatever they saw must be looked at again afterwards.
+    pub fn save_started(&mut self) {
+        self.generation += 1;
+        self.save_epoch += 1;
+        self.saving = true;
+        self.recheck = true;
+    }
+
+    pub fn save_finished(&mut self) {
+        self.saving = false;
+    }
+
+    /// Ticket for a user-requested reload; it dies if any save starts.
+    pub fn begin_reload(&self) -> u64 {
+        self.save_epoch
+    }
+
+    pub fn reload_valid(&self, ticket: u64) -> bool {
+        !self.saving && ticket == self.save_epoch
+    }
+
+    pub fn take_recheck(&mut self) -> bool {
+        std::mem::take(&mut self.recheck)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,5 +282,81 @@ mod tests {
             observed_save_decision(&st(1, 3), Some(1), None),
             SaveDecision::Write
         );
+    }
+
+    #[test]
+    fn probe_started_before_a_save_is_dropped_and_rechecked() {
+        let mut g = ProbeGate::default();
+        assert!(g.on_event());
+        let t = g.begin_probe();
+        g.save_started();
+        g.save_finished();
+        assert_eq!(g.verdict(t), Verdict::Drop);
+        assert!(g.take_recheck());
+        assert!(!g.take_recheck());
+    }
+
+    #[test]
+    fn probe_finishing_during_a_save_is_dropped_and_rechecked() {
+        let mut g = ProbeGate::default();
+        let t = g.begin_probe();
+        g.save_started();
+        assert_eq!(g.verdict(t), Verdict::Drop);
+        assert!(g.take_recheck());
+    }
+
+    #[test]
+    fn fresh_probe_after_a_save_applies() {
+        let mut g = ProbeGate::default();
+        g.save_started();
+        g.save_finished();
+        assert!(g.take_recheck());
+        let t = g.begin_probe();
+        assert_eq!(g.verdict(t), Verdict::Apply);
+    }
+
+    #[test]
+    fn newer_probe_supersedes_older() {
+        let mut g = ProbeGate::default();
+        let old = g.begin_probe();
+        let new = g.begin_probe();
+        assert_eq!(g.verdict(old), Verdict::Drop);
+        assert_eq!(g.verdict(new), Verdict::Apply);
+    }
+
+    #[test]
+    fn event_during_a_save_is_deferred() {
+        let mut g = ProbeGate::default();
+        g.save_started();
+        assert!(!g.on_event());
+        g.save_finished();
+        assert!(g.take_recheck());
+    }
+
+    #[test]
+    fn reload_dies_when_a_save_starts_after_the_click() {
+        let mut g = ProbeGate::default();
+        let r = g.begin_reload();
+        assert!(g.reload_valid(r));
+        g.save_started();
+        g.save_finished();
+        assert!(!g.reload_valid(r));
+        assert!(g.reload_valid(g.begin_reload()));
+    }
+
+    #[test]
+    fn reload_survives_watcher_probes() {
+        let mut g = ProbeGate::default();
+        let r = g.begin_reload();
+        g.begin_probe();
+        assert!(g.reload_valid(r));
+    }
+
+    #[test]
+    fn reload_is_invalid_while_saving() {
+        let mut g = ProbeGate::default();
+        g.save_started();
+        let r = g.begin_reload();
+        assert!(!g.reload_valid(r));
     }
 }
