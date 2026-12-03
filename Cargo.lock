@@ -4167,6 +4167,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ms-search"
+version = "0.1.0"
+dependencies = [
+ "ignore",
+ "tempfile",
+]
+
+[[package]]
 name = "ms-term-core"
 version = "0.1.0"
 dependencies = [
