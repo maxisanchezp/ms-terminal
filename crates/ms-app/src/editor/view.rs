@@ -250,6 +250,31 @@ impl EditorView {
         }
     }
 
+    /// The selected text, if it is one non-empty line (what a search seeds
+    /// its query with).
+    pub fn single_line_selection(&self, cx: &App) -> Option<String> {
+        match &self.body {
+            Body::Text { state, .. } => {
+                crate::project_search::usable_selection(&state.read(cx).selected_value())
+            }
+            Body::Notice(_) => None,
+        }
+    }
+
+    /// Select the match a search hit described, if the text at `line` and
+    /// `col` (1-based) is still `matched`. Otherwise the selection is left
+    /// alone (a `goto_line` has put the cursor on the line).
+    pub fn select_match(&mut self, line: u32, col: u32, matched: &str, cx: &mut Context<Self>) {
+        if let Body::Text { state, .. } = &self.body {
+            state.update(cx, |s, cx| {
+                let text = s.value();
+                if let Some(range) = crate::project_search::match_span(&text, line, col, matched) {
+                    s.set_selected_range(range, cx);
+                }
+            });
+        }
+    }
+
     /// Restart the debounce; the flag is recomputed when edits go quiet.
     fn schedule_dirty_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dirty_task = Some(cx.spawn_in(window, async move |this, cx| {

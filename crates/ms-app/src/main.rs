@@ -7,6 +7,7 @@ mod live_config;
 mod metrics;
 mod palette;
 mod picker;
+mod project_search;
 mod terminal;
 mod theme_apply;
 mod workspace;
