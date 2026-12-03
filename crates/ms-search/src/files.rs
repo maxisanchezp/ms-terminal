@@ -35,6 +35,7 @@ pub(crate) fn list_files_capped(root: &Path, cap: usize, cancel: &AtomicBool) ->
         .ignore(true)
         .require_git(false)
         .follow_links(false)
+        .sort_by_file_name(|a, b| a.cmp(b))
         .filter_entry(|e| e.depth() == 0 || name_allowed(e.file_name()))
         .build();
     for entry in walker {
@@ -134,6 +135,19 @@ mod tests {
         let mut sorted = l.files.clone();
         sorted.sort();
         assert_eq!(l.files, sorted);
+    }
+
+    #[test]
+    fn truncation_keeps_the_same_files_every_time() {
+        let d = tempfile::tempdir().unwrap();
+        for n in ["f", "d", "h", "b", "a", "g", "c", "e"] {
+            touch(d.path(), n);
+        }
+        for _ in 0..5 {
+            let l = list_files_capped(d.path(), 3, &AtomicBool::new(false));
+            assert_eq!(names(&l), ["a", "b", "c"]);
+            assert!(l.truncated);
+        }
     }
 
     #[test]
