@@ -43,6 +43,10 @@ pub fn search(
 
 /// Bytes of a line kept in `Hit::line_text`.
 const MAX_LINE_BYTES: usize = 300;
+/// Leading context kept before a match when a line is clipped.
+const CONTEXT_BYTES: usize = 60;
+/// How often (in matches) the cancel flag is polled inside a line.
+const CANCEL_MATCH_STRIDE: usize = 64;
 /// How often (in lines) the cancel flag is polled inside a file.
 const CANCEL_LINE_STRIDE: usize = 1024;
 
@@ -64,7 +68,22 @@ fn smart_sensitive(text: &str, regex: bool) -> bool {
                         it.next();
                     }
                 }
-                Some('x' | 'u' | 'U') if it.peek() == Some(&'{') => skip_past(&mut it, '}'),
+                Some(k @ ('x' | 'u' | 'U')) => {
+                    if it.peek() == Some(&'{') {
+                        skip_past(&mut it, '}');
+                    } else {
+                        let digits = match k {
+                            'x' => 2,
+                            'u' => 4,
+                            _ => 8,
+                        };
+                        for _ in 0..digits {
+                            if it.next_if(char::is_ascii_hexdigit).is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
                 _ => {}
             },
             '(' if it.peek() == Some(&'?') => {
@@ -82,7 +101,13 @@ fn smart_sensitive(text: &str, regex: bool) -> bool {
                             skip_past(&mut it, '>');
                         }
                     }
-                    _ => {}
+                    // Inline flags: `(?Ui)`, `(?i-U:`.
+                    _ => {
+                        while it
+                            .next_if(|c| c.is_ascii_alphabetic() || *c == '-')
+                            .is_some()
+                        {}
+                    }
                 }
             }
             c if c.is_uppercase() => return true,
@@ -135,18 +160,27 @@ fn can_fast_reject(q: &SearchQuery) -> bool {
             || (q.text.contains("(?") && q.text.contains('-'))))
 }
 
-/// The part of `line` stored in a hit: the whole line when it fits, else up to
-/// [`MAX_LINE_BYTES`] bytes starting at the match start. Returns the text and
-/// the match range inside it.
+/// The part of `line` stored in a hit: the whole line when it fits, else a
+/// window of at most [`MAX_LINE_BYTES`] bytes with up to [`CONTEXT_BYTES`] of
+/// leading context before the match (shrunk first if the match would not fit).
+/// Returns the text and the match range inside it.
 fn clip(line: &str, m: Range<usize>) -> (&str, Range<usize>) {
     if line.len() <= MAX_LINE_BYTES {
         return (line, m);
     }
-    let mut end = (m.start + MAX_LINE_BYTES).min(line.len());
+    let mut start = m
+        .start
+        .saturating_sub(CONTEXT_BYTES)
+        .max(m.end.saturating_sub(MAX_LINE_BYTES))
+        .min(m.start);
+    while !line.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut end = (start + MAX_LINE_BYTES).min(line.len());
     while !line.is_char_boundary(end) {
         end -= 1;
     }
-    (&line[m.start..end], 0..m.end.min(end) - m.start)
+    (&line[start..end], m.start - start..m.end.min(end) - start)
 }
 
 pub(crate) fn search_capped(
@@ -185,19 +219,26 @@ pub(crate) fn search_capped(
             if i % CANCEL_LINE_STRIDE == 0 && cancel.load(Ordering::Relaxed) {
                 return sum;
             }
+            let (mut last_byte, mut last_col, mut seen) = (0, 1usize, 0usize);
             for m in re.find_iter(line) {
                 if m.is_empty() {
                     continue;
+                }
+                seen += 1;
+                if seen % CANCEL_MATCH_STRIDE == 0 && cancel.load(Ordering::Relaxed) {
+                    return sum;
                 }
                 if sum.hits >= cap {
                     sum.truncated = true;
                     return sum;
                 }
                 let (line_text, match_range) = clip(line, m.range());
+                last_col += line[last_byte..m.start()].chars().count();
+                last_byte = m.start();
                 let hit = Hit {
                     path: rel.clone(),
                     line: u32::try_from(i + 1).unwrap_or(u32::MAX),
-                    col: u32::try_from(line[..m.start()].chars().count() + 1).unwrap_or(u32::MAX),
+                    col: u32::try_from(last_col).unwrap_or(u32::MAX),
                     line_text: line_text.to_owned(),
                     match_range,
                 };
@@ -492,5 +533,131 @@ mod tests {
         assert_eq!(pos(&h), [(2, 1)]);
         let (h, _) = one("zzz\nfoo\n", &rx(r"\Afoo"));
         assert_eq!(pos(&h), [(2, 1)]);
+    }
+
+    #[test]
+    fn one_huge_line_with_many_matches_is_linear() {
+        // ~2 MB, 100k matches on a single line.
+        let unit = format!("ab{}", " ".repeat(18));
+        let line = unit.repeat(100_000);
+        let d = tempfile::tempdir().unwrap();
+        let f = write(d.path(), "a", line.as_bytes());
+        let mut last = None;
+        let t = std::time::Instant::now();
+        let s = search_capped(
+            d.path(),
+            &[f],
+            &q("ab"),
+            200_000,
+            &AtomicBool::new(false),
+            |h| {
+                last = Some(h.col);
+                true
+            },
+        );
+        assert!(t.elapsed().as_secs_f64() < 5.0, "took {:?}", t.elapsed());
+        assert_eq!(s.hits, 100_000);
+        assert_eq!(last, Some(99_999 * 20 + 1));
+    }
+
+    #[test]
+    fn cancel_inside_a_single_long_line_stops_early() {
+        let line = "ab ".repeat(100_000);
+        let d = tempfile::tempdir().unwrap();
+        let f = write(d.path(), "a", line.as_bytes());
+        let cancel = AtomicBool::new(false);
+        let mut n = 0;
+        let s = search_capped(d.path(), &[f], &q("ab"), 200_000, &cancel, |_| {
+            n += 1;
+            if n == 10 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            true
+        });
+        assert!(s.hits >= 10 && s.hits < 1000, "hits {}", s.hits);
+        assert!(!s.truncated);
+    }
+
+    fn long(before: usize, m: &str, after: usize) -> String {
+        format!("{}{m}{}", "a".repeat(before), "b".repeat(after))
+    }
+
+    #[test]
+    fn clip_keeps_leading_context() {
+        let (h, _) = one(&long(1000, "needle", 1000), &q("needle"));
+        let t = &h[0].line_text;
+        assert!(t.len() <= 300);
+        assert_eq!(h[0].match_range, 60..66);
+        assert_eq!(&t[h[0].match_range.clone()], "needle");
+    }
+
+    #[test]
+    fn clip_match_at_line_start_and_end() {
+        let (h, _) = one(&long(0, "needle", 1000), &q("needle"));
+        assert_eq!(h[0].match_range, 0..6);
+        assert!(h[0].line_text.len() <= 300);
+        let (h, _) = one(&long(1000, "needle", 0), &q("needle"));
+        assert_eq!(h[0].match_range, 60..66);
+        assert_eq!(h[0].line_text.len(), 66);
+        let (h, _) = one(&long(10, "needle", 1000), &q("needle"));
+        assert_eq!(h[0].match_range, 10..16);
+    }
+
+    #[test]
+    fn clip_multibyte_context_stays_on_boundaries() {
+        let line = format!("{}needle{}", "é".repeat(500), "語".repeat(300));
+        let (h, _) = one(&line, &q("needle"));
+        let t = &h[0].line_text;
+        assert!(t.len() <= 300);
+        assert!(t.starts_with('é'));
+        assert_eq!(&t[h[0].match_range.clone()], "needle");
+        assert!(h[0].match_range.start >= 58 && h[0].match_range.start <= 60);
+    }
+
+    #[test]
+    fn clip_oversized_match_shrinks_context_first() {
+        let m = "x".repeat(400);
+        let (h, _) = one(&long(1000, &m, 1000), &rx("x+"));
+        assert_eq!(h[0].line_text.len(), 300);
+        assert_eq!(h[0].match_range, 0..300);
+        // A 280-byte match leaves room for 20 bytes of context.
+        let m = "x".repeat(280);
+        let (h, _) = one(&long(1000, &m, 1000), &rx("x+"));
+        assert_eq!(h[0].line_text.len(), 300);
+        assert_eq!(h[0].match_range, 20..300);
+    }
+
+    #[test]
+    fn smart_case_ignores_flag_letters_and_hex_digits() {
+        for pat in [
+            "(?U)main",
+            "(?R)x",
+            "(?Ui)x",
+            "(?i-U:x)",
+            r"\x4F",
+            r"\x{4F}",
+            r"ÿ",
+            r"\U000000FF",
+            r"\u{1F600}",
+        ] {
+            assert!(!super::smart_sensitive(pat, true), "{pat}");
+        }
+        assert!(super::smart_sensitive("(?i)Main", true));
+        assert!(super::smart_sensitive(r"\x4FA", true));
+    }
+
+    #[test]
+    fn z_anchor_matches_per_line() {
+        let (h, _) = one("ab\ncab\nabc\n", &rx(r"b\z"));
+        assert_eq!(pos(&h), [(1, 2), (2, 3)]);
+    }
+
+    #[test]
+    fn newline_in_query_matches_nothing_without_error() {
+        for query in [q("a\nb"), rx("a\nb"), rx(r"a\nb")] {
+            let (h, s) = one("a\nb\n", &query);
+            assert!(h.is_empty());
+            assert_eq!(s.error, None);
+        }
     }
 }
