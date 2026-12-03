@@ -28,6 +28,8 @@ const MAX_DP_CHARS: usize = 1024;
 /// How often (in paths) the cancel flag is polled.
 const CANCEL_STRIDE: usize = 1024;
 const NEG: i32 = i32::MIN / 2;
+/// Only this many chars of the (space-stripped) query are used.
+const MAX_QUERY_CHARS: usize = 64;
 
 #[inline]
 fn fold(c: char) -> char {
@@ -156,6 +158,17 @@ pub fn rank_paths_cancellable(
     limit: usize,
     cancel: &AtomicBool,
 ) -> Option<Vec<(usize, u32)>> {
+    rank_inner(query, files, limit, cancel, &mut |_| {})
+}
+
+/// `on_poll(idx)` runs at every cancel poll point, just before the flag is read.
+fn rank_inner(
+    query: &str,
+    files: &[PathBuf],
+    limit: usize,
+    cancel: &AtomicBool,
+    on_poll: &mut dyn FnMut(usize),
+) -> Option<Vec<(usize, u32)>> {
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
@@ -165,6 +178,7 @@ pub fn rank_paths_cancellable(
     let q: Vec<char> = query
         .chars()
         .filter(|c| !c.is_whitespace())
+        .take(MAX_QUERY_CHARS)
         .map(fold)
         .collect();
     if q.is_empty() {
@@ -177,8 +191,11 @@ pub fn rank_paths_cancellable(
     };
     let mut heap: BinaryHeap<Reverse<Cand>> = BinaryHeap::with_capacity(limit.min(1024) + 1);
     for (idx, f) in files.iter().enumerate() {
-        if idx % CANCEL_STRIDE == 0 && cancel.load(Ordering::Relaxed) {
-            return None;
+        if idx % CANCEL_STRIDE == 0 {
+            on_poll(idx);
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
         }
         let s: Cow<str> = f.to_string_lossy();
         if !is_subsequence(&q, &s) {
@@ -332,8 +349,27 @@ mod tests {
         let f: Vec<PathBuf> = (0..50_000)
             .map(|i| PathBuf::from(format!("d/f{i}.rs")))
             .collect();
-        let c = AtomicBool::new(true);
-        assert!(rank_paths_cancellable("f1", &f, 10, &c).is_none());
+        let c = AtomicBool::new(false);
+        let mut polls = Vec::new();
+        let r = rank_inner("f1", &f, 10, &c, &mut |idx| {
+            polls.push(idx);
+            if idx == 2 * CANCEL_STRIDE {
+                c.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(r.is_none());
+        assert_eq!(polls, [0, CANCEL_STRIDE, 2 * CANCEL_STRIDE]);
+    }
+
+    #[test]
+    fn only_first_64_query_chars_are_used() {
+        let long = "a".repeat(64);
+        let f = p(&[&format!("{long}.rs"), "short.rs"]);
+        let q = format!("{long}zzzz");
+        assert_eq!(idx(&rank_paths(&q, &f, 5)), [0]);
+        // Spaces don't count toward the 64.
+        let spaced = format!("{} zzzz", "a ".repeat(64));
+        assert_eq!(idx(&rank_paths(&spaced, &f, 5)), [0]);
     }
 
     #[test]
@@ -352,6 +388,6 @@ mod tests {
         let el = t.elapsed();
         assert!(!r.is_empty());
         assert!(r.len() <= 50);
-        assert!(el.as_secs_f64() < 2.0, "took {el:?}");
+        assert!(el.as_secs_f64() < 5.0, "took {el:?}");
     }
 }

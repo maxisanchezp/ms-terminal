@@ -4172,6 +4172,8 @@ name = "ms-search"
 version = "0.1.0"
 dependencies = [
  "ignore",
+ "ms-files",
+ "regex",
  "tempfile",
 ]
 
