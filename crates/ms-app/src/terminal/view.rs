@@ -12,11 +12,13 @@ use gpui_kit::*;
 use ms_term_core::{
     GridPoint, GridSize, MouseAction, MouseButton as TermButton, MouseEvent as TermMouse,
     SelectionKind, SpawnOptions, TermEvent, TerminalHandle, encode_mouse, encode_paste,
-    mouse_reporting_active, wheel_to_keys,
+    mouse_reporting_active, pattern_is_valid, wheel_to_keys,
 };
 
 use super::element::TerminalElement;
 use super::pointer::{cell_at, is_openable_url, selection_kind, take_wheel_lines};
+use super::runs::{SearchColors, readable_on};
+use super::search::{SearchBar, SearchStatus, status_after};
 use crate::actions::terminal as term_actions;
 use crate::app_state::AppState;
 use crate::input_router::TerminalRegistry;
@@ -72,6 +74,8 @@ pub struct TerminalView {
     last_report_cell: Option<GridPoint>,
     /// Fractional wheel lines not yet scrolled.
     wheel_carry: f32,
+    /// The scrollback search bar, while open.
+    search: Option<SearchBar>,
     _wakeups: Task<()>,
     _focus_subs: [Subscription; 2],
 }
@@ -152,6 +156,7 @@ impl TerminalView {
             drag: None,
             last_report_cell: None,
             wheel_carry: 0.0,
+            search: None,
             _wakeups: wakeups,
             _focus_subs: focus_subs,
         }
@@ -206,6 +211,8 @@ impl TerminalView {
                 }
                 TermEvent::ChildExit(_) => {
                     self.exited = true;
+                    // Nothing left to search or to type into.
+                    self.search = None;
                     cx.emit(TerminalViewEvent::Exited);
                 }
                 TermEvent::Cwd(path) => self.last_cwd = Some(path),
@@ -268,6 +275,82 @@ impl TerminalView {
     fn clear_scrollback(&mut self, cx: &mut Context<Self>) {
         self.handle.with_core(|c| c.clear_scrollback());
         cx.notify();
+    }
+
+    /// Open the search bar, or focus it with its text selected if already open.
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.is_none() {
+            self.search = Some(SearchBar::new(window, cx));
+        }
+        if let Some(bar) = &self.search {
+            bar.focus_and_select(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Close the bar, drop the highlight, show the live bottom and give the
+    /// terminal the keyboard back.
+    pub(super) fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search = None;
+        self.handle.with_core(|c| {
+            c.clear_search();
+            c.scroll_to_bottom();
+        });
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Search for the bar's query: `forward` is toward newer output.
+    pub(super) fn run_search(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(bar) = self.search.as_mut() else {
+            return;
+        };
+        let query = bar.input.read(cx).value().to_string();
+        let found = self.handle.search(&query, bar.regex, forward).is_some();
+        let valid = found || !bar.regex || query.is_empty() || pattern_is_valid(&query, true);
+        bar.status = status_after(found, query.is_empty(), valid);
+        cx.notify();
+    }
+
+    pub(super) fn search_edited(&mut self, cx: &mut Context<Self>) {
+        if let Some(bar) = self.search.as_mut()
+            && bar.status != SearchStatus::Idle
+        {
+            bar.status = SearchStatus::Idle;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_search_regex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(bar) = self.search.as_mut() {
+            bar.regex = !bar.regex;
+            bar.status = SearchStatus::Idle;
+            bar.focus_and_select(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Copy the bar input's selection (not the terminal's).
+    pub(super) fn search_copy(&mut self, cx: &mut Context<Self>) {
+        let Some(bar) = &self.search else {
+            return;
+        };
+        let text = bar.input.read(cx).selected_text().to_string();
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    /// Paste the clipboard into the bar input (never into the PTY), as one line.
+    pub(super) fn search_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bar) = &self.search else {
+            return;
+        };
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let line = text.replace(['\r', '\n'], " ");
+            bar.input
+                .update(cx, |input, cx| input.replace(line, window, cx));
+        }
     }
 
     /// Resolve the font once per `(family, size)` and reuse it.
@@ -549,11 +632,12 @@ impl gpui_kit::component::dock::Panel for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (palette, selection, family, size) = {
+        let (palette, selection, accent, family, size) = {
             let config = cx.global::<AppState>();
             (
                 config.theme.terminal.clone(),
                 config.theme.selection,
+                config.theme.ui.accent,
                 config.settings.get().terminal_font_family.clone(),
                 config.settings.get().terminal_font_size,
             )
@@ -563,14 +647,25 @@ impl Render for TerminalView {
             | (u32::from(palette.background.g) << 8)
             | u32::from(palette.background.b))
         .into();
+        let search_colors = SearchColors {
+            bg: accent,
+            fg: readable_on(accent, palette.foreground, palette.background),
+        };
+        let search_bar = self.search.as_ref().map(|bar| bar.render(cx));
         div()
             .id("terminal")
             .key_context("Terminal")
+            .relative()
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &term_actions::Copy, _, cx| this.copy(cx)))
             .on_action(cx.listener(|this, _: &term_actions::Paste, _, cx| this.paste(cx)))
             .on_action(
                 cx.listener(|this, _: &term_actions::Clear, _, cx| this.clear_scrollback(cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &term_actions::SearchScrollback, window, cx| {
+                    this.open_search(window, cx)
+                }),
             )
             .size_full()
             .bg(background)
@@ -578,6 +673,7 @@ impl Render for TerminalView {
                 handle: self.handle.clone(),
                 palette,
                 selection,
+                search: search_colors,
                 family,
                 font_size: px(size),
                 cell,
@@ -589,6 +685,7 @@ impl Render for TerminalView {
                 cursor_cell: self.cursor_cell.clone(),
                 painted_bounds: self.painted_bounds.clone(),
             })
+            .children(search_bar)
     }
 }
 

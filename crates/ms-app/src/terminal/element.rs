@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gpui_kit::*;
 use ms_term_core::{GridSize, Palette, Rgb8, ScreenSnapshot, TerminalHandle};
 
-use super::runs::{StyleRun, row_runs, run_end_col, run_segments};
+use super::runs::{SearchColors, StyleRun, row_runs, run_end_col, run_segments};
 use super::view::TerminalView;
 use crate::metrics::{CellMetrics, grid_for};
 
@@ -20,6 +20,8 @@ pub struct TerminalElement {
     pub handle: Arc<TerminalHandle>,
     pub palette: Palette,
     pub selection: Rgb8,
+    /// Colours of the current scrollback-search match.
+    pub search: SearchColors,
     pub family: SharedString,
     pub font_size: Pixels,
     pub cell: CellMetrics,
@@ -177,7 +179,7 @@ impl Element for TerminalElement {
         let rows = snapshot
             .cells
             .iter()
-            .map(|row| row_runs(row, self.selection))
+            .map(|row| row_runs(row, self.selection, self.search))
             .collect();
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let ts = window.text_system();

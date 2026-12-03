@@ -14,6 +14,7 @@ use alacritty_terminal::vte::ansi::{
 
 use crate::osc7::Osc7Scanner;
 use crate::palette::{Palette, Rgb8};
+use crate::search::SearchState;
 use crate::selection::{GridPoint, SelectionKind};
 use crate::snapshot::{CellView, CursorView, ScreenSnapshot};
 
@@ -30,10 +31,10 @@ pub enum TermEvent {
     Wakeup,
 }
 
-type EventQueue = Arc<Mutex<Vec<TermEvent>>>;
+pub(crate) type EventQueue = Arc<Mutex<Vec<TermEvent>>>;
 
 #[derive(Clone)]
-struct Proxy {
+pub(crate) struct Proxy {
     queue: EventQueue,
 }
 
@@ -85,10 +86,11 @@ fn size(cols: u16, rows: u16) -> Dims {
 }
 
 pub struct TerminalCore {
-    term: Term<Proxy>,
+    pub(crate) term: Term<Proxy>,
     parser: Processor<StdSyncHandler>,
     osc7: Osc7Scanner,
     events: EventQueue,
+    pub(crate) search: SearchState,
 }
 
 impl TerminalCore {
@@ -110,6 +112,7 @@ impl TerminalCore {
             parser: Processor::new(),
             osc7: Osc7Scanner::new(),
             events,
+            search: SearchState::default(),
         }
     }
 
@@ -121,11 +124,15 @@ impl TerminalCore {
         {
             q.extend(cwds.into_iter().map(TermEvent::Cwd));
         }
+        let before = self.grid_shape();
         self.parser.advance(&mut self.term, bytes);
+        self.reconcile_search(before);
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
+        let before = self.grid_shape();
         self.term.resize(size(cols, rows));
+        self.reconcile_search(before);
     }
 
     /// When buffered synchronized output (DEC 2026) must be flushed, if any is pending.
@@ -135,7 +142,9 @@ impl TerminalCore {
 
     /// Apply buffered synchronized output immediately.
     pub fn flush_sync(&mut self) {
+        let before = self.grid_shape();
         self.parser.stop_sync(&mut self.term);
+        self.reconcile_search(before);
     }
 
     fn to_point(&self, p: GridPoint) -> Point {
@@ -193,11 +202,18 @@ impl TerminalCore {
 
     /// Drop all scrollback history, keeping the visible screen (`CSI 3 J`).
     pub fn clear_scrollback(&mut self) {
+        let before = self.grid_shape();
         self.term.clear_screen(ClearMode::Saved);
+        self.reconcile_search(before);
     }
 
     pub fn scroll_display(&mut self, delta_lines: i32) {
         self.term.scroll_display(Scroll::Delta(delta_lines));
+    }
+
+    /// Show the live bottom of the screen (display offset 0).
+    pub fn scroll_to_bottom(&mut self) {
+        self.term.scroll_display(Scroll::Bottom);
     }
 
     pub fn snapshot(&self, palette: &Palette) -> ScreenSnapshot {
@@ -260,6 +276,7 @@ impl TerminalCore {
                             hyperlink: cell.hyperlink().map(|h| h.uri().to_string()),
                             selected: selection
                                 .is_some_and(|s| s.contains(Point::new(line, Column(c)))),
+                            search_match: self.search.contains(line.0, c),
                         }
                     })
                     .collect()
@@ -309,6 +326,18 @@ mod tests {
         let after = t.snapshot(&dark());
         assert_eq!(after.display_offset, 0, "no history left to scroll into");
         assert_eq!(after.row_text(0), before, "visible screen is untouched");
+    }
+
+    #[test]
+    fn scroll_to_bottom_resets_display_offset() {
+        let mut t = core();
+        for i in 0..30 {
+            t.feed(format!("line{i}\r\n").as_bytes());
+        }
+        t.scroll_display(10);
+        assert_eq!(t.snapshot(&dark()).display_offset, 10);
+        t.scroll_to_bottom();
+        assert_eq!(t.snapshot(&dark()).display_offset, 0);
     }
 
     #[test]

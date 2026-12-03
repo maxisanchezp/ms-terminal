@@ -15,7 +15,13 @@ use crate::keys::{is_text_input, to_ms_keystroke};
 use crate::terminal::TerminalView;
 
 /// Contexts that belong to this app, outermost first.
-const OURS: [&str; 4] = ["Workspace", "Editor", "Terminal", "ProjectSearch"];
+const OURS: [&str; 5] = [
+    "Workspace",
+    "Editor",
+    "Terminal",
+    "TerminalSearch",
+    "ProjectSearch",
+];
 
 /// Contexts of gpui-kit that sit above the focused view and are NOT overlays.
 /// Only gpui-base's `Root` (gpui-base-0.11.0/src/root.rs:12, applied at :285)
@@ -79,7 +85,7 @@ fn primary(ctx: &KeyContext) -> Option<&str> {
     ctx.primary().map(|e| e.key.as_ref())
 }
 
-/// Our contexts (`Workspace`, `Editor`, `Terminal`, `ProjectSearch`), in stack order (outer to inner).
+/// Our contexts (`Workspace`, `Editor`, `Terminal`, `TerminalSearch`, `ProjectSearch`), in stack order (outer to inner).
 pub fn context_stack(ctx: &[KeyContext]) -> Vec<&'static str> {
     ctx.iter()
         .filter_map(|c| {
@@ -100,17 +106,27 @@ pub fn context_stack(ctx: &[KeyContext]) -> Vec<&'static str> {
 /// - Inside the search tab (our `ProjectSearch` context, an ancestor), the
 ///   kit's `Input` (the query) and `List` (the results) are not overlays.
 ///   Without that ancestor they still are: the picker and palette swallow keys.
+/// - Inside the terminal's search bar (our `TerminalSearch` context, an
+///   ancestor), the kit's `Input` is not an overlay. A `List` there still is.
 pub fn overlay_active(ctx: &[KeyContext]) -> bool {
     let in_editor = ctx.iter().filter_map(primary).any(|n| n == "Editor");
     let mut in_search_panel = false;
     let mut in_project_search = false;
+    let mut in_terminal_search = false;
     ctx.iter().any(|c| {
         let Some(n) = primary(c) else { return false };
         if n == "ProjectSearch" {
             in_project_search = true;
             return false;
         }
+        if n == "TerminalSearch" {
+            in_terminal_search = true;
+            return false;
+        }
         if OURS.contains(&n) || KIT_ALLOWED.contains(&n) {
+            return false;
+        }
+        if in_terminal_search && n == "Input" {
             return false;
         }
         if in_project_search && matches!(n, "Input" | "List") {
@@ -165,7 +181,15 @@ pub fn route(
         stack.insert(0, "Workspace");
     }
     let ms = to_ms_keystroke(k);
-    if let Some(action) = keymap.resolve(&ms, &stack) {
+    let mut action = keymap.resolve(&ms, &stack);
+    if action.is_none() && ours.last() == Some(&"TerminalSearch") {
+        // The `Terminal` block unbinds keys that belong to the program
+        // (Ctrl+P, Ctrl+Q). The bar is not the program: let the global
+        // bindings apply.
+        let outer: Vec<&str> = stack.iter().copied().filter(|c| *c != "Terminal").collect();
+        action = keymap.resolve(&ms, &outer);
+    }
+    if let Some(action) = action {
         return Route::Dispatch(action.to_string());
     }
     if ours.last() != Some(&"Terminal") {
@@ -775,6 +799,134 @@ mod tests {
         let c = ctx(&["Root", "Workspace", "Terminal", "ProjectSearch", "Input"]);
         assert_eq!(go(gk("", "enter", None), &c), Route::Propagate);
         assert_eq!(go(gk("c", "c", None), &c), Route::Propagate);
+    }
+
+    fn term_search_stack() -> Vec<KeyContext> {
+        ctx(&["Root", "Workspace", "Terminal", "TerminalSearch", "Input"])
+    }
+
+    #[test]
+    fn terminal_search_input_is_not_an_overlay() {
+        assert!(!overlay_active(&term_search_stack()));
+        assert_eq!(
+            context_stack(&term_search_stack()),
+            ["Workspace", "Terminal", "TerminalSearch"]
+        );
+    }
+
+    #[test]
+    fn terminal_search_does_not_unblock_other_overlays() {
+        // A list or popup inside the bar, or an input outside it, still own the keys.
+        for name in ["List", "PopupMenu", "Dialog", "Command"] {
+            let c = ctx(&["Root", "Workspace", "Terminal", "TerminalSearch", name]);
+            assert!(overlay_active(&c), "{name}");
+        }
+        assert!(overlay_active(&ctx(&[
+            "Root",
+            "Workspace",
+            "Terminal",
+            "Input"
+        ])));
+        // Order matters: the bar has to be an ancestor of the input.
+        assert!(overlay_active(&ctx(&[
+            "Root",
+            "Workspace",
+            "Terminal",
+            "Input",
+            "TerminalSearch"
+        ])));
+    }
+
+    #[test]
+    fn keys_typed_in_the_terminal_search_bar_never_reach_the_pty() {
+        let c = term_search_stack();
+        for (mods, key) in [
+            ("", "enter"),
+            ("s", "enter"),
+            ("", "escape"),
+            ("", "up"),
+            ("", "down"),
+            ("", "left"),
+            ("", "tab"),
+            ("s", "tab"),
+            ("", "backspace"),
+            ("c", "c"),
+            ("c", "v"),
+            ("c", "a"),
+            ("c", "d"),
+            ("c", "z"),
+            ("a", "b"),
+        ] {
+            assert_eq!(
+                go(gk(mods, key, None), &c),
+                Route::Propagate,
+                "{mods}-{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_and_ime_in_the_terminal_search_bar_are_left_to_the_input() {
+        let c = term_search_stack();
+        assert_eq!(go(gk("", "a", Some("a")), &c), Route::Propagate);
+        assert_eq!(go(gk("s", "a", Some("A")), &c), Route::Propagate);
+        assert_eq!(go(gk("", "eacute", Some("é")), &c), Route::Propagate);
+        assert_eq!(go(gk("", "dead_acute", None), &c), Route::Propagate);
+        // Composition (as if the terminal had preedit) never turns into bytes either.
+        let r = |k| route(&Keymap::defaults(), &k, &c, TermMode::empty(), true);
+        assert_eq!(r(gk("", "enter", None)), Route::Propagate);
+        assert_eq!(r(gk("c", "c", None)), Route::Propagate);
+        // Not even with a terminal mode that encodes arrows differently.
+        let app = route(
+            &Keymap::defaults(),
+            &gk("", "up", None),
+            &c,
+            TermMode::APP_CURSOR,
+            false,
+        );
+        assert_eq!(app, Route::Propagate);
+    }
+
+    #[test]
+    fn app_shortcuts_dispatch_from_the_terminal_search_bar() {
+        let c = term_search_stack();
+        let d = |s: &str| Route::Dispatch(s.into());
+        assert_eq!(go(gk("cs", "w", None), &c), d("workspace::CloseTab"));
+        assert_eq!(go(gk("c", "tab", None), &c), d("workspace::NextTab"));
+        assert_eq!(go(gk("cs", "p", None), &c), d("command_palette::Toggle"));
+        assert_eq!(go(gk("cs", "f", None), &c), d("workspace::SearchAllFiles"));
+        assert_eq!(
+            go(gk("ca", "left", None), &c),
+            d("workspace::FocusPaneLeft")
+        );
+        assert_eq!(go(gk("ca", "f", None), &c), d("terminal::SearchScrollback"));
+        // Unbound for the program in a terminal, but the bar is not the program.
+        assert_eq!(go(gk("c", "p", None), &c), d("file_finder::Toggle"));
+        assert_eq!(go(gk("c", "q", None), &c), d("workspace::Quit"));
+    }
+
+    #[test]
+    fn copy_and_paste_bindings_still_dispatch_in_the_bar() {
+        // The bar root handles these actions and applies them to its input.
+        let c = term_search_stack();
+        assert_eq!(
+            go(gk("cs", "c", None), &c),
+            Route::Dispatch("terminal::Copy".into())
+        );
+        assert_eq!(
+            go(gk("cs", "v", None), &c),
+            Route::Dispatch("terminal::Paste".into())
+        );
+    }
+
+    #[test]
+    fn grid_focus_with_the_bar_open_still_writes_to_the_pty() {
+        // The bar is a sibling of the grid, not an ancestor: focus on the
+        // grid gives the plain terminal stack.
+        let c = in_terminal();
+        assert_eq!(go(gk("c", "c", None), &c), write(&[0x03]));
+        assert_eq!(go(gk("", "enter", None), &c), write(b"\r"));
+        assert_eq!(go(gk("", "escape", None), &c), write(b"\x1b"));
     }
 
     #[test]

@@ -30,13 +30,12 @@ use crate::app_state::AppState;
 use crate::metrics::resolve_mono_family;
 use crate::picker::QueryTracker;
 
-/// Hits are handed to the UI at most this often.
 /// After the first message of a burst, the UI waits this long and applies
 /// everything that arrived meanwhile as one update.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 /// Messages in flight between the search thread and the UI. A full channel
 /// makes the thread wait, so memory stays bounded.
-const CHANNEL_CAPACITY: usize = 256;
+const CHANNEL_CAPACITY: usize = 2048;
 const ROW_HEIGHT: f32 = 22.0;
 const HEADER_HEIGHT: f32 = 26.0;
 
