@@ -31,6 +31,7 @@ use crate::editor::{EditorView, EditorViewEvent, SaveResult};
 use crate::input_router::TerminalRegistry;
 use crate::palette::{self, Mode};
 use crate::picker::{self, PickerInit};
+use crate::project_search::{ProjectSearchEvent, ProjectSearchView};
 use crate::terminal::{TerminalView, TerminalViewEvent};
 use crate::workspace_model::{
     Dir, PaneRect, QuitDecision, neighbour, next_index, quit_decision, unsaved_lines, zoomed,
@@ -41,6 +42,8 @@ use crate::workspace_model::{
 enum Item {
     Terminal(Entity<TerminalView>),
     Editor(Entity<EditorView>),
+    /// The one search-in-all-files tab. Never dirty.
+    Search(Entity<ProjectSearchView>),
 }
 
 impl Item {
@@ -48,6 +51,7 @@ impl Item {
         match self {
             Item::Terminal(v) => PanelId::from(v.entity_id()),
             Item::Editor(v) => PanelId::from(v.entity_id()),
+            Item::Search(v) => PanelId::from(v.entity_id()),
         }
     }
 
@@ -55,6 +59,7 @@ impl Item {
         match self {
             Item::Terminal(v) => v.focus_handle(cx),
             Item::Editor(v) => v.focus_handle(cx),
+            Item::Search(v) => v.focus_handle(cx),
         }
     }
 
@@ -62,6 +67,7 @@ impl Item {
         match self {
             Item::Terminal(v) => Arc::new(PanelHandle::new(v.clone())),
             Item::Editor(v) => Arc::new(PanelHandle::new(v.clone())),
+            Item::Search(v) => Arc::new(PanelHandle::new(v.clone())),
         }
     }
 
@@ -71,6 +77,7 @@ impl Item {
         match self {
             Item::Terminal(v) => v.focus_handle(cx).contains_focused(window, cx),
             Item::Editor(v) => v.read(cx).has_focus_within(window, cx),
+            Item::Search(v) => v.read(cx).has_focus_within(window, cx),
         }
     }
 
@@ -78,13 +85,14 @@ impl Item {
         match self {
             Item::Terminal(v) => v.read(cx).painted_bounds(),
             Item::Editor(v) => v.read(cx).painted_bounds(),
+            Item::Search(v) => v.read(cx).painted_bounds(),
         }
     }
 
     fn terminal(&self) -> Option<&Entity<TerminalView>> {
         match self {
             Item::Terminal(v) => Some(v),
-            Item::Editor(_) => None,
+            Item::Editor(_) | Item::Search(_) => None,
         }
     }
 }
@@ -307,7 +315,7 @@ impl Workspace {
         self.tabs
             .iter()
             .map(|t| &t.item)
-            .find(|i| matches!(i, Item::Editor(e) if e.read(cx).has_focus_within(window, cx)))
+            .find(|i| !matches!(i, Item::Terminal(_)) && i.has_focus(window, cx))
             .cloned()
     }
 
@@ -357,6 +365,74 @@ impl Workspace {
         self.open_file_from(path, line, None, window, cx);
     }
 
+    /// Open a search hit: the file at its line, with the match selected if
+    /// the text there is still what the search found.
+    fn open_hit(
+        &mut self,
+        path: &Path,
+        line: u32,
+        col: u32,
+        matched: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Item::Editor(editor) = self.open_file_from(path, Some(line), None, window, cx) {
+            editor.update(cx, |e, cx| e.select_match(line, col, matched, cx));
+        }
+    }
+
+    /// `workspace::SearchAllFiles`: show the single search tab (creating it
+    /// in the focused tab group if need be) with the query focused. An editor
+    /// selection of one line becomes the query; otherwise the query stays.
+    fn search_all_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.focused(window, cx);
+        let seed = match &focused {
+            Some(Item::Editor(e)) => e.read(cx).single_line_selection(cx),
+            _ => None,
+        };
+        let existing = self.tabs.iter().find_map(|t| match &t.item {
+            Item::Search(v) => Some((t.item.clone(), v.clone())),
+            _ => None,
+        });
+        let (item, view) = match existing {
+            Some(found) => found,
+            None => {
+                let target = self.tabs_target(focused.as_ref(), cx);
+                let root = self.root.clone();
+                let view = cx.new(|cx| ProjectSearchView::new(root, window, cx));
+                let events = cx.subscribe_in(
+                    &view,
+                    window,
+                    |this, search, event: &ProjectSearchEvent, window, cx| match event {
+                        ProjectSearchEvent::Open {
+                            path,
+                            line,
+                            col,
+                            matched,
+                        } => this.open_hit(path, *line, *col, matched, window, cx),
+                        ProjectSearchEvent::CloseRequested => {
+                            this.request_close(&Item::Search(search.clone()), window, cx)
+                        }
+                        // The dock closed the tab itself; forget it.
+                        ProjectSearchEvent::Closed => {
+                            let item = Item::Search(search.clone());
+                            this.tabs.retain(|t| t.item != item);
+                        }
+                    },
+                );
+                let item = Item::Search(view.clone());
+                self.tabs.push(Tab {
+                    item: item.clone(),
+                    _events: events,
+                });
+                self.place(&item, target, window, cx);
+                (item, view)
+            }
+        };
+        self.focus_item(&item, window, cx);
+        view.update(cx, |v, cx| v.prepare(seed, window, cx));
+    }
+
     /// Like `open_file`, but a new tab joins the group of `origin` (the tab
     /// that was focused before a dialog took focus) instead of the focused one.
     fn open_file_from(
@@ -366,7 +442,7 @@ impl Workspace {
         origin: Option<Item>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Item {
         let joined = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -399,6 +475,7 @@ impl Workspace {
         if let (Some(line), Item::Editor(editor)) = (line, &item) {
             editor.update(cx, |e, cx| e.goto_line(line, window, cx));
         }
+        item
     }
 
     /// `file_finder::Toggle`: open the file picker over the workspace root.
@@ -408,11 +485,17 @@ impl Workspace {
             return;
         }
         let origin = self.focused(window, cx);
-        let cached = self
+        // A listing older than the TTL is dropped, not just skipped, so it
+        // does not sit in memory until the next picker listing replaces it.
+        let now = Instant::now();
+        if self
             .file_cache
             .as_ref()
-            .filter(|(_, built)| picker::is_fresh(*built, Instant::now()))
-            .map(|(files, _)| files.clone());
+            .is_some_and(|(_, built)| !picker::is_fresh(*built, now))
+        {
+            self.file_cache = None;
+        }
+        let cached = self.file_cache.as_ref().map(|(files, _)| files.clone());
         let weak = cx.weak_entity();
         let open_file: picker::OpenFile = Rc::new(move |path, window, cx| {
             let _ = weak.update(cx, |ws, cx| {
@@ -535,7 +618,11 @@ impl Workspace {
         self.dock.update(cx, |dock, cx| match &tab.item {
             Item::Terminal(v) => dock.remove_panel(v.clone(), window, cx),
             Item::Editor(v) => dock.remove_panel(v.clone(), window, cx),
+            Item::Search(v) => dock.remove_panel(v.clone(), window, cx),
         });
+        if let Item::Search(v) = &tab.item {
+            v.update(cx, |v, _| v.cancel());
+        }
         if self.tabs.is_empty() {
             // No editor is left, so nothing can be unsaved; the quit still
             // takes the one path every quit takes.
@@ -816,6 +903,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|_, _: &crate::actions::theme::Select, w, cx| {
                 palette::open(Mode::Themes, w, cx)
             }))
+            .on_action(
+                cx.listener(|this, _: &act::SearchAllFiles, w, cx| this.search_all_files(w, cx)),
+            )
             .on_action(cx.listener(|this, _: &act::NewTerminal, w, cx| this.new_terminal(w, cx)))
             .on_action(cx.listener(|this, _: &act::CloseTab, w, cx| this.close_tab(w, cx)))
             .on_action(cx.listener(|this, _: &act::Quit, w, cx| this.quit_requested(w, cx)))

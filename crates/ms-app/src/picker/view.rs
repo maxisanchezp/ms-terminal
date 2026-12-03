@@ -16,7 +16,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ms_search::{FileList, MAX_FILES, list_files, rank_paths_cancellable};
 
-use super::{QueryTracker, RESULT_LIMIT, empty_message, split_display, truncated_footer};
+use super::{QueryTracker, RESULT_LIMIT, empty_text, split_display, truncated_footer};
 use crate::workspace::Workspace;
 
 /// Opens `path` (relative to the workspace root) in the tab group that had
@@ -85,6 +85,8 @@ struct Rows {
     files: Option<Arc<FileList>>,
     indexing: bool,
     query: String,
+    /// A ranking has been shown at least once.
+    ranked_once: bool,
     /// Indices into `files.files`, best match first.
     ranked: Vec<usize>,
     tracker: QueryTracker,
@@ -99,6 +101,7 @@ impl Rows {
             indexing: files.is_none(),
             files,
             query: String::new(),
+            ranked_once: false,
             ranked: Vec::new(),
             tracker: QueryTracker::default(),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -131,6 +134,7 @@ impl Rows {
                     return;
                 }
                 rows.ranked = ranked.into_iter().map(|(i, _)| i).collect();
+                rows.ranked_once = true;
                 let first = (!rows.ranked.is_empty()).then(IndexPath::default);
                 state.set_selected_index(first, window, cx);
                 state.scroll_to_item(IndexPath::default(), ScrollStrategy::Top, window, cx);
@@ -216,7 +220,7 @@ impl ListDelegate for Rows {
             .justify_center()
             .pt_6()
             .text_color(cx.theme().muted_foreground)
-            .child(empty_message(self.indexing, count))
+            .child(empty_text(self.indexing, self.ranked_once, count))
     }
 
     fn set_selected_index(

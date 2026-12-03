@@ -15,7 +15,7 @@ use crate::keys::{is_text_input, to_ms_keystroke};
 use crate::terminal::TerminalView;
 
 /// Contexts that belong to this app, outermost first.
-const OURS: [&str; 3] = ["Workspace", "Editor", "Terminal"];
+const OURS: [&str; 4] = ["Workspace", "Editor", "Terminal", "ProjectSearch"];
 
 /// Contexts of gpui-kit that sit above the focused view and are NOT overlays.
 /// Only gpui-base's `Root` (gpui-base-0.11.0/src/root.rs:12, applied at :285)
@@ -79,7 +79,7 @@ fn primary(ctx: &KeyContext) -> Option<&str> {
     ctx.primary().map(|e| e.key.as_ref())
 }
 
-/// Our contexts (`Workspace`, `Editor`, `Terminal`), in stack order (outer to inner).
+/// Our contexts (`Workspace`, `Editor`, `Terminal`, `ProjectSearch`), in stack order (outer to inner).
 pub fn context_stack(ctx: &[KeyContext]) -> Vec<&'static str> {
     ctx.iter()
         .filter_map(|c| {
@@ -93,15 +93,27 @@ pub fn context_stack(ctx: &[KeyContext]) -> Vec<&'static str> {
 /// a palette, dialog, popover or input widget owns the keyboard.
 /// Contexts without a primary name (the `os=linux` default) are ignored.
 ///
-/// Exception: while one of our `Editor` contexts is on the stack, the kit's
-/// editor internals are not overlays: the editor body (`Input mode=editor`),
-/// its find bar (`SearchPanel`) and the plain `Input` fields nested after it.
+/// Exceptions:
+/// - While one of our `Editor` contexts is on the stack, the kit's editor
+///   internals are not overlays: the editor body (`Input mode=editor`), its
+///   find bar (`SearchPanel`) and the plain `Input` fields nested after it.
+/// - Inside the search tab (our `ProjectSearch` context, an ancestor), the
+///   kit's `Input` (the query) and `List` (the results) are not overlays.
+///   Without that ancestor they still are: the picker and palette swallow keys.
 pub fn overlay_active(ctx: &[KeyContext]) -> bool {
     let in_editor = ctx.iter().filter_map(primary).any(|n| n == "Editor");
     let mut in_search_panel = false;
+    let mut in_project_search = false;
     ctx.iter().any(|c| {
         let Some(n) = primary(c) else { return false };
+        if n == "ProjectSearch" {
+            in_project_search = true;
+            return false;
+        }
         if OURS.contains(&n) || KIT_ALLOWED.contains(&n) {
+            return false;
+        }
+        if in_project_search && matches!(n, "Input" | "List") {
             return false;
         }
         if !in_editor {
@@ -683,6 +695,91 @@ mod tests {
         assert_eq!(go(gk("", "tab", None), &c), Route::Propagate);
         assert_eq!(go(gk("", "enter", None), &c), Route::Propagate);
         assert_eq!(go(gk("", "up", None), &c), Route::Propagate);
+    }
+
+    fn search_query_stack() -> Vec<KeyContext> {
+        ctx(&["Root", "Workspace", "ProjectSearch", "Input"])
+    }
+
+    fn search_results_stack() -> Vec<KeyContext> {
+        ctx(&["Root", "Workspace", "ProjectSearch", "List"])
+    }
+
+    #[test]
+    fn project_search_input_and_list_are_not_overlays() {
+        assert!(!overlay_active(&search_query_stack()));
+        assert!(!overlay_active(&search_results_stack()));
+        assert!(!overlay_active(&ctx(&[
+            "Root",
+            "Workspace",
+            "ProjectSearch",
+            "List",
+            "Input"
+        ])));
+    }
+
+    #[test]
+    fn list_and_input_without_project_search_stay_overlays() {
+        for stack in [
+            ["Root", "Workspace", "List"],
+            ["Root", "Workspace", "Input"],
+            ["Root", "Dialog", "List"],
+        ] {
+            assert!(overlay_active(&ctx(&stack)), "{stack:?}");
+        }
+        // The picker's own stack: a dialog with a list and its query field.
+        assert!(overlay_active(&ctx(&["Root", "Dialog", "List", "Input"])));
+        // Order matters: ProjectSearch has to be an ancestor.
+        assert!(overlay_active(&ctx(&[
+            "Root",
+            "Workspace",
+            "List",
+            "ProjectSearch"
+        ])));
+    }
+
+    #[test]
+    fn project_search_does_not_unblock_other_overlays() {
+        for name in ["Dialog", "Command", "PopupMenu"] {
+            let c = ctx(&["Root", "Workspace", "ProjectSearch", "List", name]);
+            assert!(overlay_active(&c), "{name}");
+        }
+    }
+
+    #[test]
+    fn app_shortcuts_work_in_the_search_query_and_results() {
+        for stack in [search_query_stack(), search_results_stack()] {
+            let d = |s: &str| Route::Dispatch(s.into());
+            assert_eq!(go(gk("c", "tab", None), &stack), d("workspace::NextTab"));
+            assert_eq!(go(gk("c", "p", None), &stack), d("file_finder::Toggle"));
+            assert_eq!(
+                go(gk("cs", "f", None), &stack),
+                d("workspace::SearchAllFiles")
+            );
+            assert_eq!(go(gk("cs", "w", None), &stack), d("workspace::CloseTab"));
+            assert_eq!(
+                go(gk("ca", "left", None), &stack),
+                d("workspace::FocusPaneLeft")
+            );
+        }
+    }
+
+    #[test]
+    fn plain_keys_in_project_search_propagate_and_never_reach_a_pty() {
+        for stack in [search_query_stack(), search_results_stack()] {
+            for key in ["enter", "up", "down", "escape", "tab", "a", "backspace"] {
+                assert_eq!(go(gk("", key, None), &stack), Route::Propagate, "{key}");
+            }
+        }
+        // Even with a terminal further out in the stack.
+        let c = ctx(&["Root", "Workspace", "Terminal", "ProjectSearch", "Input"]);
+        assert_eq!(go(gk("", "enter", None), &c), Route::Propagate);
+        assert_eq!(go(gk("c", "c", None), &c), Route::Propagate);
+    }
+
+    #[test]
+    fn ctrl_p_in_a_terminal_with_no_dialog_goes_to_the_program() {
+        assert_eq!(go(gk("c", "p", None), &in_terminal()), write(&[0x10]));
     }
 
     #[test]

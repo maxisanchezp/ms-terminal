@@ -44,6 +44,16 @@ pub fn empty_message(indexing: bool, file_count: usize) -> &'static str {
     }
 }
 
+/// What the empty list shows. Nothing until the first ranking has come back,
+/// so a cached list does not flash "No matching files" while it is ranked.
+pub fn empty_text(indexing: bool, ranked_once: bool, file_count: usize) -> &'static str {
+    if indexing || ranked_once {
+        empty_message(indexing, file_count)
+    } else {
+        ""
+    }
+}
+
 /// Footer text for a file list cut off at `max` files.
 pub fn truncated_footer(max: usize) -> String {
     let digits = max.to_string();
@@ -131,6 +141,14 @@ mod tests {
         assert_eq!(empty_message(true, 0), "Indexing…");
         assert_eq!(empty_message(false, 0), "No files found");
         assert_eq!(empty_message(false, 12), "No matching files");
+    }
+
+    #[test]
+    fn empty_text_is_blank_until_the_first_ranking_arrives() {
+        assert_eq!(empty_text(false, false, 12), "");
+        assert_eq!(empty_text(false, true, 12), "No matching files");
+        assert_eq!(empty_text(false, true, 0), "No files found");
+        assert_eq!(empty_text(true, false, 0), "Indexing…");
     }
 
     #[test]
