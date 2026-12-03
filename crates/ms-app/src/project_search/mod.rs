@@ -2,6 +2,7 @@
 //! parts: grouping hits by file, the status line, the case mode, and the
 //! check that decides whether a hit can still be selected in an editor.
 
+mod stream;
 mod view;
 
 use std::collections::HashMap;
@@ -20,7 +21,7 @@ const MAX_TRUSTED_MATCH_BYTES: usize = 300;
 /// Hits grouped by file, in order of first appearance of each file. The
 /// values index into `hits`. The reference that `Grouped` must agree with
 /// (the app itself groups incrementally).
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn group_hits(hits: &[Hit]) -> Vec<(PathBuf, Vec<usize>)> {
     let mut groups = Vec::new();
     let mut by_path = HashMap::new();
