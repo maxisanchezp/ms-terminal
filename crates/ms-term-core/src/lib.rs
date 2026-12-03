@@ -7,6 +7,7 @@ mod mouse;
 mod osc7;
 mod palette;
 mod pty;
+mod search;
 mod selection;
 mod snapshot;
 
@@ -18,6 +19,7 @@ pub use mouse::{
 };
 pub use palette::{Palette, Rgb8};
 pub use pty::{SpawnOptions, TerminalHandle};
+pub use search::{SearchMatch, pattern_is_valid};
 pub use selection::{GridPoint, SelectionKind};
 pub use snapshot::{CellView, CursorView, ScreenSnapshot};
 

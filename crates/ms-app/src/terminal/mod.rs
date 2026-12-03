@@ -3,6 +3,7 @@
 mod element;
 mod pointer;
 mod runs;
+mod search;
 mod view;
 
 pub use view::{TerminalView, TerminalViewEvent};

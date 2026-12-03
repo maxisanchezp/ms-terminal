@@ -16,6 +16,8 @@ pub struct CellView {
     pub wide_spacer: bool,
     pub hyperlink: Option<String>,
     pub selected: bool,
+    /// Part of the current scrollback-search match.
+    pub search_match: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

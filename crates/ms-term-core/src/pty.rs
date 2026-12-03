@@ -16,6 +16,7 @@ use alacritty_terminal::tty::{self, Options, Pty, Shell};
 
 use crate::GridSize;
 use crate::core::{TermEvent, TerminalCore};
+use crate::search::SearchMatch;
 
 const EVENT_QUEUE_CAP: usize = 1024;
 const READ_CHUNK: usize = 64 * 1024;
@@ -224,6 +225,16 @@ impl TerminalHandle {
     /// deadlocks: the core mutex is a non-reentrant `std::sync::Mutex`.
     pub fn with_core<R>(&self, f: impl FnOnce(&mut TerminalCore) -> R) -> R {
         f(&mut lock(&self.core))
+    }
+
+    /// Scrollback search; see `TerminalCore::search`. Holds the core lock for
+    /// one bounded scan of the grid (about 20 ms worst case at 10k lines).
+    pub fn search(&self, query: &str, regex: bool, forward: bool) -> Option<SearchMatch> {
+        lock(&self.core).search(query, regex, forward)
+    }
+
+    pub fn clear_search(&self) {
+        lock(&self.core).clear_search();
     }
 
     pub fn poll_events(&self) -> Vec<TermEvent> {
