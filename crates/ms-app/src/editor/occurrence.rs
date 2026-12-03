@@ -52,6 +52,33 @@ pub fn next_occurrence(text: &str, needle: &str, after: usize) -> Option<Range<u
     Some(found..found + needle.len())
 }
 
+/// The next match of `needle` after the newest selection (the last of
+/// `selected`) that neither overlaps nor touches an already selected range,
+/// wrapping around. The kit merges touching selections, so adjacent matches
+/// are skipped. `None` when nothing is selectable.
+pub fn next_selectable(
+    text: &str,
+    needle: &str,
+    selected: &[Range<usize>],
+) -> Option<Range<usize>> {
+    if needle.is_empty() {
+        return None;
+    }
+    let mut after = selected.last()?.end;
+    // One lap visits at most this many non-overlapping matches.
+    for _ in 0..=text.len() / needle.len() + 1 {
+        let found = next_occurrence(text, needle, after)?;
+        if !selected
+            .iter()
+            .any(|r| found.start <= r.end && r.start <= found.end)
+        {
+            return Some(found);
+        }
+        after = found.end;
+    }
+    None
+}
+
 /// The word (alphanumeric or `_`) containing byte `offset`, where `offset`
 /// may also sit at the end of the word. `None` on whitespace or punctuation.
 pub fn word_range_at(text: &str, offset: usize) -> Option<Range<usize>> {
@@ -78,6 +105,7 @@ pub fn word_range_at(text: &str, offset: usize) -> Option<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::single_range_in_vec_init)]
     use super::*;
 
     #[test]
@@ -183,5 +211,34 @@ mod tests {
         let mut t = tracked();
         t.reset();
         assert!(t.take_valid(&(0..2), 10).is_none());
+    }
+
+    #[test]
+    fn selectable_skips_adjacent_match() {
+        assert_eq!(next_selectable("abab", "ab", &[0..2]), None);
+    }
+
+    #[test]
+    fn selectable_skips_adjacent_then_finds_next() {
+        assert_eq!(next_selectable("abab ab", "ab", &[0..2]), Some(5..7));
+    }
+
+    #[test]
+    fn selectable_wraps_around() {
+        assert_eq!(next_selectable("ab x ab", "ab", &[5..7]), Some(0..2));
+    }
+
+    #[test]
+    fn selectable_none_when_all_selected() {
+        assert_eq!(next_selectable("ab x ab", "ab", &[0..2, 5..7]), None);
+        assert_eq!(next_selectable("ab", "ab", &[0..2]), None);
+    }
+
+    #[test]
+    fn selectable_is_bounded_on_long_repeated_text() {
+        let text = "a".repeat(10_000);
+        assert_eq!(next_selectable(&text, "a", &[0..1]), Some(2..3));
+        assert_eq!(next_selectable(&text, "a", &[0..10_000]), None);
+        assert_eq!(next_selectable(&text, "aa", &[0..2]), Some(4..6));
     }
 }

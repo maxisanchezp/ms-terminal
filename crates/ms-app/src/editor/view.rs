@@ -17,7 +17,7 @@ use ms_config::EditorSettings;
 use ms_files::{DiskState, Loaded, atomic_write, language_for, load_file};
 
 use super::buffer::BufferMeta;
-use super::occurrence::{OccurrenceTracker, Occurrences, next_occurrence, word_range_at};
+use super::occurrence::{OccurrenceTracker, Occurrences, next_selectable, word_range_at};
 use crate::actions::editor as actions;
 use crate::app_state::AppState;
 use crate::metrics::resolve_mono_family;
@@ -326,19 +326,9 @@ impl EditorView {
                 text_len: text.len(),
             });
             let needle = text.get(o.primary.clone())?;
-            let mut after = o.selected.last()?.end;
-            for _ in 0..=o.selected.len() {
-                let found = next_occurrence(&text, needle, after)?;
-                if o.selected
-                    .iter()
-                    .any(|r| r.start < found.end && found.start < r.end)
-                {
-                    after = found.end;
-                    continue;
-                }
+            if let Some(found) = next_selectable(&text, needle, &o.selected) {
                 s.add_selection(found.clone(), cx);
                 o.selected.push(found);
-                break;
             }
             Some(o)
         });
