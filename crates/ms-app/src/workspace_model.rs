@@ -1,4 +1,5 @@
-//! Pure workspace logic: pane navigation, tab cycling and font zoom.
+//! Pure workspace logic: pane navigation, tab cycling, font zoom and the
+//! quit decision.
 
 /// A direction for moving pane focus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +76,39 @@ pub const MAX_FONT_SIZE: f32 = 72.0;
 /// `size + delta`, clamped to `MIN_FONT_SIZE..=MAX_FONT_SIZE`.
 pub fn zoomed(size: f32, delta: f32) -> f32 {
     (size + delta).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+}
+
+/// What a quit request does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuitDecision {
+    /// Nothing unsaved: quit now.
+    Quit,
+    /// Unsaved buffers: ask first.
+    Prompt,
+    /// A quit is already in progress (dialog open or saving): do nothing.
+    Ignore,
+}
+
+/// Decide a quit request given the number of dirty buffers and whether a
+/// previous request is still being handled.
+pub fn quit_decision(dirty: usize, busy: bool) -> QuitDecision {
+    match (busy, dirty) {
+        (true, _) => QuitDecision::Ignore,
+        (false, 0) => QuitDecision::Quit,
+        (false, _) => QuitDecision::Prompt,
+    }
+}
+
+/// How many unsaved names the quit dialog lists before summarising.
+const LISTED_UNSAVED: usize = 8;
+
+/// The lines naming the unsaved files in the quit dialog.
+pub fn unsaved_lines(names: &[String]) -> Vec<String> {
+    let mut lines: Vec<String> = names.iter().take(LISTED_UNSAVED).cloned().collect();
+    if names.len() > LISTED_UNSAVED {
+        lines.push(format!("…and {} more", names.len() - LISTED_UNSAVED));
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -191,5 +225,37 @@ mod tests {
         assert_eq!(zoomed(6.0, -1.0), 6.0);
         assert_eq!(zoomed(100.0, 0.0), 72.0);
         assert_eq!(zoomed(1.0, 0.0), 6.0);
+    }
+
+    #[test]
+    fn quit_with_nothing_unsaved_quits() {
+        assert_eq!(quit_decision(0, false), QuitDecision::Quit);
+    }
+
+    #[test]
+    fn quit_with_unsaved_prompts() {
+        assert_eq!(quit_decision(1, false), QuitDecision::Prompt);
+        assert_eq!(quit_decision(7, false), QuitDecision::Prompt);
+    }
+
+    #[test]
+    fn quit_while_busy_is_ignored() {
+        assert_eq!(quit_decision(0, true), QuitDecision::Ignore);
+        assert_eq!(quit_decision(3, true), QuitDecision::Ignore);
+    }
+
+    #[test]
+    fn unsaved_lines_list_every_name_when_few() {
+        let names = vec!["a.rs".to_string(), "b.rs".to_string()];
+        assert_eq!(unsaved_lines(&names), vec!["a.rs", "b.rs"]);
+    }
+
+    #[test]
+    fn unsaved_lines_summarise_the_rest() {
+        let names: Vec<String> = (0..11).map(|i| format!("f{i}")).collect();
+        let lines = unsaved_lines(&names);
+        assert_eq!(lines.len(), 9);
+        assert_eq!(lines[7], "f7");
+        assert_eq!(lines[8], "…and 3 more");
     }
 }

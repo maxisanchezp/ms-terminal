@@ -211,7 +211,10 @@ fn on_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
             // The dialog is not under the Workspace element, so an action
             // dispatched from its focus would never reach Workspace's handler.
             if name == "command_palette::Toggle" && window.has_active_dialog(cx) {
-                crate::palette::close(window, cx);
+                // A question about unsaved work is not the palette: leave it.
+                if !crate::editor::prompt::is_open(cx) {
+                    crate::palette::close(window, cx);
+                }
                 cx.stop_propagation();
                 return;
             }

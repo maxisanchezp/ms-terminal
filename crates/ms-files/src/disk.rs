@@ -1,3 +1,4 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -26,10 +27,28 @@ impl DiskState {
     }
 }
 
+/// Hash of raw file bytes. A same-length rewrite within one mtime tick is
+/// invisible to `DiskState`; this is what catches it.
+pub fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn hash_differs_for_same_length_content() {
+        assert_ne!(hash_bytes(b"abc"), hash_bytes(b"abd"));
+    }
+
+    #[test]
+    fn hash_is_stable_for_equal_bytes() {
+        assert_eq!(hash_bytes(b"same"), hash_bytes(b"same"));
+    }
 
     #[test]
     fn disk_state_detects_change() {

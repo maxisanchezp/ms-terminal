@@ -37,7 +37,6 @@ fn main() {
                     eprintln!("ms-terminal: action {name} is not registered");
                 }
             }
-            cx.on_action(|_: &actions::workspace::Quit, cx| cx.quit());
             InputRouter::install(cx);
             let options = WindowOptions {
                 window_min_size: Some(size(px(480.), px(300.))),
@@ -45,10 +44,22 @@ fn main() {
                 app_id: Some("ms-terminal".into()),
                 ..TitleBar::window_options()
             };
-            gpui_kit::open_window(options, cx, |window, cx| {
+            let (window, workspace) = gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| Workspace::new(window, cx))
             })
             .expect("open window");
+            // The focused workspace handles Quit itself; this catches it when
+            // focus is elsewhere (a dialog). Deferred: the window is busy
+            // dispatching the action right now.
+            let workspace = workspace.downgrade();
+            cx.on_action(move |_: &actions::workspace::Quit, cx| {
+                let workspace = workspace.clone();
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, window, cx| {
+                        let _ = workspace.update(cx, |ws, cx| ws.quit_requested(window, cx));
+                    });
+                });
+            });
             live_config::push_notes(startup_notes, cx);
             if let Some(dir) = dir {
                 live_config::start(dir, cx);

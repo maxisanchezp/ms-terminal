@@ -1,4 +1,4 @@
-use crate::disk::DiskState;
+use crate::disk::{DiskState, hash_bytes};
 use std::io::Read;
 use std::path::Path;
 
@@ -55,29 +55,82 @@ pub fn classify(bytes: &[u8]) -> Loaded {
 /// Load `path`, checking the size before reading the content. Non-regular
 /// files (FIFOs, devices, directories) are rejected before any open.
 pub fn load_file(path: &Path) -> std::io::Result<(Loaded, DiskState)> {
-    if !std::fs::metadata(path)?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
-    }
-    let state = DiskState::read(path)?;
-    if state.len > MAX_EDIT_BYTES {
-        return Ok((Loaded::TooLarge { bytes: state.len }, state));
-    }
-    Ok((read_capped(path, MAX_EDIT_BYTES)?, state))
+    load_file_hashed(path).map(|(loaded, state, _)| (loaded, state))
 }
 
-/// Read at most `limit + 1` bytes of `path`; more than `limit` is `TooLarge`.
-fn read_capped(path: &Path, limit: u64) -> std::io::Result<Loaded> {
+/// Like [`load_file`], also returning the hash of the raw bytes read (`None`
+/// when the file was too large to read).
+pub fn load_file_hashed(path: &Path) -> std::io::Result<(Loaded, DiskState, Option<u64>)> {
+    require_regular(path)?;
+    let state = DiskState::read(path)?;
+    if state.len > MAX_EDIT_BYTES {
+        return Ok((Loaded::TooLarge { bytes: state.len }, state, None));
+    }
+    match read_capped(path, MAX_EDIT_BYTES)? {
+        None => Ok((
+            Loaded::TooLarge {
+                bytes: MAX_EDIT_BYTES + 1,
+            },
+            state,
+            None,
+        )),
+        Some(bytes) => Ok((classify(&bytes), state, Some(hash_bytes(&bytes)))),
+    }
+}
+
+/// What is on disk right now: its metadata and, for files small enough to
+/// edit, the hash of its bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Observed {
+    pub state: DiskState,
+    pub hash: Option<u64>,
+}
+
+/// Stat and hash `path`. `Ok(None)` when it does not exist. A file that
+/// cannot be read still yields its metadata (hash `None`).
+pub fn observe(path: &Path) -> std::io::Result<Option<Observed>> {
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(meta) if !meta.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        Ok(_) => {}
+    }
+    let state = DiskState::read(path)?;
+    let hash = if state.len > MAX_EDIT_BYTES {
+        None
+    } else {
+        read_capped(path, MAX_EDIT_BYTES)
+            .ok()
+            .flatten()
+            .map(|bytes| hash_bytes(&bytes))
+    };
+    Ok(Some(Observed { state, hash }))
+}
+
+fn require_regular(path: &Path) -> std::io::Result<()> {
+    if std::fs::metadata(path)?.is_file() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ))
+    }
+}
+
+/// Read at most `limit + 1` bytes of `path`; `None` when there are more than
+/// `limit`.
+fn read_capped(path: &Path, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(limit + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Ok(Loaded::TooLarge { bytes: limit + 1 });
-    }
-    Ok(classify(&bytes))
+    Ok((bytes.len() as u64 <= limit).then_some(bytes))
 }
 
 /// Convert editor text (`\n` only) back to the on-disk line ending. Never
@@ -240,13 +293,57 @@ mod tests {
         let p = d.path().join("grew");
         std::fs::write(&p, b"abcdefgh").unwrap();
         // read_capped is what load_file uses after the stat.
-        assert_eq!(read_capped(&p, 3).unwrap(), Loaded::TooLarge { bytes: 4 });
-        assert!(matches!(read_capped(&p, 8).unwrap(), Loaded::Text { .. }));
+        assert_eq!(read_capped(&p, 3).unwrap(), None);
+        assert_eq!(read_capped(&p, 8).unwrap(), Some(b"abcdefgh".to_vec()));
     }
 
     #[test]
     fn load_missing_file_errors() {
         let d = tempfile::tempdir().unwrap();
         assert!(load_file(&d.path().join("nope")).is_err());
+    }
+
+    #[test]
+    fn hashed_load_returns_hash_of_raw_bytes() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.txt");
+        std::fs::write(&p, "a\r\nb\r\n").unwrap();
+        let (_, _, hash) = load_file_hashed(&p).unwrap();
+        assert_eq!(hash, Some(hash_bytes(b"a\r\nb\r\n")));
+    }
+
+    #[test]
+    fn hashed_load_of_too_large_has_no_hash() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("big");
+        std::fs::File::create(&p)
+            .unwrap()
+            .set_len(MAX_EDIT_BYTES + 1)
+            .unwrap();
+        assert_eq!(load_file_hashed(&p).unwrap().2, None);
+    }
+
+    #[test]
+    fn observe_missing_is_none() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(observe(&d.path().join("nope")).unwrap(), None);
+    }
+
+    #[test]
+    fn observe_same_len_rewrite_changes_hash() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a");
+        std::fs::write(&p, "abc").unwrap();
+        let one = observe(&p).unwrap().unwrap();
+        std::fs::write(&p, "abd").unwrap();
+        let two = observe(&p).unwrap().unwrap();
+        assert_eq!(one.state.len, two.state.len);
+        assert_ne!(one.hash, two.hash);
+    }
+
+    #[test]
+    fn observe_rejects_directory() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(observe(d.path()).is_err());
     }
 }

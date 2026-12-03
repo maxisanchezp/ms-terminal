@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{IconName, Sizable as _, h_flex};
+use ms_files::{DiskState, load_file_hashed};
+
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::input::{
     Editor, EditorState, Escape, InputEvent, Position, Redo, TabSize,
@@ -14,10 +18,13 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::*;
 use ms_config::EditorSettings;
-use ms_files::{DiskState, Loaded, atomic_write, language_for, load_file};
+use ms_files::{Loaded, language_for};
 
+use super::banner::{self, Banner};
 use super::buffer::BufferMeta;
 use super::occurrence::{OccurrenceTracker, Occurrences, next_selectable, word_range_at};
+use super::sync::{SaveResult, SaveState};
+use super::watch::WatchHandle;
 use crate::actions::editor as actions;
 use crate::app_state::AppState;
 use crate::metrics::resolve_mono_family;
@@ -33,7 +40,11 @@ const NOT_UTF8_NOTICE: &str = "Not UTF-8 — not shown";
 pub enum EditorViewEvent {
     DirtyChanged,
     Saved,
+    /// The dock removed the tab.
     Closed,
+    /// The user asked to close the tab (its close button or middle click).
+    /// The workspace decides whether that needs a prompt.
+    CloseRequested,
 }
 
 /// Every live editor, so a settings reload can reach them.
@@ -42,7 +53,7 @@ struct EditorRegistry(Vec<WeakEntity<EditorView>>);
 
 impl Global for EditorRegistry {}
 
-enum Body {
+pub(super) enum Body {
     Text {
         state: Entity<EditorState>,
         meta: BufferMeta,
@@ -52,21 +63,38 @@ enum Body {
 }
 
 pub struct EditorView {
-    path: PathBuf,
-    body: Body,
+    pub(super) path: PathBuf,
+    pub(super) body: Body,
     /// Ancestor of the editor and its find bar; focus anywhere inside counts
     /// as "this editor is focused".
     root_focus: FocusHandle,
-    dirty: bool,
-    saving: bool,
+    /// Debounced copy of "buffer differs from disk", for the tab marker. Close
+    /// and quit prompts use [`EditorView::is_dirty`] instead.
+    pub(super) dirty: bool,
     soft_wrap: bool,
     /// Settings last applied to the editor; a reload only touches fields that
     /// differ from these, so the Alt+Z override survives unrelated changes.
     applied: EditorSettings,
-    occurrences: OccurrenceTracker,
+    pub(super) occurrences: OccurrenceTracker,
     dirty_task: Option<Task<()>>,
     painted_bounds: Rc<Cell<Bounds<Pixels>>>,
-    _subs: Vec<Subscription>,
+    /// Subscription to the current editor state's changes.
+    body_sub: Option<Subscription>,
+    pub(super) banner: Option<Banner>,
+    pub(super) save_state: SaveState,
+    /// Ctrl+S arrived while a save was running: save once more after it.
+    pub(super) resave_queued: bool,
+    pub(super) waiters: Vec<smol::channel::Sender<super::sync::SaveResult>>,
+    /// Bumped by every disk probe; an older probe's answer is dropped.
+    pub(super) probe_gen: u64,
+    pub(super) probe_task: Option<Task<()>>,
+    /// A reload the user asked for, or a retry of a notice. Kept apart from
+    /// `probe_task` so watcher events don't cancel it.
+    pub(super) reload_task: Option<Task<()>>,
+    /// A disk event arrived while a save was running or being confirmed.
+    pub(super) recheck: bool,
+    pub(super) watch: Option<WatchHandle>,
+    pub(super) watch_task: Option<Task<()>>,
 }
 
 impl EventEmitter<EditorViewEvent> for EditorView {}
@@ -88,13 +116,48 @@ impl EditorView {
     }
 
     fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut subs = Vec::new();
         let settings = cx.global::<AppState>().settings.get().editor;
-        let body = match load_file(&path) {
-            Err(e) => Body::Notice(format!("Couldn't open {}: {e}", file_name(&path)).into()),
-            Ok((Loaded::Binary, _)) => Body::Notice(BINARY_NOTICE.into()),
-            Ok((Loaded::TooLarge { .. }, _)) => Body::Notice(TOO_LARGE_NOTICE.into()),
-            Ok((Loaded::NotUtf8, _)) => Body::Notice(NOT_UTF8_NOTICE.into()),
+        EditorRegistry::register(cx.weak_entity(), cx);
+        let mut this = Self {
+            path: path.clone(),
+            body: Body::Notice(SharedString::default()),
+            root_focus: cx.focus_handle(),
+            dirty: false,
+            soft_wrap: settings.soft_wrap,
+            applied: settings,
+            occurrences: OccurrenceTracker::default(),
+            dirty_task: None,
+            painted_bounds: Rc::new(Cell::new(Bounds::default())),
+            body_sub: None,
+            banner: None,
+            save_state: SaveState::Idle,
+            resave_queued: false,
+            waiters: Vec::new(),
+            probe_gen: 0,
+            probe_task: None,
+            reload_task: None,
+            recheck: false,
+            watch: None,
+            watch_task: None,
+        };
+        this.install(load_file_hashed(&path), window, cx);
+        this
+    }
+
+    /// Make the tab show what a load returned: an editor, or a notice.
+    pub(super) fn install(
+        &mut self,
+        loaded: std::io::Result<(Loaded, DiskState, Option<u64>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = self.path.clone();
+        self.banner = None;
+        match loaded {
+            Err(e) => self.show_notice(format!("Couldn't open {}: {e}", file_name(&path)), cx),
+            Ok((Loaded::Binary, ..)) => self.show_notice(BINARY_NOTICE.to_string(), cx),
+            Ok((Loaded::TooLarge { .. }, ..)) => self.show_notice(TOO_LARGE_NOTICE.to_string(), cx),
+            Ok((Loaded::NotUtf8, ..)) => self.show_notice(NOT_UTF8_NOTICE.to_string(), cx),
             Ok((
                 Loaded::Text {
                     text,
@@ -102,12 +165,15 @@ impl EditorView {
                     trailing_newline,
                 },
                 disk,
+                hash,
             )) => {
+                let settings = self.applied;
+                let wrap = self.soft_wrap;
                 let language = language_for(&path, text.lines().next());
                 let state = cx.new(|cx| {
                     let mut state = EditorState::new(window, cx)
                         .language(language)
-                        .soft_wrap(settings.soft_wrap)
+                        .soft_wrap(wrap)
                         .line_number(settings.line_numbers)
                         .tab_size(TabSize {
                             tab_size: settings.tab_size.into(),
@@ -116,7 +182,7 @@ impl EditorView {
                     state.set_value(text.clone(), window, cx);
                     state
                 });
-                subs.push(cx.subscribe_in(
+                self.body_sub = Some(cx.subscribe_in(
                     &state,
                     window,
                     |this, _, event: &InputEvent, window, cx| {
@@ -126,35 +192,46 @@ impl EditorView {
                         }
                     },
                 ));
-                let meta =
-                    BufferMeta::new(path.clone(), line_ending, trailing_newline, disk, &text);
-                Body::Text { state, meta }
+                let meta = BufferMeta::new(path, line_ending, trailing_newline, disk, hash, &text);
+                self.body = Body::Text { state, meta };
+                self.set_dirty_flag(false, cx);
+                self.ensure_watch(window, cx);
             }
-        };
-        EditorRegistry::register(cx.weak_entity(), cx);
-        Self {
-            path,
-            body,
-            root_focus: cx.focus_handle(),
-            dirty: false,
-            saving: false,
-            soft_wrap: settings.soft_wrap,
-            applied: settings,
-            occurrences: OccurrenceTracker::default(),
-            dirty_task: None,
-            painted_bounds: Rc::new(Cell::new(Bounds::default())),
-            _subs: subs,
         }
+        cx.notify();
+    }
+
+    /// Replace the tab's content with a read-only message.
+    pub(super) fn show_notice(&mut self, message: String, cx: &mut Context<Self>) {
+        self.body = Body::Notice(message.into());
+        self.body_sub = None;
+        self.banner = None;
+        self.set_dirty_flag(false, cx);
+        cx.notify();
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Read by Task 6's close and quit prompts.
-    #[allow(dead_code)]
-    pub fn is_dirty(&self, _cx: &App) -> bool {
-        self.dirty
+    /// Whether the buffer differs from what was last loaded or saved,
+    /// computed from the text now (not the debounced flag): the close and quit
+    /// prompts must see an edit made a millisecond ago.
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        match &self.body {
+            Body::Text { state, meta } => meta.is_dirty(&state.read(cx).value()),
+            Body::Notice(_) => false,
+        }
+    }
+
+    /// True while the tab shows a read-only message in place of the file.
+    pub fn is_notice(&self) -> bool {
+        matches!(self.body, Body::Notice(_))
+    }
+
+    /// File name for prompts and notifications.
+    pub fn display_name(&self) -> String {
+        file_name(&self.path)
     }
 
     /// Where the editor was last painted, in window coordinates.
@@ -185,11 +262,12 @@ impl EditorView {
 
     /// Compare the buffer with the saved text. Emits and notifies the dock
     /// only when the value flips.
-    fn refresh_dirty(&mut self, cx: &mut Context<Self>) {
-        let Body::Text { state, meta } = &self.body else {
-            return;
-        };
-        let dirty = meta.is_dirty(&state.read(cx).value());
+    pub(super) fn refresh_dirty(&mut self, cx: &mut Context<Self>) {
+        let dirty = self.is_dirty(cx);
+        self.set_dirty_flag(dirty, cx);
+    }
+
+    fn set_dirty_flag(&mut self, dirty: bool, cx: &mut Context<Self>) {
         if dirty != self.dirty {
             self.dirty = dirty;
             cx.emit(EditorViewEvent::DirtyChanged);
@@ -198,51 +276,12 @@ impl EditorView {
         }
     }
 
-    /// Write the buffer to disk in the background. A save while another is
-    /// running is ignored; notices have nothing to save.
-    pub fn save(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<(), String>> {
-        let Body::Text { state, meta } = &self.body else {
-            return Task::ready(Ok(()));
-        };
-        if self.saving {
-            return Task::ready(Ok(()));
-        }
-        // Task 6: check the disk for a newer version before writing.
-        let text = state.read(cx).value().to_string();
-        let bytes = meta.disk_text(&text).into_bytes();
-        let path = meta.path.clone();
-        self.saving = true;
-        cx.spawn_in(window, async move |this, cx| {
-            let written = cx
-                .background_executor()
-                .spawn(async move {
-                    atomic_write(&path, &bytes)?;
-                    DiskState::read(&path)
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                this.saving = false;
-                let disk = written.map_err(|e| e.to_string())?;
-                if let Body::Text { meta, .. } = &mut this.body {
-                    meta.mark_saved(&text, disk);
-                }
-                this.refresh_dirty(cx);
-                cx.emit(EditorViewEvent::Saved);
-                Ok(())
-            })
-            .unwrap_or_else(|e| Err(e.to_string()))
-        })
-    }
-
+    /// Ctrl+S: save, and say so if it fails.
     fn save_with_notice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let task = self.save(window, cx);
         let name = file_name(&self.path);
         cx.spawn_in(window, async move |this, cx| {
-            if let Err(e) = task.await {
+            if let SaveResult::Failed(e) = task.await {
                 let _ = this.update_in(cx, |_, window, cx| {
                     window.push_notification(
                         Notification::error(format!("Couldn't save {name}: {e}")),
@@ -369,7 +408,7 @@ pub fn apply_settings_to_all(cx: &mut App) {
     }
 }
 
-fn file_name(path: &Path) -> String {
+pub(super) fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
@@ -381,20 +420,45 @@ impl gpui_kit::base::dock::Panel for EditorView {
         "EditorView"
     }
 
+    // Never closed by the kit (its close menu item and button honour this):
+    // closing goes through the workspace, which asks about unsaved work.
+    // `on_removed` would be too late to veto anything.
+    fn closable(&self, _: &App) -> bool {
+        false
+    }
+
     fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(EditorViewEvent::Closed);
     }
 }
 
 // The dock `Panel` trait has no tooltip hook, so the tab shows the file name
-// only (the brief's path tooltip is skipped).
+// only (the brief's path tooltip is skipped). No `tab_name`: the tab draws
+// `title`, which carries our own close button (the kit's is off for editors).
 impl gpui_kit::component::dock::Panel for EditorView {
-    fn tab_name(&self, _: &App) -> Option<SharedString> {
-        Some(self.tab_title())
-    }
-
-    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        self.tab_title()
+    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let close = div()
+            // The tab must not start a drag or select itself for this click.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Button::new("close-editor")
+                    .icon(IconName::Close)
+                    .ghost()
+                    .xsmall()
+                    .tab_stop(false)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(EditorViewEvent::CloseRequested))),
+            );
+        h_flex()
+            .gap_1()
+            .items_center()
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                    cx.emit(EditorViewEvent::CloseRequested)
+                }),
+            )
+            .child(self.tab_title())
+            .child(close)
     }
 
     fn inner_padding(&self, _: &App) -> bool {
@@ -446,12 +510,16 @@ impl Render for EditorView {
                     (s.buffer_font_family.clone(), s.buffer_font_size)
                 };
                 let family = resolve_mono_family(&family, window);
-                root.child(
-                    Editor::new(state)
-                        .size_full()
-                        .bordered(false)
-                        .font_family(family)
-                        .text_size(px(size)),
+                let state = state.clone();
+                let banner = self.banner.clone().map(|b| banner::render(&b, cx));
+                root.flex().flex_col().children(banner).child(
+                    div().flex_1().min_h_0().child(
+                        Editor::new(&state)
+                            .size_full()
+                            .bordered(false)
+                            .font_family(family)
+                            .text_size(px(size)),
+                    ),
                 )
             }
         }

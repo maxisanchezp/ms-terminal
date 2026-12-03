@@ -23,11 +23,14 @@ use ms_config::{KEYMAP_FILE, SETTINGS_FILE, config_dir};
 
 use crate::actions::workspace as act;
 use crate::app_state::{AppState, ensure_config_file};
-use crate::editor::{EditorView, EditorViewEvent};
+use crate::editor::prompt::{self, Kind, Prompt};
+use crate::editor::{EditorView, EditorViewEvent, SaveResult};
 use crate::input_router::TerminalRegistry;
 use crate::palette::{self, Mode};
 use crate::terminal::{TerminalView, TerminalViewEvent};
-use crate::workspace_model::{Dir, PaneRect, neighbour, next_index, zoomed};
+use crate::workspace_model::{
+    Dir, PaneRect, QuitDecision, neighbour, next_index, quit_decision, unsaved_lines, zoomed,
+};
 
 /// What a dock tab holds: a terminal or an editor.
 #[derive(Clone, PartialEq)]
@@ -55,6 +58,15 @@ impl Item {
         match self {
             Item::Terminal(v) => Arc::new(PanelHandle::new(v.clone())),
             Item::Editor(v) => Arc::new(PanelHandle::new(v.clone())),
+        }
+    }
+
+    /// Whether keyboard focus is inside the tab (for an editor, its find bar
+    /// counts too).
+    fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        match self {
+            Item::Terminal(v) => v.focus_handle(cx).contains_focused(window, cx),
+            Item::Editor(v) => v.read(cx).has_focus_within(window, cx),
         }
     }
 
@@ -97,6 +109,8 @@ pub struct Workspace {
     /// The process's cwd at launch; the cwd of terminals with no known one.
     root: PathBuf,
     tabs: Vec<Tab>,
+    /// "Save All" of a quit is running; further quit requests are ignored.
+    quit_saving: bool,
 }
 
 impl Workspace {
@@ -108,7 +122,14 @@ impl Workspace {
             dock,
             root,
             tabs: Vec::new(),
+            quit_saving: false,
         };
+        // Closing the window goes through the same unsaved-work check as Ctrl+Q.
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |this, cx| this.request_quit(window, cx))
+                .unwrap_or(true)
+        });
         let first = this.open_terminal(this.root.clone(), window, cx);
         let layout =
             DockLayout::h_split().child(DockLayout::tabs().panel_view(first.panel(), cx), None);
@@ -157,10 +178,14 @@ impl Workspace {
         let events = cx.subscribe_in(
             &view,
             window,
-            |this, editor, event: &EditorViewEvent, _, cx| match event {
+            |this, editor, event: &EditorViewEvent, window, cx| match event {
                 // The tab title carries the dirty marker.
                 EditorViewEvent::DirtyChanged | EditorViewEvent::Saved => {
                     this.dock.update(cx, |_, cx| cx.notify())
+                }
+                // The tab's close button or middle click.
+                EditorViewEvent::CloseRequested => {
+                    this.request_close(&Item::Editor(editor.clone()), window, cx)
                 }
                 // The dock closed the tab itself; forget it.
                 EditorViewEvent::Closed => {
@@ -334,6 +359,11 @@ impl Workspace {
             .map(|t| t.item.clone());
         let item = match existing {
             Some(item) => {
+                // A tab showing a notice (a failed load, a binary file) looks
+                // at the file again.
+                if let Item::Editor(editor) = &item {
+                    editor.update(cx, |e, cx| e.retry_if_notice(window, cx));
+                }
                 self.focus_item(&item, window, cx);
                 item
             }
@@ -442,7 +472,7 @@ impl Workspace {
         let Some(pos) = self.tabs.iter().position(|t| t.item == *closing) else {
             return;
         };
-        let had_focus = closing.focus_handle(cx).contains_focused(window, cx);
+        let had_focus = closing.has_focus(window, cx);
         let fallback = if had_focus {
             self.focus_target_after(closing, cx)
         } else {
@@ -454,7 +484,9 @@ impl Workspace {
             Item::Editor(v) => dock.remove_panel(v.clone(), window, cx),
         });
         if self.tabs.is_empty() {
-            cx.quit();
+            // No editor is left, so nothing can be unsaved; the quit still
+            // takes the one path every quit takes.
+            self.quit_requested(window, cx);
             return;
         }
         // The dock may refuse to drop its last group; never leave the center
@@ -481,9 +513,185 @@ impl Workspace {
 
     fn close_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(item) = self.focused(window, cx) {
-            // Task 6: ask Save / Discard / Cancel when an editor is dirty.
-            self.close_item(&item, window, cx);
+            self.request_close(&item, window, cx);
         }
+    }
+
+    /// Close a tab the user asked to close. A dirty editor asks first:
+    /// Save / Don't Save / Cancel. Everything else closes at once.
+    fn request_close(&mut self, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
+        let Item::Editor(editor) = item else {
+            self.close_item(item, window, cx);
+            return;
+        };
+        if !editor.read(cx).is_dirty(cx) {
+            self.close_item(item, window, cx);
+            return;
+        }
+        let name = editor.read(cx).display_name();
+        let (weak, editor) = (cx.weak_entity(), editor.clone());
+        prompt::open(
+            Prompt {
+                title: format!("Save changes to {name}?"),
+                lines: vec!["Your changes will be lost if you don't save them.".to_string()],
+                buttons: vec![
+                    ("Save", Kind::Primary),
+                    ("Don't Save", Kind::Danger),
+                    ("Cancel", Kind::Plain),
+                ],
+                initial_focus: 0,
+            },
+            window,
+            cx,
+            move |choice, window, cx| {
+                let _ = weak.update(cx, |this, cx| match choice {
+                    Some(0) => this.save_then_close(editor, window, cx),
+                    Some(1) => this.close_item(&Item::Editor(editor), window, cx),
+                    _ => {}
+                });
+            },
+        );
+    }
+
+    /// Save, and close the tab only if that worked (and, when the file had
+    /// changed on disk, the user agreed to overwrite it).
+    fn save_then_close(
+        &mut self,
+        editor: Entity<EditorView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(task) = editor.update_in(cx, |e, window, cx| e.save(window, cx)) else {
+                return;
+            };
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                SaveResult::Saved => {
+                    // Typing while the save ran is unsaved work again.
+                    if !editor.read(cx).is_dirty(cx) {
+                        this.close_item(&Item::Editor(editor.clone()), window, cx);
+                    }
+                }
+                SaveResult::Declined => {}
+                SaveResult::Failed(e) => {
+                    let name = editor.read(cx).display_name();
+                    window.push_notification(
+                        Notification::error(format!("Couldn't save {name}: {e}")),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn dirty_editors(&self, cx: &App) -> Vec<Entity<EditorView>> {
+        self.tabs
+            .iter()
+            .filter_map(|t| match &t.item {
+                Item::Editor(e) if e.read(cx).is_dirty(cx) => Some(e.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every way out of the app asks here first (Ctrl+Q, the window's close
+    /// button, the last tab closing). True means nothing is unsaved and the
+    /// caller may go ahead; false means a prompt is up, or a quit is already
+    /// being handled.
+    fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let dirty = self.dirty_editors(cx);
+        let busy = self.quit_saving || prompt::is_open(cx);
+        match quit_decision(dirty.len(), busy) {
+            QuitDecision::Quit => true,
+            QuitDecision::Ignore => false,
+            QuitDecision::Prompt => {
+                self.ask_unsaved_on_quit(&dirty, window, cx);
+                false
+            }
+        }
+    }
+
+    pub fn quit_requested(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.request_quit(window, cx) {
+            cx.quit();
+        }
+    }
+
+    fn ask_unsaved_on_quit(
+        &mut self,
+        dirty: &[Entity<EditorView>],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let names: Vec<String> = dirty.iter().map(|e| e.read(cx).display_name()).collect();
+        let weak = cx.weak_entity();
+        prompt::open(
+            Prompt {
+                title: "Save changes before quitting?".to_string(),
+                lines: unsaved_lines(&names),
+                buttons: vec![
+                    ("Save All", Kind::Primary),
+                    ("Discard All", Kind::Danger),
+                    ("Cancel", Kind::Plain),
+                ],
+                initial_focus: 0,
+            },
+            window,
+            cx,
+            move |choice, window, cx| {
+                let _ = weak.update(cx, |this, cx| match choice {
+                    Some(0) => this.save_all_then_quit(window, cx),
+                    Some(1) => cx.quit(),
+                    _ => {}
+                });
+            },
+        );
+    }
+
+    /// Save every dirty editor, one at a time (a file that changed on disk
+    /// asks about overwriting). Quits only when all of them were saved.
+    fn save_all_then_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editors = self.dirty_editors(cx);
+        self.quit_saving = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let mut problem = None;
+            for editor in editors {
+                let Ok((name, task)) =
+                    editor.update_in(cx, |e, window, cx| (e.display_name(), e.save(window, cx)))
+                else {
+                    continue;
+                };
+                match task.await {
+                    SaveResult::Saved => {}
+                    SaveResult::Declined => {
+                        problem = Some(format!("{name} was not saved"));
+                        break;
+                    }
+                    SaveResult::Failed(e) => {
+                        problem = Some(format!("Couldn't save {name}: {e}"));
+                        break;
+                    }
+                }
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.quit_saving = false;
+                let message = match problem {
+                    Some(p) => Some(format!("{p} — not quitting")),
+                    // Typing while the saves ran is unsaved work again.
+                    None if !this.dirty_editors(cx).is_empty() => {
+                        Some("A file changed while saving — not quitting".to_string())
+                    }
+                    None => None,
+                };
+                match message {
+                    Some(m) => window.push_notification(Notification::error(m), cx),
+                    None => cx.quit(),
+                }
+            });
+        })
+        .detach();
     }
 
     /// Change the terminal font size (memory only) and make every terminal re-measure.
@@ -552,6 +760,7 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &act::NewTerminal, w, cx| this.new_terminal(w, cx)))
             .on_action(cx.listener(|this, _: &act::CloseTab, w, cx| this.close_tab(w, cx)))
+            .on_action(cx.listener(|this, _: &act::Quit, w, cx| this.quit_requested(w, cx)))
             .on_action(
                 cx.listener(|this, _: &act::SplitRight, w, cx| this.split(Placement::Right, w, cx)),
             )

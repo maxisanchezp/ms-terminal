@@ -14,6 +14,7 @@ ms-files = { path = "../ms-files" }
 ms-keymap = { path = "../ms-keymap" }
 ms-theme = { path = "../ms-theme" }
 ms-term-core = { path = "../ms-term-core" }
+notify = "9"
 serde_json = { version = "1", features = ["preserve_order"] }
 smol = "2"
 unicode-width = "0.2"
