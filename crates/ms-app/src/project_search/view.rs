@@ -11,27 +11,32 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{IndentInline, Input, InputEvent, InputState, MoveDown};
+use gpui_kit::component::input::{
+    IndentInline, Input, InputEvent, InputState, MoveDown, OutdentInline,
+};
 use gpui_kit::component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
 use gpui_kit::component::{ActiveTheme as _, IconName, IndexPath, Selectable as _, Sizable as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
-use ms_search::{Hit, SearchQuery, SearchSummary, list_files, search};
+use ms_search::{SearchQuery, list_files, search};
 
+use super::stream::{Batch, MAX_BATCH_HITS, Msg, drain_batch};
 use super::{CaseMode, Grouped, Status, split_for_display, status_text};
 use crate::app_state::AppState;
 use crate::metrics::resolve_mono_family;
 use crate::picker::QueryTracker;
 
 /// Hits are handed to the UI at most this often.
+/// After the first message of a burst, the UI waits this long and applies
+/// everything that arrived meanwhile as one update.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
-/// Batches in flight between the search thread and the UI. A full channel
+/// Messages in flight between the search thread and the UI. A full channel
 /// makes the thread wait, so memory stays bounded.
-const CHANNEL_CAPACITY: usize = 4;
+const CHANNEL_CAPACITY: usize = 256;
 const ROW_HEIGHT: f32 = 22.0;
 const HEADER_HEIGHT: f32 = 26.0;
 
@@ -51,14 +56,6 @@ pub enum ProjectSearchEvent {
     Closed,
 }
 
-enum Msg {
-    Hits(Vec<Hit>),
-    Done {
-        summary: SearchSummary,
-        files_truncated: bool,
-    },
-}
-
 /// List and search `root` on a new thread. The thread stops when `cancel` is
 /// set or the receiver is dropped.
 fn spawn_search(
@@ -73,28 +70,11 @@ fn spawn_search(
         if cancel.load(Ordering::Relaxed) {
             return;
         }
-        let mut batch = Vec::new();
-        let mut last_flush = Instant::now();
-        let mut receiver_gone = false;
+        // Hits go out as they are found; the UI coalesces them on a timer.
         let summary = search(&root, &listing.files, &query, &cancel, |hit| {
-            batch.push(hit);
-            if last_flush.elapsed() >= FLUSH_INTERVAL {
-                last_flush = Instant::now();
-                if tx
-                    .send_blocking(Msg::Hits(std::mem::take(&mut batch)))
-                    .is_err()
-                {
-                    receiver_gone = true;
-                    return false;
-                }
-            }
-            true
+            tx.send_blocking(Msg::Hit(hit)).is_ok()
         });
-        if receiver_gone || cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        // The last batch always goes out, and the summary after it.
-        if !batch.is_empty() && tx.send_blocking(Msg::Hits(batch)).is_err() {
+        if cancel.load(Ordering::Relaxed) {
             return;
         }
         let _ = tx.send_blocking(Msg::Done {
@@ -335,7 +315,11 @@ impl ProjectSearchView {
     /// Move to the results, selecting the first hit if none is selected.
     fn focus_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.list.update(cx, |list, cx| {
-            if list.selected_index().is_none() && list.delegate().grouped.hit(0, 0).is_some() {
+            // Nothing to move to: stay in the query.
+            if list.delegate().grouped.hit(0, 0).is_none() {
+                return;
+            }
+            if list.selected_index().is_none() {
                 list.set_selected_index(Some(IndexPath::default()), window, cx);
             }
             list.focus(window, cx);
@@ -369,9 +353,18 @@ impl ProjectSearchView {
         };
         let rx = spawn_search(self.root.clone(), query, self.cancel.clone());
         self.task = cx.spawn(async move |this, cx| {
-            while let Ok(msg) = rx.recv().await {
+            loop {
+                let Ok(first) = rx.recv().await else {
+                    // The thread ended without a summary (it panicked).
+                    let _ = this.update(cx, |this, cx| this.stopped(generation, cx));
+                    break;
+                };
+                if matches!(first, Msg::Hit(_)) {
+                    cx.background_executor().timer(FLUSH_INTERVAL).await;
+                }
+                let batch = drain_batch(first, &rx, MAX_BATCH_HITS);
                 let alive = this
-                    .update(cx, |this, cx| this.receive(generation, msg, cx))
+                    .update(cx, |this, cx| this.receive(generation, batch, cx))
                     .unwrap_or(false);
                 if !alive {
                     break;
@@ -381,20 +374,27 @@ impl ProjectSearchView {
         cx.notify();
     }
 
-    /// Take one message of run `generation`. False if that run is over.
-    fn receive(&mut self, generation: u64, msg: Msg, cx: &mut Context<Self>) -> bool {
+    /// The search of run `generation` ended without a summary.
+    fn stopped(&mut self, generation: u64, cx: &mut Context<Self>) {
+        if self.generation.accept(generation) {
+            self.status = Status::Failed("Search stopped unexpectedly".to_string());
+            cx.notify();
+        }
+    }
+
+    /// Apply one batch of run `generation`. False if the run is over.
+    fn receive(&mut self, generation: u64, batch: Batch, cx: &mut Context<Self>) -> bool {
         if !self.generation.accept(generation) {
             return false;
         }
-        match msg {
-            Msg::Hits(batch) => self.list.update(cx, |list, cx| {
-                list.delegate_mut().grouped.extend(batch);
+        if !batch.hits.is_empty() {
+            self.list.update(cx, |list, cx| {
+                list.delegate_mut().grouped.extend(batch.hits);
                 cx.notify();
-            }),
-            Msg::Done {
-                summary,
-                files_truncated,
-            } => {
+            });
+        }
+        let finished = match batch.done {
+            Some((summary, files_truncated)) => {
                 let files = self.list.read(cx).delegate().grouped.groups().len();
                 self.status = match summary.error {
                     Some(message) => Status::Failed(message),
@@ -404,10 +404,16 @@ impl ProjectSearchView {
                         truncated: summary.truncated || files_truncated,
                     },
                 };
+                true
             }
-        }
+            None if batch.closed => {
+                self.status = Status::Failed("Search stopped unexpectedly".to_string());
+                true
+            }
+            None => false,
+        };
         cx.notify();
-        true
+        !finished
     }
 
     /// A toggle changed: show the results of the same text under the new mode.
@@ -572,6 +578,13 @@ impl Render for ProjectSearchView {
             .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
                 if this.query.focus_handle(cx).is_focused(window) {
                     this.focus_results(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            // Shift+Tab reaches the toggle buttons, which follow the query.
+            .capture_action(cx.listener(|this, _: &OutdentInline, window, cx| {
+                if this.query.focus_handle(cx).is_focused(window) {
+                    window.focus_next(cx);
                     cx.stop_propagation();
                 }
             }))
