@@ -187,3 +187,41 @@ fn wait_until_within(d: Duration, mut cond: impl FnMut() -> bool) -> bool {
     }
     false
 }
+
+fn pid_is_gone(pid: i32) -> bool {
+    // SAFETY: signal 0 only probes for existence.
+    let r = unsafe { libc::kill(pid, 0) };
+    r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[test]
+fn drop_returns_quickly_even_if_shell_ignores_hup() {
+    let h = TerminalHandle::spawn(sh("trap '' HUP; echo $$; sleep 30"), || {}).unwrap();
+    assert!(wait_until(|| rows(&h)[0].trim().parse::<i32>().is_ok()));
+    let pid: i32 = rows(&h)[0].trim().parse().unwrap();
+    let started = Instant::now();
+    drop(h);
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_millis(100),
+        "drop blocked for {took:?}"
+    );
+    // The detached reaper still escalates (SIGHUP, 500 ms, SIGKILL) and reaps:
+    // no process and no zombie is left, so `kill(pid, 0)` reports ESRCH.
+    assert!(
+        wait_until_within(Duration::from_secs(2), || pid_is_gone(pid)),
+        "child {pid} still present 2 s after drop"
+    );
+}
+
+#[test]
+fn spawning_a_missing_shell_is_an_error_not_a_panic() {
+    let opts = SpawnOptions {
+        cwd: None,
+        shell: Some(("/nonexistent/ms-terminal-shell".into(), Vec::new())),
+        cols: 40,
+        rows: 10,
+        scrollback: 100,
+    };
+    assert!(TerminalHandle::spawn(opts, || {}).is_err());
+}

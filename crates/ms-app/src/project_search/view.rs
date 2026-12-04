@@ -27,7 +27,7 @@ use ms_search::{SearchQuery, list_files, search};
 use super::stream::{Batch, MAX_BATCH_HITS, Msg, drain_batch};
 use super::{CaseMode, Grouped, Status, split_for_display, status_text};
 use crate::app_state::AppState;
-use crate::metrics::resolve_mono_family;
+use crate::metrics::cached_mono_family;
 use crate::picker::QueryTracker;
 
 /// After the first message of a burst, the UI waits this long and applies
@@ -502,7 +502,7 @@ impl Render for ProjectSearchView {
             (s.buffer_font_family.clone(), s.buffer_font_size)
         };
         if self.font.as_ref().is_none_or(|(r, _)| *r != requested) {
-            let family = resolve_mono_family(&requested, window);
+            let family = cached_mono_family(&requested, window, cx);
             self.font = Some((requested, family));
         }
         if let Some((_, family)) = &self.font {

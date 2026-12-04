@@ -23,6 +23,7 @@ enum State {
 /// working-directory reports. It never consumes bytes; the emulator still
 /// receives all of them. State persists across `scan` calls.
 pub struct Osc7Scanner {
+    local_host: String,
     state: State,
     buf: Vec<u8>,
     overflow: bool,
@@ -36,7 +37,14 @@ impl Default for Osc7Scanner {
 
 impl Osc7Scanner {
     pub fn new() -> Self {
+        Self::with_local_host(local_hostname())
+    }
+
+    /// A scanner that treats `local_host` as this machine's name: reports from
+    /// any other host are ignored (see [`host_is_local`]).
+    pub fn with_local_host(local_host: String) -> Self {
         Self {
+            local_host,
             state: State::Ground,
             buf: Vec::new(),
             overflow: false,
@@ -117,7 +125,7 @@ impl Osc7Scanner {
     fn finish(&mut self, found: &mut Vec<PathBuf>) {
         self.state = State::Ground;
         if !self.overflow
-            && let Some(path) = parse_payload(&self.buf)
+            && let Some(path) = parse_payload(&self.buf, &self.local_host)
         {
             found.push(path);
         }
@@ -126,9 +134,55 @@ impl Osc7Scanner {
     }
 }
 
-fn parse_payload(payload: &[u8]) -> Option<PathBuf> {
+/// This machine's hostname, or "" if it cannot be read.
+pub fn local_hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is valid for `buf.len()` bytes; the last byte is never
+    // written, so the result is NUL-terminated even if the name was truncated.
+    let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } == 0;
+    if ok {
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        if let Ok(name) = std::str::from_utf8(&buf[..end])
+            && !name.is_empty()
+        {
+            return name.to_string();
+        }
+    }
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Whether an OSC 7 `host` names this machine: empty, `localhost`, or the
+/// local hostname. Compared case-insensitively; the short form (before the
+/// first `.`) of either side may stand for the other (`me` vs `me.lan`).
+/// An IP-literal host is never shortened.
+pub fn host_is_local(host: &str, local_host: &str) -> bool {
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if local_host.is_empty() {
+        return false;
+    }
+    if host.eq_ignore_ascii_case(local_host) {
+        return true;
+    }
+    let looks_like_ip =
+        |h: &str| h.contains(':') || h.chars().all(|c| c.is_ascii_digit() || c == '.');
+    if looks_like_ip(host) || looks_like_ip(local_host) {
+        return false;
+    }
+    let short = |h: &str| h.split('.').next().unwrap_or(h).to_ascii_lowercase();
+    short(host) == short(local_host)
+}
+
+fn parse_payload(payload: &[u8], local_host: &str) -> Option<PathBuf> {
     let rest = payload.strip_prefix(b"file://")?;
     let slash = rest.iter().position(|&c| c == b'/')?;
+    let host = std::str::from_utf8(&rest[..slash]).ok()?;
+    if !host_is_local(host, local_host) {
+        return None;
+    }
     let decoded = percent_decode(&rest[slash..]);
     if decoded.is_empty() {
         return None;
@@ -165,13 +219,13 @@ mod tests {
     use std::path::Path;
 
     fn scan(b: &[u8]) -> Vec<PathBuf> {
-        Osc7Scanner::new().scan(b)
+        Osc7Scanner::with_local_host("h".into()).scan(b)
     }
 
     #[test]
     fn bel_terminated() {
         assert_eq!(
-            scan(b"\x1b]7;file://box/home/me\x07"),
+            scan(b"\x1b]7;file://h/home/me\x07"),
             vec![PathBuf::from("/home/me")]
         );
     }
@@ -204,13 +258,13 @@ mod tests {
     }
     #[test]
     fn split_across_chunks() {
-        let mut s = Osc7Scanner::new();
+        let mut s = Osc7Scanner::with_local_host("h".into());
         assert!(s.scan(b"out\x1b]7;fi").is_empty());
         assert_eq!(s.scan(b"le://h/srv\x07more"), vec![PathBuf::from("/srv")]);
     }
     #[test]
     fn split_inside_st_terminator() {
-        let mut s = Osc7Scanner::new();
+        let mut s = Osc7Scanner::with_local_host("h".into());
         assert!(s.scan(b"\x1b]7;file://h/srv\x1b").is_empty());
         assert_eq!(s.scan(b"\\"), vec![PathBuf::from("/srv")]);
     }
@@ -247,7 +301,7 @@ mod tests {
     }
     #[test]
     fn scanner_recovers_after_oversized_payload() {
-        let mut s = Osc7Scanner::new();
+        let mut s = Osc7Scanner::with_local_host("h".into());
         let mut v = b"\x1b]7;file://h/".to_vec();
         v.extend(std::iter::repeat_n(b'a', 5000));
         v.push(7);
@@ -267,5 +321,58 @@ mod tests {
             scan(b"\x1b]7;file://h/a\x07x\x1b]7;file://h/b\x07"),
             vec![Path::new("/a").to_path_buf(), Path::new("/b").to_path_buf()]
         );
+    }
+
+    #[test]
+    fn remote_host_is_ignored_local_forms_accepted() {
+        let me = || Osc7Scanner::with_local_host("me".into());
+        assert!(
+            me().scan(b"\x1b]7;file://otherhost/x\x07").is_empty(),
+            "remote host"
+        );
+        assert_eq!(
+            me().scan(b"\x1b]7;file:///x\x07"),
+            vec![PathBuf::from("/x")]
+        );
+        assert_eq!(
+            me().scan(b"\x1b]7;file://me/x\x07"),
+            vec![PathBuf::from("/x")]
+        );
+        assert_eq!(
+            me().scan(b"\x1b]7;file://localhost/x\x07"),
+            vec![PathBuf::from("/x")]
+        );
+    }
+    #[test]
+    fn remote_osc7_does_not_poison_later_local_one() {
+        let mut s = Osc7Scanner::with_local_host("me".into());
+        let got = s.scan(b"\x1b]7;file://far/a\x07\x1b]7;file://me/b\x07");
+        assert_eq!(got, vec![PathBuf::from("/b")]);
+    }
+    #[test]
+    fn host_matching_rules() {
+        assert!(host_is_local("", "me"));
+        assert!(host_is_local("LocalHost", "me"));
+        assert!(host_is_local("ME", "me"));
+        assert!(host_is_local("me", "me.example.com"), "short form");
+        assert!(host_is_local("me.example.com", "me"), "fqdn of local short");
+        assert!(host_is_local("Me.Example.COM", "me.example.com"));
+        assert!(!host_is_local("other", "me"));
+        assert!(!host_is_local("mex", "me"));
+        assert!(
+            !host_is_local("10.0.0.1", "10"),
+            "ip literals are not shortened"
+        );
+        assert!(
+            !host_is_local("me", ""),
+            "unknown local name accepts only localhost"
+        );
+        assert!(host_is_local("", ""));
+    }
+    #[test]
+    fn local_hostname_is_readable() {
+        // Whatever the machine is called, it matches itself.
+        let name = local_hostname();
+        assert!(host_is_local(&name, &name));
     }
 }

@@ -1,6 +1,7 @@
 //! Live application state: settings, keymap and themes, each with its last good
 //! value, plus the file helpers behind theme persistence and "open settings".
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -11,6 +12,8 @@ use ms_config::{
 };
 use ms_keymap::{CommandRegistry, Keymap, KeymapError};
 use ms_theme::{ThemeDef, ThemeSet, load_user_theme_files};
+
+use crate::metrics::FamilyCache;
 
 /// The active settings, keymap, themes and theme. Read by the router, the
 /// palette and the terminals; updated by the config reload loop.
@@ -28,6 +31,12 @@ pub struct AppState {
     file_settings: Settings,
     /// Theme per file name from the last good load of each `themes/*.json`.
     theme_files: HashMap<String, ThemeDef>,
+    /// Resolved mono families per requested name; cleared on a settings reload.
+    /// A `RefCell` so the render path can fill it through `&App`.
+    pub family_cache: RefCell<FamilyCache>,
+    /// The unknown theme name already reported, so it is notified once per
+    /// distinct bad name rather than on every reload.
+    reported_theme: Option<String>,
 }
 
 impl Global for AppState {}
@@ -72,6 +81,8 @@ impl AppState {
             startup_font_size: settings.terminal_font_size,
             file_settings: settings.clone(),
             theme_files: HashMap::new(),
+            family_cache: RefCell::default(),
+            reported_theme: None,
             settings: LastGood::new(settings),
             keymap: LastGood::new(Keymap::defaults()),
             themes: ThemeSet::new(Vec::new()),
@@ -81,9 +92,10 @@ impl AppState {
         let Some(dir) = dir else {
             return (state, Vec::new());
         };
-        let mut notes = state.reload_settings(dir).notes;
+        // Themes first, so settings can tell a user theme from an unknown one.
+        let mut notes = state.reload_themes(dir).notes;
+        notes.extend(state.reload_settings(dir).notes);
         notes.extend(state.reload_keymap(dir).notes);
-        notes.extend(state.reload_themes(dir).notes);
         (state, notes)
     }
 
@@ -101,12 +113,15 @@ impl AppState {
             next
         });
         let changed = self.settings.apply(result);
-        let notes = self
+        // The font may have changed on disk or been installed: resolve again.
+        self.family_cache.borrow_mut().clear();
+        let mut notes: Vec<String> = self
             .settings
             .take_error()
             .map(|e| keeping_previous(SETTINGS_FILE, &e, "settings"))
             .into_iter()
             .collect();
+        notes.extend(self.unknown_theme_note());
         if changed {
             let settings = self.settings.get();
             self.theme = self.themes.get_or_default(&settings.theme).clone();
@@ -157,12 +172,30 @@ impl AppState {
             .clone();
         let changed = theme != self.theme;
         self.theme = theme;
-        let notes = if errors.is_empty() {
+        let mut notes = if errors.is_empty() {
             Vec::new()
         } else {
             vec![format!("{} — keeping previous themes", errors.join("; "))]
         };
+        notes.extend(self.unknown_theme_note());
         Reload { changed, notes }
+    }
+
+    /// "Unknown theme '<name>' — using ms-dark" the first time the configured
+    /// theme is not in the set; silent for the same name until it becomes
+    /// valid again. The effective theme already falls back to ms-dark.
+    fn unknown_theme_note(&mut self) -> Option<String> {
+        let name = self.settings.get().theme.clone();
+        if self.themes.names().contains(&name) {
+            self.reported_theme = None;
+            return None;
+        }
+        if self.reported_theme.as_deref() == Some(name.as_str()) {
+            return None;
+        }
+        let note = format!("Unknown theme '{name}' — using ms-dark");
+        self.reported_theme = Some(name);
+        Some(note)
     }
 
     /// Change the theme name in memory (the file is written separately).
@@ -539,7 +572,78 @@ mod tests {
         let mut state = themes_with_user_file(d.path());
         fs::remove_file(d.path().join("themes/good.json")).unwrap();
         let r = state.reload_themes(d.path());
-        assert!(r.notes.is_empty());
+        // Only the unknown-theme note: no file failed to load.
+        assert_eq!(
+            r.notes,
+            vec!["Unknown theme 'my-copy' — using ms-dark".to_string()]
+        );
         assert!(!state.themes.names().contains(&"my-copy".to_string()));
+    }
+
+    const UNKNOWN: &str = "Unknown theme 'nope' — using ms-dark";
+
+    #[test]
+    fn unknown_theme_notifies_once_and_falls_back_to_ms_dark() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("settings.json"), r#"{"theme":"nope"}"#).unwrap();
+        let (mut state, notes) = AppState::load(Some(d.path()));
+        assert_eq!(notes, vec![UNKNOWN.to_string()]);
+        assert_eq!(state.theme.name, "ms-dark");
+        // An unrelated setting changing, or the themes reloading, stays quiet.
+        fs::write(
+            d.path().join("settings.json"),
+            r#"{"theme":"nope","scrollback_lines":5}"#,
+        )
+        .unwrap();
+        let r = state.reload_settings(d.path());
+        assert!(r.changed && r.notes.is_empty(), "{:?}", r.notes);
+        assert!(state.reload_themes(d.path()).notes.is_empty());
+        assert!(state.reload_settings(d.path()).notes.is_empty());
+    }
+
+    #[test]
+    fn each_distinct_bad_theme_name_notifies_and_a_good_one_rearms() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut state, _) = AppState::load(Some(d.path()));
+        let set = |state: &mut AppState, name: &str| {
+            fs::write(
+                d.path().join("settings.json"),
+                format!(r#"{{"theme":"{name}"}}"#),
+            )
+            .unwrap();
+            state.reload_settings(d.path()).notes
+        };
+        assert_eq!(set(&mut state, "nope"), vec![UNKNOWN.to_string()]);
+        assert_eq!(
+            set(&mut state, "other"),
+            vec!["Unknown theme 'other' — using ms-dark".to_string()]
+        );
+        assert!(set(&mut state, "ms-midnight").is_empty());
+        assert_eq!(set(&mut state, "nope"), vec![UNKNOWN.to_string()]);
+    }
+
+    #[test]
+    fn user_theme_named_in_settings_is_not_reported_at_load() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("settings.json"), r#"{"theme":"my-copy"}"#).unwrap();
+        fs::create_dir(d.path().join("themes")).unwrap();
+        fs::write(
+            d.path().join("themes/copy.json"),
+            include_str!("../../ms-theme/themes/ms-dark.json")
+                .replace("\"ms-dark\"", "\"my-copy\""),
+        )
+        .unwrap();
+        let (state, notes) = AppState::load(Some(d.path()));
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(state.theme.name, "my-copy");
+    }
+
+    #[test]
+    fn settings_reload_clears_the_family_cache() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut state, _) = AppState::load(Some(d.path()));
+        state.family_cache.borrow_mut().insert("a", "x".into());
+        state.reload_settings(d.path());
+        assert!(state.family_cache.borrow().get("a").is_none());
     }
 }

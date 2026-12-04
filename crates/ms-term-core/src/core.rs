@@ -499,7 +499,7 @@ mod tests {
     #[test]
     fn core_emits_cwd_event() {
         let mut t = core();
-        t.feed(b"\x1b]7;file://h/var\x07");
+        t.feed(b"\x1b]7;file:///var\x07");
         assert!(
             t.take_events()
                 .iter()
