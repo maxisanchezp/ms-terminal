@@ -28,12 +28,41 @@ pub struct SearchMatch {
     pub line_offset: i32,
 }
 
-/// The current match, in grid coordinates, plus the text it covered when found.
+/// Longest match (in bytes of text) that is re-verified after each feed.
+/// A longer one is dropped on the next grid change instead of being rebuilt
+/// under the reader lock every time.
+pub(crate) const MAX_VERIFY_BYTES: usize = 4096;
+
+/// Cells a match may span and still be verified: the text length bound plus
+/// room for the blanks that trailing-space trimming removes from each row.
+const MAX_VERIFY_CELLS: usize = 4 * MAX_VERIFY_BYTES;
+
+/// Length and hash of the matched text; stands in for the text itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fingerprint {
+    len: usize,
+    hash: u64,
+}
+
+impl Fingerprint {
+    fn of(text: &str) -> Self {
+        use std::hash::{DefaultHasher, Hasher};
+        let mut h = DefaultHasher::new();
+        h.write(text.as_bytes());
+        Self {
+            len: text.len(),
+            hash: h.finish(),
+        }
+    }
+}
+
+/// The current match, in grid coordinates, plus a fingerprint of the text it
+/// covered when found.
 #[derive(Clone, Debug)]
 pub(crate) struct Current {
     start: Point,
     end: Point,
-    text: String,
+    text: Fingerprint,
 }
 
 struct Cached {
@@ -154,7 +183,7 @@ impl TerminalCore {
             return None;
         };
         let (start, end) = (*found.start(), *found.end());
-        let text = term.bounds_to_string(start, end);
+        let text = Fingerprint::of(&term.bounds_to_string(start, end));
         self.search.current = Some(Current { start, end, text });
         self.term.scroll_to_point(start);
 
@@ -216,6 +245,14 @@ impl TerminalCore {
         }
     }
 
+    /// A match too long to rebuild cheaply is treated as gone (never marked
+    /// unverified).
+    fn span_is_verifiable(&self, c: &Current) -> bool {
+        let rows = usize::try_from(c.end.line.0 - c.start.line.0).unwrap_or(usize::MAX);
+        c.text.len <= MAX_VERIFY_BYTES
+            && rows.saturating_add(1).saturating_mul(self.term.columns()) <= MAX_VERIFY_CELLS
+    }
+
     fn match_is_intact(&self, c: &Current) -> bool {
         let top = self.term.topmost_line();
         let bottom = self.term.bottommost_line();
@@ -224,7 +261,8 @@ impl TerminalCore {
         ok(c.start)
             && ok(c.end)
             && c.start <= c.end
-            && self.term.bounds_to_string(c.start, c.end) == c.text
+            && self.span_is_verifiable(c)
+            && Fingerprint::of(&self.term.bounds_to_string(c.start, c.end)) == c.text
     }
 }
 
@@ -498,8 +536,46 @@ mod tests {
     fn empty_matching_regex_terminates() {
         let mut t = core();
         t.feed(b"abc\r\n");
-        let _ = t.search("x*", true, false);
-        let _ = t.search(".*", true, true);
+        // Neither hangs: a pattern that only matches empty finds nothing, and
+        // `.*` finds the (blank-padded) first row.
+        assert!(t.search("x*", true, false).is_none());
+        let m = t.search(".*", true, true).expect("`.*` matches a row");
+        assert_eq!((m.start.row, m.start.col, m.line_offset), (0, 0, 0));
+    }
+
+    #[test]
+    fn multi_line_match_survives_feeds_and_drops_when_overwritten() {
+        let mut t = TerminalCore::new(20, 12, 100);
+        // 45 chars wrap over three rows: one match spanning several lines.
+        t.feed("x".repeat(45).as_bytes());
+        t.feed(b"\r\n");
+        t.search(&"x".repeat(45), false, false)
+            .expect("wrapped match");
+        assert_eq!(marked(&t).len(), 45);
+        t.feed(b"a\r\nb\r\n");
+        assert_eq!(marked(&t), "x".repeat(45), "shifted with the scroll");
+        // Overwrite the first cell of the match's first row.
+        let first = t.search(&"x".repeat(45), false, false);
+        assert!(first.is_some());
+        t.feed(b"\x1b[H");
+        t.feed(b"Z");
+        assert_eq!(marked(&t), "", "changed text drops the highlight");
+    }
+
+    #[test]
+    fn match_over_the_verify_bound_is_not_verifiable() {
+        // The regex engine cannot find literals this long, so build the
+        // `Current` directly: the bound is on what reconcile re-checks.
+        let t = TerminalCore::new(200, 40, 1000);
+        let cur = |len: usize, end_line: i32| Current {
+            start: Point::new(Line(0), Column(0)),
+            end: Point::new(Line(end_line), Column(5)),
+            text: Fingerprint { len, hash: 0 },
+        };
+        assert!(t.span_is_verifiable(&cur(MAX_VERIFY_BYTES, 3)));
+        assert!(!t.span_is_verifiable(&cur(MAX_VERIFY_BYTES + 1, 3)));
+        // 200 cols x 100 rows exceeds the cell bound even for short text.
+        assert!(!t.span_is_verifiable(&cur(10, 100)));
     }
 
     /// Worst-case timing with 10k lines of scrollback and no match.
