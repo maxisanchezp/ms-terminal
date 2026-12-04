@@ -254,7 +254,7 @@ impl FilePicker {
         cx: &mut Context<Self>,
     ) -> Self {
         let prev_was_terminal =
-            crate::input_router::TerminalRegistry::focused(window, cx).is_some();
+            crate::input_router::TerminalRegistry::focused_within(window, cx).is_some();
         let cached = init.cached.is_some();
         let list = cx.new(|cx| ListState::new(Rows::new(init.cached), window, cx).searchable(true));
         let _events =

@@ -62,6 +62,12 @@ pub fn render(banner: &Banner, cx: &mut Context<EditorView>) -> AnyElement {
     }
 }
 
+/// Whether closing or quitting would lose work: unsaved edits, or a buffer
+/// whose file was deleted on disk (the buffer is then the only copy).
+pub fn is_unsaved_work(dirty: bool, banner: Option<&Banner>) -> bool {
+    dirty || banner == Some(&Banner::Deleted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,5 +85,29 @@ mod tests {
         };
         assert_eq!(changed.message(), "File changed on disk");
         assert_eq!(Banner::Deleted.message(), "File deleted on disk");
+    }
+
+    #[test]
+    fn dirty_buffer_is_unsaved_work() {
+        assert!(is_unsaved_work(true, None));
+    }
+
+    #[test]
+    fn clean_buffer_with_deleted_file_is_unsaved_work() {
+        assert!(is_unsaved_work(false, Some(&Banner::Deleted)));
+    }
+
+    #[test]
+    fn clean_buffer_is_not_unsaved_work() {
+        assert!(!is_unsaved_work(false, None));
+        let changed = Banner::Changed {
+            state: DiskState {
+                mtime: None,
+                len: 0,
+            },
+            hash: None,
+        };
+        // Clean + changed on disk cannot normally show; the disk has the copy.
+        assert!(!is_unsaved_work(false, Some(&changed)));
     }
 }

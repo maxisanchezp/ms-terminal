@@ -28,13 +28,13 @@ use crate::actions::workspace as act;
 use crate::app_state::{AppState, ensure_config_file};
 use crate::editor::prompt::{self, Kind, Prompt};
 use crate::editor::{EditorView, EditorViewEvent, SaveResult};
-use crate::input_router::TerminalRegistry;
 use crate::palette::{self, Mode};
 use crate::picker::{self, PickerInit};
 use crate::project_search::{ProjectSearchEvent, ProjectSearchView};
 use crate::terminal::{TerminalView, TerminalViewEvent};
 use crate::workspace_model::{
-    Dir, PaneRect, QuitDecision, neighbour, next_index, quit_decision, unsaved_lines, zoomed,
+    Dir, PaneRect, QuitDecision, TabKind, neighbour, next_index, quit_decision,
+    should_quit_when_closed, unsaved_lines, zoomed,
 };
 
 /// What a dock tab holds: a terminal or an editor.
@@ -86,6 +86,14 @@ impl Item {
             Item::Terminal(v) => v.read(cx).painted_bounds(),
             Item::Editor(v) => v.read(cx).painted_bounds(),
             Item::Search(v) => v.read(cx).painted_bounds(),
+        }
+    }
+
+    fn kind(&self) -> TabKind {
+        match self {
+            Item::Terminal(_) => TabKind::Terminal,
+            Item::Editor(_) => TabKind::Editor,
+            Item::Search(_) => TabKind::Search,
         }
     }
 
@@ -309,13 +317,12 @@ impl Workspace {
 
     /// The tab that has keyboard focus.
     fn focused(&self, window: &Window, cx: &mut Context<Self>) -> Option<Item> {
-        if let Some(term) = TerminalRegistry::focused(window, cx) {
-            return Some(Item::Terminal(term));
-        }
+        // Focus anywhere inside the tab counts, so a terminal's search bar
+        // (which holds focus instead of the grid) still finds its tab.
         self.tabs
             .iter()
             .map(|t| &t.item)
-            .find(|i| !matches!(i, Item::Terminal(_)) && i.has_focus(window, cx))
+            .find(|i| i.has_focus(window, cx))
             .cloned()
     }
 
@@ -623,9 +630,11 @@ impl Workspace {
         if let Item::Search(v) = &tab.item {
             v.update(cx, |v, _| v.cancel());
         }
-        if self.tabs.is_empty() {
-            // No editor is left, so nothing can be unsaved; the quit still
-            // takes the one path every quit takes.
+        let kinds: Vec<TabKind> = self.tabs.iter().map(|t| t.item.kind()).collect();
+        if should_quit_when_closed(&kinds) {
+            // No terminal or editor is left (a search tab alone is no reason
+            // to stay), so nothing can be unsaved; the quit still takes the
+            // one path every quit takes.
             self.quit_requested(window, cx);
             return;
         }
@@ -664,7 +673,7 @@ impl Workspace {
             self.close_item(item, window, cx);
             return;
         };
-        if !editor.read(cx).is_dirty(cx) {
+        if !editor.read(cx).has_unsaved_work(cx) {
             self.close_item(item, window, cx);
             return;
         }
@@ -709,7 +718,7 @@ impl Workspace {
             let _ = this.update_in(cx, |this, window, cx| match result {
                 SaveResult::Saved => {
                     // Typing while the save ran is unsaved work again.
-                    if !editor.read(cx).is_dirty(cx) {
+                    if !editor.read(cx).has_unsaved_work(cx) {
                         this.close_item(&Item::Editor(editor.clone()), window, cx);
                     }
                 }
@@ -730,7 +739,7 @@ impl Workspace {
         self.tabs
             .iter()
             .filter_map(|t| match &t.item {
-                Item::Editor(e) if e.read(cx).is_dirty(cx) => Some(e.clone()),
+                Item::Editor(e) if e.read(cx).has_unsaved_work(cx) => Some(e.clone()),
                 _ => None,
             })
             .collect()
@@ -880,6 +889,7 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak = cx.weak_entity();
         div()
             .key_context("Workspace")
             .size_full()
@@ -945,7 +955,15 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &act::OpenKeymap, w, cx| {
                 this.open_config_file(KEYMAP_FILE, "[]", w, cx)
             }))
-            .child(TitleBar::new().child("ms-terminal"))
+            .child(
+                // The kit's own close button removes the window without
+                // asking `on_window_should_close`; send it down the quit path.
+                TitleBar::new()
+                    .on_close_window(move |_, window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.quit_requested(window, cx));
+                    })
+                    .child("ms-terminal"),
+            )
             .child(div().flex_1().min_h_0().child(self.dock.clone()))
     }
 }

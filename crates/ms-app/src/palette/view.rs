@@ -77,7 +77,7 @@ pub fn close(window: &mut Window, cx: &mut App) {
 /// Open the palette as a dialog. Call before the dialog takes focus: the
 /// focused element decides the context stack used to look up shortcuts.
 pub fn open(mode: Mode, window: &mut Window, cx: &mut App) {
-    let in_terminal = TerminalRegistry::focused(window, cx).is_some();
+    let in_terminal = TerminalRegistry::focused_within(window, cx).is_some();
     let prev_focus = window.focused(cx);
     let state = cx.new(|cx| CommandState::new(window, cx));
     let model = CommandPalette::new(mode, in_terminal, prev_focus, state.clone(), cx);

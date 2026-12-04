@@ -222,6 +222,12 @@ impl EditorView {
         }
     }
 
+    /// Dirty, or the file was deleted on disk: closing would lose the only
+    /// copy. The close and quit prompts ask on this.
+    pub fn has_unsaved_work(&self, cx: &App) -> bool {
+        super::banner::is_unsaved_work(self.is_dirty(cx), self.banner.as_ref())
+    }
+
     /// True while the tab shows a read-only message in place of the file.
     pub fn is_notice(&self) -> bool {
         matches!(self.body, Body::Notice(_))
