@@ -111,7 +111,7 @@ Launch: `cd "$T" && ~/Personal/Projects/Codebases/ms-terminal-worktrees/plan-3-e
 
 - [ ] In a terminal run `seq 1 5000`, press Ctrl+Alt+F, type `4242`, press Enter. Expect: view jumps to the line and highlights it (accent colour, readable).
 - [ ] Press Enter again, then Shift+Enter. Expect: Enter goes to the older match, Shift+Enter to the newer match.
-- [ ] Type a term and wait without pressing Enter. Expect: no search runs (Enter only). Search `zzzzqq` + Enter: status "No matches". With the pattern `(` + Enter: status "Invalid pattern" (if `(` is accepted as a literal, note it).
+- [ ] Type a term and wait without pressing Enter. Expect: no search runs (Enter only). Search `zzzzqq` + Enter: status "No matches". Toggle `.*` on, search `(` + Enter: status "Invalid pattern". With `.*` off, `(` is searched literally.
 - [ ] Press Escape. Expect: returns to the bottom and refocuses the terminal.
 - [ ] Type, Ctrl+C, arrows, paste in the bar. Expect: none reach the shell; the terminal cursor shows unfocused while the bar has focus.
 - [ ] Press Ctrl+Alt+F again with the bar open. Expect: input text is selected.
