@@ -28,7 +28,7 @@ use super::sync::{SaveResult, SaveState};
 use super::watch::WatchHandle;
 use crate::actions::editor as actions;
 use crate::app_state::AppState;
-use crate::metrics::resolve_mono_family;
+use crate::metrics::cached_mono_family;
 
 /// Quiet time after the last edit before the dirty flag is recomputed.
 const DIRTY_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -532,7 +532,7 @@ impl Render for EditorView {
                     let s = cx.global::<AppState>().settings.get();
                     (s.buffer_font_family.clone(), s.buffer_font_size)
                 };
-                let family = resolve_mono_family(&family, window);
+                let family = cached_mono_family(&family, window, cx);
                 let state = state.clone();
                 let banner = self.banner.clone().map(|b| banner::render(&b, cx));
                 root.flex().flex_col().children(banner).child(

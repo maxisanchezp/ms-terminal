@@ -243,38 +243,72 @@ impl TerminalHandle {
 }
 
 impl Drop for TerminalHandle {
+    /// Returns immediately: the shutdown (SIGHUP, up to 500 ms grace, SIGKILL,
+    /// join) runs on a detached "pty-reaper" thread, so closing a tab never
+    /// blocks the UI even if the shell ignores SIGHUP.
+    ///
+    /// The reaper is not joined. If the process exits while reapers are still
+    /// running they are abandoned; that is fine because closing the PTY master
+    /// (dropped with the handle's `Pty`) already sends SIGHUP to the child's
+    /// session, and the OS reaps whatever is left once we are gone.
     fn drop(&mut self) {
         // Closing the channel ends the writer thread.
         self.tx.take();
-        if let Some(waiter) = self.waiter.take() {
-            if !self.reaped.load(Ordering::SeqCst) {
-                // SAFETY: plain signal send; the child is not yet reaped so the pid is ours.
-                unsafe {
-                    libc::kill(self.pid, libc::SIGHUP);
-                }
-                if !wait_finished(&waiter, Duration::from_millis(500)) {
-                    // Re-check: never signal a pid that was reaped in the meantime.
-                    if !self.reaped.load(Ordering::SeqCst) {
-                        // SAFETY: SIGKILL cannot be caught; the waiter then reaps.
-                        unsafe {
-                            libc::kill(self.pid, libc::SIGKILL);
-                        }
+        let waiter = self.waiter.take();
+        let reader = self.reader.take();
+        let writer = self.writer.take();
+        let reaped = self.reaped.clone();
+        let pid = self.pid;
+        let spawned = std::thread::Builder::new()
+            .name("pty-reaper".into())
+            .spawn(move || reap(pid, &reaped, waiter, reader, writer));
+        if spawned.is_err() && !self.reaped.load(Ordering::SeqCst) {
+            // No thread to wait on: go straight to SIGKILL; the waiter thread
+            // (detached with its handle dropped) still reaps the child.
+            // SAFETY: plain signal send; the child is not yet reaped so the pid is ours.
+            unsafe {
+                libc::kill(self.pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// SIGHUP, then SIGKILL after 500 ms, then join the helper threads.
+fn reap(
+    pid: libc::pid_t,
+    reaped: &AtomicBool,
+    waiter: Option<JoinHandle<()>>,
+    reader: Option<JoinHandle<()>>,
+    writer: Option<JoinHandle<()>>,
+) {
+    if let Some(waiter) = waiter {
+        if !reaped.load(Ordering::SeqCst) {
+            // SAFETY: plain signal send; the child is not yet reaped so the pid is ours.
+            unsafe {
+                libc::kill(pid, libc::SIGHUP);
+            }
+            if !wait_finished(&waiter, Duration::from_millis(500)) {
+                // Re-check: never signal a pid that was reaped in the meantime.
+                if !reaped.load(Ordering::SeqCst) {
+                    // SAFETY: SIGKILL cannot be caught; the waiter then reaps.
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
                     }
                 }
             }
-            let _ = waiter.join();
         }
-        if let Some(reader) = self.reader.take() {
-            // A background process may still hold the slave open; don't block on it.
-            if wait_finished(&reader, Duration::from_millis(500)) {
-                let _ = reader.join();
-            }
+        let _ = waiter.join();
+    }
+    if let Some(reader) = reader {
+        // A background process may still hold the slave open; don't block on it.
+        if wait_finished(&reader, Duration::from_millis(500)) {
+            let _ = reader.join();
         }
-        if let Some(writer) = self.writer.take() {
-            // The reader holds a sender clone, so a detached reader keeps the writer alive too.
-            if wait_finished(&writer, Duration::from_millis(500)) {
-                let _ = writer.join();
-            }
+    }
+    if let Some(writer) = writer {
+        // The reader holds a sender clone, so a detached reader keeps the writer alive too.
+        if wait_finished(&writer, Duration::from_millis(500)) {
+            let _ = writer.join();
         }
     }
 }

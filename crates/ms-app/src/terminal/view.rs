@@ -22,7 +22,7 @@ use super::search::{SearchBar, SearchStatus, status_after};
 use crate::actions::terminal as term_actions;
 use crate::app_state::AppState;
 use crate::input_router::TerminalRegistry;
-use crate::metrics::{CellMetrics, measure_cell, resolve_mono_family};
+use crate::metrics::{CellMetrics, cached_mono_family, measure_resolved};
 
 /// Minimum gap between repaints caused by PTY output.
 const COALESCE: Duration = Duration::from_millis(4);
@@ -51,8 +51,20 @@ enum Drag {
     Select,
 }
 
+/// Whether the shell started. A tab whose spawn failed has no PTY: it shows
+/// the error and every terminal-only action on it is a no-op.
+enum Session {
+    Running(Arc<TerminalHandle>),
+    Failed(SharedString),
+}
+
+/// The in-tab message for a failed spawn.
+fn spawn_failure_message(error: &std::io::Error) -> String {
+    format!("Couldn't start a shell: {error}")
+}
+
 pub struct TerminalView {
-    handle: Arc<TerminalHandle>,
+    session: Session,
     focus: FocusHandle,
     title: Option<SharedString>,
     exited: bool,
@@ -104,13 +116,18 @@ impl TerminalView {
             rows: 24,
             scrollback,
         };
-        let handle = TerminalHandle::spawn(opts(None), wake.clone())
-            .or_else(|e| {
-                eprintln!("ms-terminal: default shell failed ({e}); trying /bin/sh");
-                TerminalHandle::spawn(opts(Some(("/bin/sh".into(), Vec::new()))), wake)
-            })
-            .expect("spawn a shell");
+        let session = match TerminalHandle::spawn(opts(None), wake.clone()).or_else(|e| {
+            eprintln!("ms-terminal: default shell failed ({e}); trying /bin/sh");
+            TerminalHandle::spawn(opts(Some(("/bin/sh".into(), Vec::new()))), wake)
+        }) {
+            Ok(handle) => Session::Running(Arc::new(handle)),
+            Err(e) => {
+                eprintln!("ms-terminal: {}", spawn_failure_message(&e));
+                Session::Failed(spawn_failure_message(&e).into())
+            }
+        };
 
+        // A failed session never wakes up: the task just ends.
         let wakeups = cx.spawn_in(window, async move |this, cx| {
             while rx.recv().await.is_ok() {
                 // Let a burst of output settle into one repaint.
@@ -142,7 +159,7 @@ impl TerminalView {
         ];
 
         Self {
-            handle: Arc::new(handle),
+            session,
             focus,
             title: None,
             exited: false,
@@ -162,8 +179,27 @@ impl TerminalView {
         }
     }
 
-    pub fn handle(&self) -> &TerminalHandle {
-        &self.handle
+    /// The PTY handle; `None` when the shell failed to start.
+    pub fn handle(&self) -> Option<&TerminalHandle> {
+        match &self.session {
+            Session::Running(h) => Some(h),
+            Session::Failed(_) => None,
+        }
+    }
+
+    /// A shared handle for work that outlives a borrow of `self`.
+    fn running(&self) -> Option<Arc<TerminalHandle>> {
+        match &self.session {
+            Session::Running(h) => Some(h.clone()),
+            Session::Failed(_) => None,
+        }
+    }
+
+    /// Escape during IME composition: drop the preedit.
+    pub fn clear_preedit(&mut self, cx: &mut Context<Self>) {
+        if self.preedit.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub fn is_focused(&self, window: &Window) -> bool {
@@ -202,7 +238,10 @@ impl TerminalView {
 
     /// Handle every queued core event (title, clipboard, child exit, ...).
     fn drain_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for event in self.handle.poll_events() {
+        let Some(handle) = self.running() else {
+            return;
+        };
+        for event in handle.poll_events() {
             match event {
                 TermEvent::Title(t) => self.set_title(Some(t.into()), window, cx),
                 TermEvent::ResetTitle => self.set_title(None, window, cx),
@@ -236,7 +275,10 @@ impl TerminalView {
 
     /// Arm a timer for the pending synchronized-output deadline, replacing any older one.
     fn schedule_sync_flush(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(deadline) = self.handle.with_core(|c| c.sync_deadline()) else {
+        let Some(handle) = self.running() else {
+            return;
+        };
+        let Some(deadline) = handle.with_core(|c| c.sync_deadline()) else {
             self.sync_timer = None;
             return;
         };
@@ -244,7 +286,10 @@ impl TerminalView {
         self.sync_timer = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(wait).await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.handle.flush_sync_if_due(Instant::now()) {
+                if this
+                    .handle()
+                    .is_some_and(|h| h.flush_sync_if_due(Instant::now()))
+                {
                     // Events flushed output produced (title, clipboard, exit)
                     // must not wait for the next PTY wakeup.
                     this.drain_events(window, cx);
@@ -256,29 +301,42 @@ impl TerminalView {
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = self.handle.with_core(|c| c.selection_text()) {
+        let text = self
+            .handle()
+            .and_then(|h| h.with_core(|c| c.selection_text()));
+        if let Some(text) = text {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
+        if self.handle().is_none() {
+            return;
+        }
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.paste_text(&text);
         }
     }
 
     fn paste_text(&mut self, text: &str) {
-        let mode = self.handle.with_core(|c| c.mode());
-        self.handle.write(encode_paste(text, mode));
+        if let Some(handle) = self.handle() {
+            let mode = handle.with_core(|c| c.mode());
+            handle.write(encode_paste(text, mode));
+        }
     }
 
     fn clear_scrollback(&mut self, cx: &mut Context<Self>) {
-        self.handle.with_core(|c| c.clear_scrollback());
-        cx.notify();
+        if let Some(handle) = self.handle() {
+            handle.with_core(|c| c.clear_scrollback());
+            cx.notify();
+        }
     }
 
     /// Open the search bar, or focus it with its text selected if already open.
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.handle().is_none() {
+            return;
+        }
         if self.search.is_none() {
             self.search = Some(SearchBar::new(window, cx));
         }
@@ -292,21 +350,26 @@ impl TerminalView {
     /// terminal the keyboard back.
     pub(super) fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search = None;
-        self.handle.with_core(|c| {
-            c.clear_search();
-            c.scroll_to_bottom();
-        });
+        if let Some(handle) = self.handle() {
+            handle.with_core(|c| {
+                c.clear_search();
+                c.scroll_to_bottom();
+            });
+        }
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
     /// Search for the bar's query: `forward` is toward newer output.
     pub(super) fn run_search(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(handle) = self.running() else {
+            return;
+        };
         let Some(bar) = self.search.as_mut() else {
             return;
         };
         let query = bar.input.read(cx).value().to_string();
-        let found = self.handle.search(&query, bar.regex, forward).is_some();
+        let found = handle.search(&query, bar.regex, forward).is_some();
         let valid = found || !bar.regex || query.is_empty() || pattern_is_valid(&query, true);
         bar.status = status_after(found, query.is_empty(), valid);
         cx.notify();
@@ -359,14 +422,15 @@ impl TerminalView {
         family: &str,
         size: f32,
         window: &Window,
+        cx: &App,
     ) -> (SharedString, CellMetrics) {
         let stale = self
             .font_cache
             .as_ref()
             .is_none_or(|c| c.requested.0 != family || c.requested.1 != size);
         if stale {
-            let resolved = resolve_mono_family(family, window);
-            let cell = measure_cell(&resolved, size, window);
+            let resolved = cached_mono_family(family, window, cx);
+            let cell = measure_resolved(&resolved, size, window);
             self.font_cache = Some(FontCache {
                 requested: (family.to_string(), size),
                 family: resolved,
@@ -409,22 +473,28 @@ impl TerminalView {
             alt: modifiers.alt,
             ctrl: modifiers.control,
         };
-        let mode = self.handle.with_core(|c| c.mode());
+        let Some(handle) = self.handle() else {
+            return;
+        };
+        let mode = handle.with_core(|c| c.mode());
         if let Some(bytes) = encode_mouse(&ev, mode) {
-            self.handle.write(bytes);
+            handle.write(bytes);
         }
     }
 
     /// True when the program owns the mouse: it asked for reports and Shift
     /// (the usual override) is not held.
     fn program_owns_mouse(&self, modifiers: &Modifiers) -> bool {
-        let mode = self.handle.with_core(|c| c.mode());
+        let Some(handle) = self.handle() else {
+            return false;
+        };
+        let mode = handle.with_core(|c| c.mode());
         mouse_reporting_active(mode) && !modifiers.shift
     }
 
     fn hyperlink_at(&self, at: GridPoint, cx: &App) -> Option<String> {
         let palette = cx.global::<AppState>().theme.terminal.clone();
-        let snapshot = self.handle.with_core(|c| c.snapshot(&palette));
+        let snapshot = self.handle()?.with_core(|c| c.snapshot(&palette));
         snapshot
             .cells
             .get(usize::from(at.row))?
@@ -441,6 +511,9 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus, cx);
+        let Some(handle) = self.running() else {
+            return;
+        };
         let Some(at) = self.cell_at(e.position, bounds) else {
             return;
         };
@@ -456,7 +529,7 @@ impl TerminalView {
                     self.last_report_cell = Some(at);
                 } else {
                     let kind = selection_kind(e.click_count);
-                    self.handle.with_core(|c| match kind {
+                    handle.with_core(|c| match kind {
                         // A single click clears; the selection starts on drag.
                         SelectionKind::Simple => c.clear_selection(),
                         _ => c.start_selection(at, kind),
@@ -489,6 +562,9 @@ impl TerminalView {
         let Some(drag) = self.drag else {
             return;
         };
+        let Some(handle) = self.running() else {
+            return;
+        };
         if e.pressed_button.is_none() {
             // The release happened outside the window and was never seen.
             self.drag = None;
@@ -506,7 +582,7 @@ impl TerminalView {
             }
             Drag::Pending { origin } => {
                 if at != origin {
-                    self.handle.with_core(|c| {
+                    handle.with_core(|c| {
                         c.start_selection(origin, SelectionKind::Simple);
                         c.update_selection(at);
                     });
@@ -515,7 +591,7 @@ impl TerminalView {
                 }
             }
             Drag::Select => {
-                self.handle.with_core(|c| c.update_selection(at));
+                handle.with_core(|c| c.update_selection(at));
                 cx.notify();
             }
         }
@@ -527,6 +603,9 @@ impl TerminalView {
         bounds: Bounds<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        let Some(handle) = self.running() else {
+            return;
+        };
         match (self.drag, e.button) {
             (Some(Drag::Report(button)), MouseButton::Left | MouseButton::Middle) => {
                 let wanted = match e.button {
@@ -542,7 +621,7 @@ impl TerminalView {
             }
             (Some(Drag::Select), MouseButton::Left) => {
                 self.drag = None;
-                if let Some(text) = self.handle.with_core(|c| c.selection_text()) {
+                if let Some(text) = handle.with_core(|c| c.selection_text()) {
                     cx.write_to_primary(ClipboardItem::new_string(text));
                 }
             }
@@ -557,7 +636,8 @@ impl TerminalView {
         bounds: Bounds<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let Some(cell) = self.font_cache.as_ref().map(|c| c.cell) else {
+        let (Some(cell), Some(handle)) = (self.font_cache.as_ref().map(|c| c.cell), self.running())
+        else {
             return;
         };
         // Positive is up. GPUI already delivers 3 lines per wheel notch.
@@ -569,7 +649,7 @@ impl TerminalView {
         if lines == 0 {
             return;
         }
-        let mode = self.handle.with_core(|c| c.mode());
+        let mode = handle.with_core(|c| c.mode());
         if self.program_owns_mouse(&e.modifiers) {
             if let Some(at) = self.cell_at(e.position, bounds) {
                 let button = if lines > 0 {
@@ -582,9 +662,9 @@ impl TerminalView {
                 }
             }
         } else if let Some(bytes) = wheel_to_keys(lines, mode) {
-            self.handle.write(bytes);
+            handle.write(bytes);
         } else {
-            self.handle.with_core(|c| c.scroll_display(lines));
+            handle.with_core(|c| c.scroll_display(lines));
             cx.notify();
         }
     }
@@ -642,11 +722,18 @@ impl Render for TerminalView {
                 config.settings.get().terminal_font_size,
             )
         };
-        let (family, cell) = self.font_for(&family, size, window);
         let background: Hsla = rgb((u32::from(palette.background.r) << 16)
             | (u32::from(palette.background.g) << 8)
             | u32::from(palette.background.b))
         .into();
+        let Some(handle) = self.running() else {
+            let fg: Hsla = rgb((u32::from(palette.foreground.r) << 16)
+                | (u32::from(palette.foreground.g) << 8)
+                | u32::from(palette.foreground.b))
+            .into();
+            return self.render_failure(background, fg).into_any_element();
+        };
+        let (family, cell) = self.font_for(&family, size, window, cx);
         let search_colors = SearchColors {
             bg: accent,
             fg: readable_on(accent, palette.foreground, palette.background),
@@ -670,7 +757,7 @@ impl Render for TerminalView {
             .size_full()
             .bg(background)
             .child(TerminalElement {
-                handle: self.handle.clone(),
+                handle,
                 palette,
                 selection,
                 search: search_colors,
@@ -686,6 +773,32 @@ impl Render for TerminalView {
                 painted_bounds: self.painted_bounds.clone(),
             })
             .children(search_bar)
+            .into_any_element()
+    }
+}
+
+impl TerminalView {
+    /// The tab for a shell that never started: the error, centred, and
+    /// nothing else. It keeps the `Terminal` context and focus so it behaves
+    /// like any tab (switching, closing); the terminal actions have no
+    /// handler here and do nothing.
+    fn render_failure(&self, background: Hsla, fg: Hsla) -> impl IntoElement {
+        let message = match &self.session {
+            Session::Failed(message) => message.clone(),
+            Session::Running(_) => SharedString::default(),
+        };
+        div()
+            .id("terminal")
+            .key_context("Terminal")
+            .track_focus(&self.focus)
+            .size_full()
+            .bg(background)
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .text_color(fg)
+            .child(message)
     }
 }
 
@@ -740,8 +853,10 @@ impl EntityInputHandler for TerminalView {
         if self.preedit.take().is_some() {
             cx.notify();
         }
-        if !text.is_empty() {
-            self.handle.write(text.as_bytes().to_vec());
+        if !text.is_empty()
+            && let Some(handle) = self.handle()
+        {
+            handle.write(text.as_bytes().to_vec());
         }
     }
 

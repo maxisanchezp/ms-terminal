@@ -1,6 +1,8 @@
 //! Terminal cell metrics and grid sizing.
 
-use gpui_kit::{Pixels, SharedString, Size, Window, font, px};
+use gpui_kit::{App, Pixels, SharedString, Size, Window, font, px};
+
+use crate::app_state::AppState;
 
 /// Size of one terminal cell in logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -17,6 +19,25 @@ const MONO_FALLBACKS: [&str; 5] = [
     "Noto Sans Mono",
     "Lilex",
 ];
+
+/// Resolved mono families by requested name, so `fc-match` runs at most once
+/// per name until the cache is cleared (on a settings reload).
+#[derive(Default)]
+pub struct FamilyCache(std::collections::HashMap<String, SharedString>);
+
+impl FamilyCache {
+    pub fn get(&self, requested: &str) -> Option<SharedString> {
+        self.0.get(requested).cloned()
+    }
+
+    pub fn insert(&mut self, requested: &str, resolved: SharedString) {
+        self.0.insert(requested.to_string(), resolved);
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
 
 /// Candidate family names in priority order, without duplicates.
 ///
@@ -103,14 +124,28 @@ pub fn resolve_mono_family(requested: &str, window: &Window) -> SharedString {
     .unwrap_or_else(|_| ".ZedMono".into())
 }
 
-/// Measure the cell for `font_family` at `font_size`.
-///
-/// Measures the family from [`resolve_mono_family`].
-/// Painting code must call that function too and use the same name.
+/// [`resolve_mono_family`] through the cache in `AppState`: `fc-match` runs
+/// only on the first request for a name (until a settings reload clears it).
+/// Use this on the render path.
+pub fn cached_mono_family(requested: &str, window: &Window, cx: &App) -> SharedString {
+    let state = cx.global::<AppState>();
+    if let Some(hit) = state.family_cache.borrow().get(requested) {
+        return hit;
+    }
+    // Not borrowed while resolving: nothing below touches the cache.
+    let resolved = resolve_mono_family(requested, window);
+    state
+        .family_cache
+        .borrow_mut()
+        .insert(requested, resolved.clone());
+    resolved
+}
+
+/// Measure the cell for a family that [`resolve_mono_family`] already returned
+/// (use [`cached_mono_family`] to get it; painting must use the same name).
 /// If measuring fails, the cell is approximated. Never panics.
-pub fn measure_cell(font_family: &str, font_size: f32, window: &Window) -> CellMetrics {
+pub fn measure_resolved(family: &SharedString, font_size: f32, window: &Window) -> CellMetrics {
     let size = px(font_size);
-    let family = resolve_mono_family(font_family, window);
     let ts = window.text_system();
     let measured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let id = ts.resolve_font(&font(family.clone()));
@@ -182,6 +217,27 @@ mod tests {
         assert_eq!(c[0], "DejaVu Sans Mono");
         let d = mono_candidates("monospace", Some("  ".into()));
         assert_eq!(d[0], "JetBrains Mono");
+    }
+
+    #[test]
+    fn family_cache_returns_what_was_inserted_per_request() {
+        let mut c = FamilyCache::default();
+        assert_eq!(c.get("Fira Code"), None);
+        c.insert("Fira Code", "Fira Code".into());
+        c.insert("monospace", "JetBrains Mono".into());
+        assert_eq!(c.get("Fira Code").as_deref(), Some("Fira Code"));
+        assert_eq!(c.get("monospace").as_deref(), Some("JetBrains Mono"));
+        assert_eq!(c.get("Other"), None);
+    }
+
+    #[test]
+    fn family_cache_insert_replaces_and_clear_empties() {
+        let mut c = FamilyCache::default();
+        c.insert("a", "x".into());
+        c.insert("a", "y".into());
+        assert_eq!(c.get("a").as_deref(), Some("y"));
+        c.clear();
+        assert_eq!(c.get("a"), None);
     }
 
     #[test]

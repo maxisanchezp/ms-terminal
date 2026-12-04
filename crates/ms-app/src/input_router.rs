@@ -38,6 +38,9 @@ pub enum Route {
     Dispatch(String),
     /// Unbound key in a terminal: write these bytes to the PTY and stop propagation.
     Write(Vec<u8>),
+    /// Escape while the terminal holds IME preedit: clear the preedit and do
+    /// not send Escape to the program.
+    ClearPreedit,
     /// Leave it to GPUI: no stop. Text arrives later via the input handler.
     Propagate,
 }
@@ -195,6 +198,11 @@ pub fn route(
     if ours.last() != Some(&"Terminal") {
         return Route::Propagate;
     }
+    // Escape cancels an IME composition. Without this the key would be left
+    // to a stuck preedit that swallows it, or written to the program as well.
+    if composing && ms.key == "escape" && !ms.ctrl && !ms.alt && !ms.super_key {
+        return Route::ClearPreedit;
+    }
     // Typed text (plain, shifted, dead-key/compose result) reaches the PTY once,
     // through the input handler. Encoding it here too would double it.
     if is_text_input(k) || (composing && !ms.ctrl && !ms.alt) {
@@ -277,7 +285,11 @@ fn on_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
     let terminal = TerminalRegistry::focused(window, cx);
     let (mode, composing) = terminal.as_ref().map_or((TermMode::empty(), false), |t| {
         let view = t.read(cx);
-        (view.handle().with_core(|c| c.mode()), view.is_composing())
+        // A terminal whose shell failed to start has no PTY and no mode.
+        let mode = view
+            .handle()
+            .map_or_else(TermMode::empty, |h| h.with_core(|c| c.mode()));
+        (mode, view.is_composing())
     });
     let route = route(
         cx.global::<AppState>().keymap.get(),
@@ -288,6 +300,12 @@ fn on_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
     );
     match route {
         Route::Ignore | Route::Propagate => {}
+        Route::ClearPreedit => {
+            if let Some(terminal) = terminal {
+                terminal.update(cx, |t, cx| t.clear_preedit(cx));
+                cx.stop_propagation();
+            }
+        }
         Route::Dispatch(name) => {
             // The dialog is not under the Workspace element, so an action
             // dispatched from its focus would never reach Workspace's handler.
@@ -332,8 +350,9 @@ fn on_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
             cx.stop_propagation();
         }
         Route::Write(bytes) => {
-            if let Some(terminal) = terminal {
-                terminal.read(cx).handle().write(bytes);
+            // No PTY (failed spawn): nothing to write to, leave the key alone.
+            if let Some(handle) = terminal.as_ref().and_then(|t| t.read(cx).handle()) {
+                handle.write(bytes);
                 cx.stop_propagation();
             }
         }
@@ -574,6 +593,17 @@ mod tests {
         assert_eq!(r(gk("", "backspace", None)), Route::Propagate);
         // Control chords still reach the shell.
         assert_eq!(r(gk("c", "c", None)), write(&[0x03]));
+    }
+
+    #[test]
+    fn escape_while_composing_clears_the_preedit_instead_of_writing() {
+        let c = in_terminal();
+        let r = |k, composing| route(&Keymap::defaults(), &k, &c, TermMode::empty(), composing);
+        assert_eq!(r(gk("", "escape", None), true), Route::ClearPreedit);
+        // Without preedit Escape still reaches the program.
+        assert_eq!(r(gk("", "escape", None), false), write(b"\x1b"));
+        // Alt+Escape is not a preedit cancel.
+        assert_eq!(r(gk("a", "escape", None), true), write(b"\x1b\x1b"));
     }
 
     #[test]
