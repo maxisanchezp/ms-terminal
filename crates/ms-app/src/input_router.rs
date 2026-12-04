@@ -246,6 +246,15 @@ impl TerminalRegistry {
 }
 
 impl TerminalRegistry {
+    /// The terminal that has focus on its grid or anything inside it (its
+    /// search bar). For "is the user in a terminal tab" questions; key
+    /// routing keeps using the exact [`Self::focused`].
+    pub fn focused_within(window: &Window, cx: &App) -> Option<Entity<TerminalView>> {
+        Self::live(cx)
+            .into_iter()
+            .find(|t| t.read(cx).has_focus_within(window, cx))
+    }
+
     /// Every terminal that is still alive.
     pub fn live(cx: &App) -> Vec<Entity<TerminalView>> {
         cx.try_global::<Self>()

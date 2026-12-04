@@ -202,6 +202,11 @@ impl TerminalView {
         }
     }
 
+    /// Focus on the grid or on anything inside the tab (its search bar).
+    pub fn has_focus_within(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx)
+    }
+
     pub fn is_focused(&self, window: &Window) -> bool {
         self.focus.is_focused(window)
     }

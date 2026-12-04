@@ -99,6 +99,22 @@ pub fn quit_decision(dirty: usize, busy: bool) -> QuitDecision {
     }
 }
 
+/// The kinds of tab the workspace holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabKind {
+    Terminal,
+    Editor,
+    Search,
+}
+
+/// Whether the app should quit after a tab closed, given the kinds that are
+/// left. A search tab alone is not a reason to keep the app open.
+pub fn should_quit_when_closed(remaining: &[TabKind]) -> bool {
+    !remaining
+        .iter()
+        .any(|k| matches!(k, TabKind::Terminal | TabKind::Editor))
+}
+
 /// How many unsaved names the quit dialog lists before summarising.
 const LISTED_UNSAVED: usize = 8;
 
@@ -242,6 +258,26 @@ mod tests {
     fn quit_while_busy_is_ignored() {
         assert_eq!(quit_decision(0, true), QuitDecision::Ignore);
         assert_eq!(quit_decision(3, true), QuitDecision::Ignore);
+    }
+
+    #[test]
+    fn quits_when_nothing_is_left() {
+        assert!(should_quit_when_closed(&[]));
+    }
+
+    #[test]
+    fn a_lone_search_tab_does_not_keep_the_app_open() {
+        assert!(should_quit_when_closed(&[TabKind::Search]));
+        assert!(should_quit_when_closed(&[TabKind::Search, TabKind::Search]));
+    }
+
+    #[test]
+    fn a_terminal_or_editor_keeps_the_app_open() {
+        assert!(!should_quit_when_closed(&[TabKind::Terminal]));
+        assert!(!should_quit_when_closed(&[
+            TabKind::Search,
+            TabKind::Editor
+        ]));
     }
 
     #[test]
