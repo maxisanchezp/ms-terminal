@@ -42,5 +42,22 @@
       "ctrl-shift-c": "terminal::Copy",
       "ctrl-shift-v": "terminal::Paste"
     }
+  },
+  {
+    "context": "Explorer",
+    "bindings": {
+      "a": "explorer::NewFile",
+      "shift-a": "explorer::NewFolder",
+      "f2": "explorer::Rename",
+      "delete": "explorer::Trash",
+      "right": "explorer::Expand",
+      "left": "explorer::Collapse"
+    }
+  },
+  {
+    "context": "GitPanel",
+    "bindings": {
+      "ctrl-enter": "git::Commit"
+    }
   }
 ]
