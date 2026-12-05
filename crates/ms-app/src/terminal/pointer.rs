@@ -31,6 +31,23 @@ pub fn take_wheel_lines(carry: &mut f32, delta: f32) -> i32 {
     whole
 }
 
+/// The absolute grid line (negative = scrollback) of a viewport row.
+pub fn absolute_line(row: u16, display_offset: usize) -> i32 {
+    i32::from(row) - i32::try_from(display_offset).unwrap_or(i32::MAX)
+}
+
+/// Lines to autoscroll while selecting: `+1` toward history when the pointer
+/// is above `top`, `-1` when below `bottom`, `0` inside.
+pub fn autoscroll_lines(y: f32, top: f32, bottom: f32) -> i32 {
+    if y < top {
+        1
+    } else if y > bottom {
+        -1
+    } else {
+        0
+    }
+}
+
 /// What a click with this click count selects.
 pub fn selection_kind(click_count: usize) -> SelectionKind {
     match click_count {
@@ -101,6 +118,22 @@ mod tests {
         assert_eq!(take_wheel_lines(&mut carry, 400.0), 50);
         assert_eq!(take_wheel_lines(&mut carry, -400.0), -50);
         assert_eq!(take_wheel_lines(&mut carry, 3.0), 3);
+    }
+
+    #[test]
+    fn absolute_line_cases() {
+        assert_eq!(absolute_line(3, 0), 3);
+        assert_eq!(absolute_line(0, 5), -5);
+        assert_eq!(absolute_line(4, 2), 2);
+    }
+
+    #[test]
+    fn autoscroll_lines_cases() {
+        assert_eq!(autoscroll_lines(-1.0, 0.0, 100.0), 1);
+        assert_eq!(autoscroll_lines(101.0, 0.0, 100.0), -1);
+        assert_eq!(autoscroll_lines(0.0, 0.0, 100.0), 0);
+        assert_eq!(autoscroll_lines(50.0, 0.0, 100.0), 0);
+        assert_eq!(autoscroll_lines(100.0, 0.0, 100.0), 0);
     }
 
     #[test]

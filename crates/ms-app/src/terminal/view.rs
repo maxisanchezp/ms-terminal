@@ -16,7 +16,9 @@ use ms_term_core::{
 };
 
 use super::element::TerminalElement;
-use super::pointer::{cell_at, is_openable_url, selection_kind, take_wheel_lines};
+use super::pointer::{
+    absolute_line, autoscroll_lines, cell_at, is_openable_url, selection_kind, take_wheel_lines,
+};
 use super::runs::{SearchColors, readable_on};
 use super::search::{SearchBar, SearchStatus, status_after};
 use crate::actions::terminal as term_actions;
@@ -45,8 +47,9 @@ struct FontCache {
 enum Drag {
     /// Sent to the program as mouse reports.
     Report(TermButton),
-    /// A plain click: the selection starts once the pointer leaves `origin`.
-    Pending { origin: GridPoint },
+    /// A plain click: the selection starts once the pointer leaves the cell at
+    /// absolute grid `line` (viewport row minus display offset) and `col`.
+    Pending { line: i32, col: u16 },
     /// Extending the selection.
     Select,
 }
@@ -84,6 +87,10 @@ pub struct TerminalView {
     drag: Option<Drag>,
     /// Last cell sent as a drag report, so a held button reports once per cell.
     last_report_cell: Option<GridPoint>,
+    /// Ticks while a selection drag is held above or below the terminal.
+    autoscroll: Option<Task<()>>,
+    /// Last pointer position and painted bounds seen during a selection drag.
+    drag_pointer: Option<(Point<Pixels>, Bounds<Pixels>)>,
     /// Fractional wheel lines not yet scrolled.
     wheel_carry: f32,
     /// The scrollback search bar, while open.
@@ -172,6 +179,8 @@ impl TerminalView {
             last_cwd: None,
             drag: None,
             last_report_cell: None,
+            autoscroll: None,
+            drag_pointer: None,
             wheel_carry: 0.0,
             search: None,
             _wakeups: wakeups,
@@ -534,13 +543,17 @@ impl TerminalView {
                     self.last_report_cell = Some(at);
                 } else {
                     let kind = selection_kind(e.click_count);
+                    let offset = handle.with_core(|c| c.display_offset());
                     handle.with_core(|c| match kind {
                         // A single click clears; the selection starts on drag.
                         SelectionKind::Simple => c.clear_selection(),
                         _ => c.start_selection(at, kind),
                     });
                     self.drag = Some(match kind {
-                        SelectionKind::Simple => Drag::Pending { origin: at },
+                        SelectionKind::Simple => Drag::Pending {
+                            line: absolute_line(at.row, offset),
+                            col: at.col,
+                        },
                         _ => Drag::Select,
                     });
                     cx.notify();
@@ -550,6 +563,7 @@ impl TerminalView {
                 if self.program_owns_mouse(&e.modifiers) {
                     self.report(TermButton::Middle, MouseAction::Press, at, &e.modifiers);
                     self.drag = Some(Drag::Report(TermButton::Middle));
+                    self.last_report_cell = Some(at);
                 } else if let Some(text) = cx.read_from_primary().and_then(|item| item.text()) {
                     self.paste_text(&text);
                 }
@@ -573,6 +587,12 @@ impl TerminalView {
         if e.pressed_button.is_none() {
             // The release happened outside the window and was never seen.
             self.drag = None;
+            self.stop_autoscroll();
+            if matches!(drag, Drag::Select)
+                && let Some(text) = handle.with_core(|c| c.selection_text())
+            {
+                cx.write_to_primary(ClipboardItem::new_string(text));
+            }
             return;
         }
         let Some(at) = self.cell_at(e.position, bounds) else {
@@ -585,21 +605,92 @@ impl TerminalView {
                     self.report(button, MouseAction::Drag, at, &e.modifiers);
                 }
             }
-            Drag::Pending { origin } => {
-                if at != origin {
-                    handle.with_core(|c| {
-                        c.start_selection(origin, SelectionKind::Simple);
-                        c.update_selection(at);
-                    });
+            Drag::Pending { line, col } => {
+                let moved = handle.with_core(|c| {
+                    if absolute_line(at.row, c.display_offset()) == line && at.col == col {
+                        return false;
+                    }
+                    c.start_selection_at(line, col, SelectionKind::Simple);
+                    c.update_selection(at);
+                    true
+                });
+                if moved {
                     self.drag = Some(Drag::Select);
                     cx.notify();
                 }
             }
             Drag::Select => {
                 handle.with_core(|c| c.update_selection(at));
+                self.drag_pointer = Some((e.position, bounds));
+                self.update_autoscroll(cx);
                 cx.notify();
             }
         }
+    }
+
+    fn stop_autoscroll(&mut self) {
+        self.autoscroll = None;
+        self.drag_pointer = None;
+    }
+
+    /// Lines to scroll for the last pointer position, 0 when inside the bounds.
+    fn autoscroll_direction(&self) -> i32 {
+        self.drag_pointer.map_or(0, |(pos, bounds)| {
+            autoscroll_lines(
+                f32::from(pos.y),
+                f32::from(bounds.origin.y),
+                f32::from(bounds.origin.y + bounds.size.height),
+            )
+        })
+    }
+
+    /// Start the 50 ms autoscroll task while the pointer is outside the
+    /// terminal; drop it once the pointer is back inside.
+    fn update_autoscroll(&mut self, cx: &mut Context<Self>) {
+        if self.autoscroll_direction() == 0 {
+            self.autoscroll = None;
+            return;
+        }
+        if self.autoscroll.is_some() {
+            return;
+        }
+        self.autoscroll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let keep = this
+                    .update(cx, |this, cx| this.autoscroll_tick(cx))
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// One autoscroll step; false when the task should stop.
+    fn autoscroll_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        let lines = self.autoscroll_direction();
+        let (Some(Drag::Select), Some((pos, bounds)), Some(handle)) =
+            (self.drag, self.drag_pointer, self.running())
+        else {
+            self.autoscroll = None;
+            return false;
+        };
+        if lines == 0 {
+            self.autoscroll = None;
+            return false;
+        }
+        // `cell_at` clamps to the grid, so this is the edge row under the pointer.
+        if let Some(at) = self.cell_at(pos, bounds) {
+            handle.with_core(|c| {
+                c.scroll_display(lines);
+                c.update_selection(at);
+            });
+        }
+        cx.notify();
+        true
     }
 
     pub(super) fn mouse_up(
@@ -626,6 +717,7 @@ impl TerminalView {
             }
             (Some(Drag::Select), MouseButton::Left) => {
                 self.drag = None;
+                self.stop_autoscroll();
                 if let Some(text) = handle.with_core(|c| c.selection_text()) {
                     cx.write_to_primary(ClipboardItem::new_string(text));
                 }
