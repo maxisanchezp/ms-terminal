@@ -6,6 +6,7 @@ mod claude;
 mod claude_limits;
 mod codex;
 mod discover;
+mod engine;
 mod limits;
 mod model;
 mod opencode;
@@ -19,6 +20,10 @@ pub use claude_limits::{
     read_access_token,
 };
 pub use codex::CodexProvider;
+pub use engine::{
+    CLAUDE_LIMITS_OFF, CODEX_NO_LIMITS, LimitsFetcher, RefreshOptions, ToolReport, UsageEngine,
+    UsagePaths,
+};
 pub use limits::{LimitStatus, limit_status, window_label};
 pub use model::{Availability, LimitWindow, Tokens, Tool, UsageRecord};
 pub use opencode::OpenCodeProvider;
