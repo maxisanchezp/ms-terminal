@@ -212,6 +212,30 @@ impl EditorView {
         &self.path
     }
 
+    /// The file this tab shows was renamed or moved: follow it. The buffer,
+    /// its undo history and its dirty state are untouched; the next save
+    /// writes to `new_path`. The old watch is dropped, and a disk read of the
+    /// old path that is still on its way is never applied (it would otherwise
+    /// report the old name as deleted).
+    pub fn retarget(&mut self, new_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.path = new_path.clone();
+        self.watch = None;
+        self.watch_task = None;
+        self.probe_task = None;
+        self.reload_task = None;
+        // An answer that was already read for the old path is stale now.
+        self.gate.begin_probe();
+        if let Body::Text { state, meta } = &mut self.body {
+            meta.path = new_path.clone();
+            let first_line = state.read(cx).value();
+            let language = language_for(&new_path, first_line.lines().next());
+            state.update(cx, |s, cx| s.set_highlighter(language, cx));
+            self.ensure_watch(window, cx);
+        }
+        cx.emit(PanelEvent::LayoutChanged);
+        cx.notify();
+    }
+
     /// Whether the buffer differs from what was last loaded or saved,
     /// computed from the text now (not the debounced flag): the close and quit
     /// prompts must see an edit made a millisecond ago.

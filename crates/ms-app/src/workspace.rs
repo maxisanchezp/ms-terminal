@@ -37,7 +37,7 @@ use crate::sidebar::Sidebar;
 use crate::terminal::{TerminalView, TerminalViewEvent};
 use crate::workspace_model::{
     Dir, PaneRect, QuitDecision, SidebarKind, TabKind, neighbour, next_index, quit_decision,
-    should_quit_when_closed, sidebar_toggle, unsaved_lines, zoomed,
+    retarget_path, should_quit_when_closed, sidebar_toggle, unsaved_lines, zoomed,
 };
 
 /// What a dock tab holds: a terminal or an editor.
@@ -572,6 +572,50 @@ impl Workspace {
             open_file,
         };
         picker::open(init, window, cx);
+    }
+
+    /// Forget the picker's file listing: files were created, renamed or
+    /// trashed, so the next picker lists the folder again.
+    pub fn invalidate_file_cache(&mut self) {
+        self.file_cache = None;
+    }
+
+    /// `from` (a file or a folder) was renamed to `to`: every editor showing
+    /// it, or a file inside it, follows.
+    pub fn retarget_editors(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editors: Vec<_> = self
+            .tabs
+            .iter()
+            .filter_map(|t| match &t.item {
+                Item::Editor(e) => Some(e.clone()),
+                _ => None,
+            })
+            .collect();
+        for editor in editors {
+            let moved = retarget_path(editor.read(cx).path(), from, to);
+            if let Some(path) = moved {
+                editor.update(cx, |e, cx| e.retarget(path, window, cx));
+            }
+        }
+        self.dock.update(cx, |_, cx| cx.notify());
+    }
+
+    /// True when an editor showing `path`, or a file inside it, has unsaved
+    /// work (the check the close and quit prompts use).
+    pub fn has_unsaved_under(&self, path: &Path, cx: &App) -> bool {
+        self.tabs.iter().any(|t| match &t.item {
+            Item::Editor(e) => {
+                let e = e.read(cx);
+                e.path().starts_with(path) && e.has_unsaved_work(cx)
+            }
+            _ => false,
+        })
     }
 
     /// Remember a complete file listing for the picker.

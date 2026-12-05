@@ -6,6 +6,7 @@ mod input_router;
 mod keys;
 mod live_config;
 mod metrics;
+mod name_prompt;
 mod palette;
 mod picker;
 mod project_search;
