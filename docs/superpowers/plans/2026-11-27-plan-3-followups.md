@@ -8,7 +8,7 @@ Deferred from Plan 3's task and whole-branch reviews. None blocked the merge.
 
 ## Worth doing early in Plan 4
 - **Scrollback search runs on the UI thread** holding the core lock. It takes about 22 ms worst case at 10k lines in a release build and scales with `scrollback_lines` (up to 1M). Move it to a background job over a snapshot.
-- **The save/queue/confirm state machine lacks pure unit tests.** It is covered only through the gpui tests. Extract the decisions into a pure function and table-test them.
+- ~~**The save/queue/confirm state machine lacks pure unit tests.** It is covered only through the gpui tests. Extract the decisions into a pure function and table-test them.~~ (done in Plan 4: `save_step` in `editor/sync.rs`)
 - **No crash safety for unsaved edits:** there is no SIGTERM handler and no backup file, so killing the process loses edits.
 - **A failed terminal tab** (spawn error state) still accepts Tab focus without doing anything useful.
 
@@ -25,7 +25,7 @@ Deferred from Plan 3's task and whole-branch reviews. None blocked the merge.
 - Mixed line endings are normalised on save (to be documented). Temp names are keyed by pid only. A dangling symlink target gets replaced. There is no directory fsync. Hardlinks and xattrs are not preserved.
 
 ## Search
-- Project search toggles re-run the last submitted query rather than the edited text.
+- ~~Project search toggles re-run the last submitted query rather than the edited text.~~ (done in Plan 4)
 - Matches of 300 bytes or more open the file without selecting the match.
 - Terminal search: with a full history and repeated identical lines, the highlight can stay on the wrong row. A zero-width match highlights one cell.
 - The find-time fingerprint builds the full match text once. There is no end-to-end test for a reconcile beyond the bound.

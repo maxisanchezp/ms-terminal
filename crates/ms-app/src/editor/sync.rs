@@ -37,6 +37,66 @@ pub(super) enum SaveState {
     Confirming,
 }
 
+/// What happened to a save, as seen by the state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SaveEvent {
+    /// Someone asked to save.
+    Request,
+    /// The background write finished.
+    WriteOk,
+    /// The background write failed.
+    WriteFailed,
+    /// The file changed on disk; the user must say whether to overwrite.
+    NeedsConfirm,
+    /// The user chose Overwrite.
+    ConflictConfirmed,
+    /// The user chose Cancel (or the question could not be shown).
+    ConflictCancelled,
+}
+
+/// What the caller must do after a step. The step decides, the caller does I/O.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SaveAction {
+    None,
+    BeginWrite {
+        overwrite: bool,
+    },
+    AskOverwrite,
+    /// Saved: release the gate, resolve waiters with `Saved`.
+    FinishSaved,
+    /// Failed: release the gate, resolve waiters with the failure.
+    FinishFailed,
+    /// Declined: release the gate, resolve waiters with `Declined`.
+    FinishDeclined,
+}
+
+/// The save/queue/confirm decisions, free of I/O. Takes the current state and
+/// the "another save is queued" flag; returns the new state, what to do, and
+/// the new queued flag.
+pub(super) fn save_step(
+    state: SaveState,
+    event: SaveEvent,
+    queued: bool,
+) -> (SaveState, SaveAction, bool) {
+    use SaveAction as A;
+    use SaveEvent as E;
+    use SaveState as S;
+    match (state, event) {
+        (S::Idle, E::Request) => (S::Writing, A::BeginWrite { overwrite: false }, queued),
+        (S::Writing, E::Request) => (S::Writing, A::None, true),
+        // The question is already on screen; this request shares its answer.
+        (S::Confirming, E::Request) => (S::Confirming, A::None, queued),
+        (_, E::WriteOk) if queued => (S::Writing, A::BeginWrite { overwrite: false }, false),
+        (_, E::WriteOk) => (S::Idle, A::FinishSaved, false),
+        (_, E::WriteFailed) => (S::Idle, A::FinishFailed, false),
+        // Overwrite re-reads the live text when it starts, so a queued
+        // re-save would only write the same thing twice.
+        (_, E::NeedsConfirm) => (S::Confirming, A::AskOverwrite, false),
+        (_, E::ConflictConfirmed) => (S::Writing, A::BeginWrite { overwrite: true }, false),
+        (_, E::ConflictCancelled) => (S::Idle, A::FinishDeclined, false),
+    }
+}
+
 /// What a background look at the file found.
 pub(super) enum Probe {
     Gone,
@@ -299,11 +359,8 @@ impl EditorView {
         }
         let (tx, rx) = smol::channel::bounded(1);
         self.waiters.push(tx);
-        match self.save_state {
-            SaveState::Idle => self.begin_save(false, window, cx),
-            SaveState::Writing => self.resave_queued = true,
-            // The question is already on screen; this request shares its answer.
-            SaveState::Confirming => {}
+        if let SaveAction::BeginWrite { overwrite } = self.step_save(SaveEvent::Request) {
+            self.begin_save(overwrite, window, cx);
         }
         cx.spawn(async move |_, _| {
             rx.recv()
@@ -312,13 +369,23 @@ impl EditorView {
         })
     }
 
+    /// Feed one event to `save_step` and store the new state and queued flag.
+    fn step_save(&mut self, event: SaveEvent) -> SaveAction {
+        let (state, action, queued) = save_step(self.save_state, event, self.resave_queued);
+        self.save_state = state;
+        self.resave_queued = queued;
+        action
+    }
+
+    /// Start the write that `save_step` has already moved to `Writing`.
     /// `overwrite`: the user already agreed to replace a newer disk version.
     fn begin_save(&mut self, overwrite: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Body::Text { state, meta } = &self.body else {
+            self.save_state = SaveState::Idle;
+            self.resave_queued = false;
             self.finish_waiters(SaveResult::Saved);
             return;
         };
-        self.save_state = SaveState::Writing;
         self.gate.save_started();
         let text = state.read(cx).value().to_string();
         let bytes = meta.disk_text(&text).into_bytes();
@@ -371,37 +438,36 @@ impl EditorView {
     ) {
         match job {
             Job::Written(disk) => {
+                let action = self.step_save(SaveEvent::WriteOk);
                 if let Body::Text { meta, .. } = &mut self.body {
                     meta.mark_saved(text, disk, Some(hash));
                 }
                 self.banner = None;
-                self.save_state = SaveState::Idle;
                 self.refresh_dirty(cx);
                 cx.emit(EditorViewEvent::Saved);
                 cx.notify();
-                if std::mem::take(&mut self.resave_queued) {
-                    self.begin_save(false, window, cx);
-                    return;
+                match action {
+                    SaveAction::BeginWrite { overwrite } => self.begin_save(overwrite, window, cx),
+                    _ => self.finish_save(SaveResult::Saved, window, cx),
                 }
-                self.gate.save_finished();
-                self.finish_waiters(SaveResult::Saved);
-                self.run_pending_recheck(window, cx);
             }
             Job::NeedsConfirm => {
-                self.save_state = SaveState::Confirming;
-                // Overwrite re-reads the live text when it starts, so a queued
-                // re-save would only write the same thing twice.
-                self.resave_queued = false;
+                self.step_save(SaveEvent::NeedsConfirm);
                 self.ask_overwrite(window, cx);
             }
             Job::Failed(message) => {
-                self.save_state = SaveState::Idle;
-                self.resave_queued = false;
-                self.gate.save_finished();
-                self.finish_waiters(SaveResult::Failed(message));
-                self.run_pending_recheck(window, cx);
+                self.step_save(SaveEvent::WriteFailed);
+                self.finish_save(SaveResult::Failed(message), window, cx);
             }
         }
+    }
+
+    /// The save(s) are over: release the gate, answer the waiters, and look
+    /// at any disk events that arrived meanwhile.
+    fn finish_save(&mut self, result: SaveResult, window: &mut Window, cx: &mut Context<Self>) {
+        self.gate.save_finished();
+        self.finish_waiters(result);
+        self.run_pending_recheck(window, cx);
     }
 
     fn ask_overwrite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -419,7 +485,10 @@ impl EditorView {
             cx,
             move |choice, window, cx| {
                 let _ = view.update(cx, |this, cx| match choice {
-                    Some(0) => this.begin_save(true, window, cx),
+                    Some(0) => {
+                        this.step_save(SaveEvent::ConflictConfirmed);
+                        this.begin_save(true, window, cx)
+                    }
                     _ => this.decline_save(window, cx),
                 });
             },
@@ -430,11 +499,8 @@ impl EditorView {
     }
 
     fn decline_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_state = SaveState::Idle;
-        self.resave_queued = false;
-        self.gate.save_finished();
-        self.finish_waiters(SaveResult::Declined);
-        self.run_pending_recheck(window, cx);
+        self.step_save(SaveEvent::ConflictCancelled);
+        self.finish_save(SaveResult::Declined, window, cx);
     }
 
     fn finish_waiters(&mut self, result: SaveResult) {
@@ -483,4 +549,99 @@ fn replace_keeping_caret(
     window.on_next_frame(move |_, cx| {
         state.update(cx, |s, cx| s.set_scroll_offset(scroll, cx));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::prelude::v1::test;
+
+    use super::*;
+
+    const BEGIN: SaveAction = SaveAction::BeginWrite { overwrite: false };
+
+    #[test]
+    fn request_while_idle_starts_a_write() {
+        assert_eq!(
+            save_step(SaveState::Idle, SaveEvent::Request, false),
+            (SaveState::Writing, BEGIN, false)
+        );
+    }
+
+    #[test]
+    fn request_while_writing_sets_queued() {
+        assert_eq!(
+            save_step(SaveState::Writing, SaveEvent::Request, false),
+            (SaveState::Writing, SaveAction::None, true)
+        );
+        assert_eq!(
+            save_step(SaveState::Writing, SaveEvent::Request, true),
+            (SaveState::Writing, SaveAction::None, true)
+        );
+    }
+
+    #[test]
+    fn request_while_confirming_shares_the_question() {
+        assert_eq!(
+            save_step(SaveState::Confirming, SaveEvent::Request, false),
+            (SaveState::Confirming, SaveAction::None, false)
+        );
+    }
+
+    #[test]
+    fn write_ok_without_queue_finishes() {
+        assert_eq!(
+            save_step(SaveState::Writing, SaveEvent::WriteOk, false),
+            (SaveState::Idle, SaveAction::FinishSaved, false)
+        );
+    }
+
+    #[test]
+    fn write_ok_with_queue_starts_another_write_and_clears_queued() {
+        assert_eq!(
+            save_step(SaveState::Writing, SaveEvent::WriteOk, true),
+            (SaveState::Writing, BEGIN, false)
+        );
+    }
+
+    #[test]
+    fn write_failed_clears_queue_and_fails_waiters() {
+        for queued in [false, true] {
+            assert_eq!(
+                save_step(SaveState::Writing, SaveEvent::WriteFailed, queued),
+                (SaveState::Idle, SaveAction::FinishFailed, false)
+            );
+        }
+    }
+
+    #[test]
+    fn needs_confirm_asks_and_drops_the_queue() {
+        for queued in [false, true] {
+            assert_eq!(
+                save_step(SaveState::Writing, SaveEvent::NeedsConfirm, queued),
+                (SaveState::Confirming, SaveAction::AskOverwrite, false)
+            );
+        }
+    }
+
+    #[test]
+    fn conflict_confirmed_writes_with_overwrite() {
+        assert_eq!(
+            save_step(SaveState::Confirming, SaveEvent::ConflictConfirmed, false),
+            (
+                SaveState::Writing,
+                SaveAction::BeginWrite { overwrite: true },
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn conflict_cancelled_declines() {
+        for queued in [false, true] {
+            assert_eq!(
+                save_step(SaveState::Confirming, SaveEvent::ConflictCancelled, queued),
+                (SaveState::Idle, SaveAction::FinishDeclined, false)
+            );
+        }
+    }
 }
