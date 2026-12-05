@@ -588,16 +588,14 @@ impl GitPanel {
                 }
                 let failed = |stderr: String| GitError::Failed { code: None, stderr };
                 let target = repo.top().join(&entry.path);
-                let trash = TrashDir::for_path(&target).map_err(|e| failed(e.to_string()))?;
-                move_to_trash(&target, &trash)
-                    .map(drop)
-                    .map_err(|e| match e {
-                        TrashError::CrossDevice => failed(
-                            "This file is on another filesystem. Delete it from a terminal."
-                                .to_owned(),
-                        ),
-                        TrashError::Io(e) => failed(e.to_string()),
-                    })
+                let trashed =
+                    TrashDir::for_path(&target).and_then(|trash| move_to_trash(&target, &trash));
+                trashed.map(drop).map_err(|e| match e {
+                    TrashError::CrossDevice => failed(
+                        "This file is on another filesystem. Delete it from a terminal.".to_owned(),
+                    ),
+                    TrashError::Io(e) => failed(e.to_string()),
+                })
             },
             |_, _, _| {},
             window,
