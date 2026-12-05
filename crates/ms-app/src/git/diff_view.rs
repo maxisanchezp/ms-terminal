@@ -1,0 +1,324 @@
+//! The read-only diff tab for one file and one side (unstaged, staged or
+//! untracked).
+//!
+//! `git diff` and the patch parse run on the background executor. Every run
+//! has a generation; a result of an older run never overwrites a newer one.
+
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui_kit::base::dock::PanelEvent;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::diff::{Diff, DiffFile, DiffParseOptions, DiffState};
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::*;
+use ms_git::{DiffSide, Repo};
+
+use crate::picker::QueryTracker;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiffViewEvent {
+    /// The user asked to close the tab. It never needs a prompt.
+    CloseRequested,
+    /// The dock removed the tab.
+    Closed,
+}
+
+/// The tab title: `"a.rs (diff)"`, `"a.rs (staged)"` or `"a.rs (new)"`.
+pub fn diff_title(path: &Path, side: DiffSide) -> String {
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy();
+    let suffix = match side {
+        DiffSide::Unstaged => "diff",
+        DiffSide::Staged => "staged",
+        DiffSide::Untracked => "new",
+    };
+    format!("{name} ({suffix})")
+}
+
+/// What the tab shows, once a run has finished.
+enum Body {
+    Empty,
+    Binary,
+    Files,
+    Error(String),
+}
+
+/// The result of one background run.
+struct Loaded {
+    body: Body,
+    files: Vec<DiffFile>,
+    truncated: bool,
+}
+
+/// Run `git diff` for `path` and parse it.
+fn load(repo: &Repo, path: &Path, side: DiffSide) -> Loaded {
+    let patch = match repo.diff(path, side) {
+        Ok(patch) => patch,
+        Err(e) => {
+            return Loaded {
+                body: Body::Error(e.to_string()),
+                files: Vec::new(),
+                truncated: false,
+            };
+        }
+    };
+    let truncated = patch.truncated;
+    if patch.text.trim().is_empty() {
+        return Loaded {
+            body: Body::Empty,
+            files: Vec::new(),
+            truncated,
+        };
+    }
+    let parsed = if truncated {
+        DiffFile::parse_with(&patch.text, DiffParseOptions::new().truncated_hunks(true))
+    } else {
+        DiffFile::parse(&patch.text)
+    };
+    match parsed {
+        Err(e) => Loaded {
+            body: Body::Error(format!("Cannot read the diff: {e}")),
+            files: Vec::new(),
+            truncated,
+        },
+        Ok(files) if files.is_empty() => Loaded {
+            body: Body::Empty,
+            files,
+            truncated,
+        },
+        Ok(files) if files.iter().all(DiffFile::is_binary) => Loaded {
+            body: Body::Binary,
+            files,
+            truncated,
+        },
+        Ok(files) => Loaded {
+            body: Body::Files,
+            files,
+            truncated,
+        },
+    }
+}
+
+pub struct DiffView {
+    repo: Arc<Repo>,
+    /// Relative to `repo.top()`.
+    path: PathBuf,
+    side: DiffSide,
+    state: Entity<DiffState>,
+    body: Option<Body>,
+    truncated: bool,
+    generation: QueryTracker,
+    task: Task<()>,
+    root_focus: FocusHandle,
+    painted_bounds: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl EventEmitter<DiffViewEvent> for DiffView {}
+impl EventEmitter<PanelEvent> for DiffView {}
+
+impl Focusable for DiffView {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match self.body {
+            Some(Body::Files) => self.state.focus_handle(cx),
+            _ => self.root_focus.clone(),
+        }
+    }
+}
+
+impl DiffView {
+    pub fn new(
+        repo: Arc<Repo>,
+        path: PathBuf,
+        side: DiffSide,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let state = cx.new(|cx| DiffState::new(Vec::new(), cx));
+        let mut view = Self {
+            repo,
+            path,
+            side,
+            state,
+            body: None,
+            truncated: false,
+            generation: QueryTracker::default(),
+            task: Task::ready(()),
+            root_focus: cx.focus_handle(),
+            painted_bounds: Rc::new(Cell::new(Bounds::default())),
+        };
+        view.refresh(cx);
+        view
+    }
+
+    /// What this tab shows; the workspace uses it to find an existing tab.
+    pub fn key(&self) -> (PathBuf, DiffSide) {
+        (self.path.clone(), self.side)
+    }
+
+    pub fn painted_bounds(&self) -> Bounds<Pixels> {
+        self.painted_bounds.get()
+    }
+
+    /// True when keyboard focus is anywhere in the tab.
+    pub fn has_focus_within(&self, window: &Window, cx: &App) -> bool {
+        self.root_focus.contains_focused(window, cx)
+    }
+
+    /// Run the diff again in the background. The old content stays visible
+    /// until the new one arrives.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let generation = self.generation.begin();
+        let (repo, path, side) = (self.repo.clone(), self.path.clone(), self.side);
+        self.task = cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_spawn(async move { load(&repo, &path, side) })
+                .await;
+            let _ = this.update(cx, |this, cx| this.apply(generation, loaded, cx));
+        });
+    }
+
+    fn apply(&mut self, generation: u64, loaded: Loaded, cx: &mut Context<Self>) {
+        if !self.generation.accept(generation) {
+            return;
+        }
+        let Loaded {
+            body,
+            files,
+            truncated,
+        } = loaded;
+        self.state
+            .update(cx, |state, cx| state.set_files(files, cx));
+        self.body = Some(body);
+        self.truncated = truncated;
+        cx.notify();
+    }
+}
+
+impl gpui_kit::base::dock::Panel for DiffView {
+    fn panel_name(&self) -> &'static str {
+        "DiffView"
+    }
+
+    // Closing goes through the workspace.
+    fn closable(&self, _: &App) -> bool {
+        false
+    }
+
+    fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DiffViewEvent::Closed);
+    }
+}
+
+impl gpui_kit::component::dock::Panel for DiffView {
+    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let close = div()
+            // The tab must not start a drag or select itself for this click.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Button::new("close-diff")
+                    .icon(IconName::Close)
+                    .ghost()
+                    .xsmall()
+                    .tab_stop(false)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DiffViewEvent::CloseRequested))),
+            );
+        h_flex()
+            .gap_1()
+            .items_center()
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|_, _: &MouseDownEvent, _, cx| cx.emit(DiffViewEvent::CloseRequested)),
+            )
+            .child(diff_title(&self.path, self.side))
+            .child(close)
+    }
+
+    fn inner_padding(&self, _: &App) -> bool {
+        false
+    }
+}
+
+impl Render for DiffView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bounds = self.painted_bounds.clone();
+        let theme = cx.theme();
+        let message = |text: String, danger: bool| {
+            div()
+                .p_3()
+                .text_sm()
+                .text_color(if danger {
+                    theme.danger
+                } else {
+                    theme.muted_foreground
+                })
+                .child(text)
+        };
+        let content = match &self.body {
+            None => message("Loading...".into(), false).into_any_element(),
+            Some(Body::Empty) => message("No changes".into(), false).into_any_element(),
+            Some(Body::Binary) => message("Binary file".into(), false).into_any_element(),
+            Some(Body::Error(text)) => message(text.clone(), true).into_any_element(),
+            Some(Body::Files) => Diff::new(&self.state)
+                .line_number(true)
+                .syntax_highlight(true)
+                .into_any_element(),
+        };
+        let strip = self.truncated.then(|| {
+            div()
+                .px_3()
+                .py_1()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .border_b_1()
+                .border_color(theme.border)
+                .child("Diff truncated at 2 MiB")
+        });
+
+        v_flex()
+            .id("git-diff")
+            .key_context("GitDiff")
+            .track_focus(&self.root_focus)
+            .size_full()
+            .relative()
+            .bg(theme.background)
+            .child(
+                canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
+            .children(strip)
+            .child(div().flex_1().min_h_0().child(content))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::prelude::v1::test;
+
+    use ms_git::DiffSide;
+
+    use super::*;
+
+    #[test]
+    fn diff_tab_title_by_side() {
+        assert_eq!(
+            diff_title(Path::new("src/a.rs"), DiffSide::Unstaged),
+            "a.rs (diff)"
+        );
+        assert_eq!(
+            diff_title(Path::new("src/a.rs"), DiffSide::Staged),
+            "a.rs (staged)"
+        );
+        assert_eq!(
+            diff_title(Path::new("a.rs"), DiffSide::Untracked),
+            "a.rs (new)"
+        );
+    }
+}

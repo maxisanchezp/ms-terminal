@@ -30,6 +30,7 @@ use crate::app_state::{AppState, ensure_config_file};
 use crate::editor::prompt::{self, Kind, Prompt};
 use crate::editor::{EditorView, EditorViewEvent, SaveResult};
 use crate::explorer::view::ExplorerView;
+use crate::git::{DiffView, DiffViewEvent};
 use crate::palette::{self, Mode};
 use crate::picker::{self, PickerInit};
 use crate::project_search::{ProjectSearchEvent, ProjectSearchView};
@@ -47,6 +48,8 @@ enum Item {
     Editor(Entity<EditorView>),
     /// The one search-in-all-files tab. Never dirty.
     Search(Entity<ProjectSearchView>),
+    /// A read-only git diff of one file and side.
+    Diff(Entity<DiffView>),
 }
 
 impl Item {
@@ -55,6 +58,7 @@ impl Item {
             Item::Terminal(v) => PanelId::from(v.entity_id()),
             Item::Editor(v) => PanelId::from(v.entity_id()),
             Item::Search(v) => PanelId::from(v.entity_id()),
+            Item::Diff(v) => PanelId::from(v.entity_id()),
         }
     }
 
@@ -63,6 +67,7 @@ impl Item {
             Item::Terminal(v) => v.focus_handle(cx),
             Item::Editor(v) => v.focus_handle(cx),
             Item::Search(v) => v.focus_handle(cx),
+            Item::Diff(v) => v.focus_handle(cx),
         }
     }
 
@@ -71,6 +76,7 @@ impl Item {
             Item::Terminal(v) => Arc::new(PanelHandle::new(v.clone())),
             Item::Editor(v) => Arc::new(PanelHandle::new(v.clone())),
             Item::Search(v) => Arc::new(PanelHandle::new(v.clone())),
+            Item::Diff(v) => Arc::new(PanelHandle::new(v.clone())),
         }
     }
 
@@ -81,6 +87,7 @@ impl Item {
             Item::Terminal(v) => v.focus_handle(cx).contains_focused(window, cx),
             Item::Editor(v) => v.read(cx).has_focus_within(window, cx),
             Item::Search(v) => v.read(cx).has_focus_within(window, cx),
+            Item::Diff(v) => v.read(cx).has_focus_within(window, cx),
         }
     }
 
@@ -89,6 +96,7 @@ impl Item {
             Item::Terminal(v) => v.read(cx).painted_bounds(),
             Item::Editor(v) => v.read(cx).painted_bounds(),
             Item::Search(v) => v.read(cx).painted_bounds(),
+            Item::Diff(v) => v.read(cx).painted_bounds(),
         }
     }
 
@@ -97,13 +105,14 @@ impl Item {
             Item::Terminal(_) => TabKind::Terminal,
             Item::Editor(_) => TabKind::Editor,
             Item::Search(_) => TabKind::Search,
+            Item::Diff(_) => TabKind::Diff,
         }
     }
 
     fn terminal(&self) -> Option<&Entity<TerminalView>> {
         match self {
             Item::Terminal(v) => Some(v),
-            Item::Editor(_) | Item::Search(_) => None,
+            Item::Editor(_) | Item::Search(_) | Item::Diff(_) => None,
         }
     }
 }
@@ -496,6 +505,66 @@ impl Workspace {
         view.update(cx, |v, cx| v.prepare(seed, window, cx));
     }
 
+    /// Show the diff of `path` (relative to the repository top) on `side`.
+    /// A tab with the same file and side is focused instead of a new one.
+    #[allow(dead_code, reason = "called by the git panel in Task 10")]
+    pub fn open_diff(
+        &mut self,
+        repo: Arc<ms_git::Repo>,
+        path: PathBuf,
+        side: ms_git::DiffSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (path.clone(), side);
+        let existing = self
+            .tabs
+            .iter()
+            .find(|t| matches!(&t.item, Item::Diff(v) if v.read(cx).key() == key))
+            .map(|t| t.item.clone());
+        if let Some(item) = existing {
+            if let Item::Diff(v) = &item {
+                v.update(cx, |v, cx| v.refresh(cx));
+            }
+            self.focus_item(&item, window, cx);
+            return;
+        }
+        let focused = self.focused(window, cx);
+        let target = self.tabs_target(focused.as_ref(), cx);
+        let view = cx.new(|cx| DiffView::new(repo, path, side, window, cx));
+        let events = cx.subscribe_in(
+            &view,
+            window,
+            |this, diff, event: &DiffViewEvent, window, cx| match event {
+                DiffViewEvent::CloseRequested => {
+                    this.request_close(&Item::Diff(diff.clone()), window, cx)
+                }
+                // The dock closed the tab itself; forget it.
+                DiffViewEvent::Closed => {
+                    let item = Item::Diff(diff.clone());
+                    this.tabs.retain(|t| t.item != item);
+                }
+            },
+        );
+        let item = Item::Diff(view);
+        self.tabs.push(Tab {
+            item: item.clone(),
+            _events: events,
+        });
+        self.place(&item, target, window, cx);
+        self.focus_item(&item, window, cx);
+    }
+
+    /// Run every open diff again (after the git status changed).
+    #[allow(dead_code, reason = "called by the git panel in Task 10")]
+    pub fn refresh_diffs(&mut self, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            if let Item::Diff(v) = &tab.item {
+                v.update(cx, |v, cx| v.refresh(cx));
+            }
+        }
+    }
+
     /// Like `open_file`, but a new tab joins the group of `origin` (the tab
     /// that was focused before a dialog took focus) instead of the focused one.
     fn open_file_from(
@@ -726,13 +795,14 @@ impl Workspace {
             Item::Terminal(v) => dock.remove_panel(v.clone(), window, cx),
             Item::Editor(v) => dock.remove_panel(v.clone(), window, cx),
             Item::Search(v) => dock.remove_panel(v.clone(), window, cx),
+            Item::Diff(v) => dock.remove_panel(v.clone(), window, cx),
         });
         if let Item::Search(v) = &tab.item {
             v.update(cx, |v, _| v.cancel());
         }
         let kinds: Vec<TabKind> = self.tabs.iter().map(|t| t.item.kind()).collect();
         if should_quit_when_closed(&kinds) {
-            // No terminal or editor is left (a search tab alone is no reason
+            // No terminal or editor is left (a search or diff tab alone is no reason
             // to stay), so nothing can be unsaved; the quit still takes the
             // one path every quit takes.
             self.quit_requested(window, cx);

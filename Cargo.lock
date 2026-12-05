@@ -4131,6 +4131,7 @@ dependencies = [
  "gpui-kit",
  "ms-config",
  "ms-files",
+ "ms-git",
  "ms-keymap",
  "ms-search",
  "ms-term-core",
