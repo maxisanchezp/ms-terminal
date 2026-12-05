@@ -65,9 +65,9 @@ impl TrashDir {
 
     /// The trash `path` should be moved into: the home trash when `path` is on
     /// the same filesystem, otherwise the trash of its mount root (`topdir`).
-    pub fn for_path(path: &Path) -> io::Result<TrashDir> {
-        let home = TrashDir::home()?;
-        let abs = std::path::absolute(path)?;
+    pub fn for_path(path: &Path) -> Result<TrashDir, TrashError> {
+        let home = TrashDir::home().map_err(TrashError::Io)?;
+        let abs = std::path::absolute(path).map_err(TrashError::Io)?;
         // lstat: the entry itself is what gets renamed, not a symlink target.
         let dev_of = |p: &Path| std::fs::symlink_metadata(p).ok().map(|m| m.dev());
         let home_dev = home
@@ -81,7 +81,16 @@ impl TrashDir {
         let topdir = find_topdir(&abs, &dev_of);
         // SAFETY: `getuid` has no preconditions and cannot fail.
         let uid = unsafe { libc::getuid() };
-        open_top(&topdir, top_trash(&topdir, uid, dot_trash_ok(&topdir)))
+        open_top(&topdir, top_trash(&topdir, uid, dot_trash_ok(&topdir))).map_err(|e| {
+            // Not creatable or not trustworthy: the same "delete it yourself"
+            // outcome as a file on another filesystem.
+            if e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(libc::EROFS)
+            {
+                TrashError::CrossDevice
+            } else {
+                TrashError::Io(e)
+            }
+        })
     }
 }
 
@@ -116,15 +125,55 @@ fn dot_trash_ok(topdir: &Path) -> bool {
         .is_ok_and(|m| m.is_dir() && m.mode() & libc::S_ISVTX != 0)
 }
 
-/// Creates the (0700) trash root of a topdir trash. The topdir itself and a
-/// shared `.Trash` must already exist; they are never created or chmodded.
-fn open_top(topdir: &Path, top: TopTrash) -> io::Result<TrashDir> {
-    let (TopTrash::Shared(root) | TopTrash::Private(root)) = top;
-    match DirBuilder::new().mode(0o700).create(&root) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
+fn untrusted() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, "untrusted trash directory")
+}
+
+/// A directory we can trust with other people's files around: a real
+/// directory (not a symlink), owned by us, closed to group and others.
+fn check_trusted(dir: &Path) -> io::Result<()> {
+    let m = std::fs::symlink_metadata(dir)?;
+    // SAFETY: `getuid` has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    if m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0 {
+        Ok(())
+    } else {
+        Err(untrusted())
     }
+}
+
+/// Creates the (0700) per-user trash dir, or accepts an existing one only when
+/// it passes `check_trusted` (an attacker may have pre-created it).
+fn create_trusted(root: &Path) -> io::Result<()> {
+    match DirBuilder::new().mode(0o700).create(root) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => check_trusted(root),
+        Err(e) => Err(e),
+    }
+}
+
+/// Opens the trash root of a topdir trash, creating it 0700. The topdir
+/// itself and a shared `.Trash` must already exist; they are never created or
+/// chmodded. An untrusted shared dir falls back to `.Trash-$uid`; an untrusted
+/// private dir is an error (`PermissionDenied`).
+fn open_top(topdir: &Path, top: TopTrash) -> io::Result<TrashDir> {
+    let root = match top {
+        TopTrash::Shared(root) => match create_trusted(&root) {
+            Ok(()) => root,
+            Err(_) => {
+                let uid = root.file_name().unwrap_or_default();
+                let mut name = OsString::from(".Trash-");
+                name.push(uid);
+                let private = topdir.join(name);
+                create_trusted(&private)?;
+                private
+            }
+        },
+        TopTrash::Private(root) => {
+            create_trusted(&root)?;
+            root
+        }
+    };
     Ok(TrashDir::at_topdir(&root, topdir.to_path_buf()))
 }
 
@@ -132,12 +181,27 @@ fn create_private(dir: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
+/// `files`/`info` must not be a symlink (or other non-directory); in a topdir
+/// trash, which other users can reach, they must also pass `check_trusted`.
+fn check_subdir(dir: &Path, strict: bool) -> io::Result<()> {
+    if strict {
+        return check_trusted(dir);
+    }
+    if std::fs::symlink_metadata(dir)?.is_dir() {
+        Ok(())
+    } else {
+        Err(untrusted())
+    }
+}
+
 /// Moves `path` (a file, directory or symlink, never followed) into `trash`
 /// per the freedesktop Trash spec and returns its new location.
 pub fn move_to_trash(path: &Path, trash: &TrashDir) -> Result<PathBuf, TrashError> {
     let original = std::path::absolute(path).map_err(TrashError::Io)?;
-    create_private(&trash.files).map_err(TrashError::Io)?;
-    create_private(&trash.info).map_err(TrashError::Io)?;
+    for dir in [&trash.files, &trash.info] {
+        create_private(dir).map_err(TrashError::Io)?;
+        check_subdir(dir, trash.topdir.is_some()).map_err(TrashError::Io)?;
+    }
 
     let base = original
         .file_name()
@@ -434,5 +498,87 @@ mod tests {
         let top = tempfile::tempdir().unwrap();
         let gone = top.path().join("missing/nested");
         assert!(open_top(&gone, top_trash(&gone, 1000, false)).is_err());
+    }
+
+    fn mode_of(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(p).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn sticky_dot_trash(top: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dot = top.join(".Trash");
+        fs::create_dir(&dot).unwrap();
+        fs::set_permissions(&dot, fs::Permissions::from_mode(0o1777)).unwrap();
+        dot
+    }
+
+    #[test]
+    fn existing_user_trash_symlink_rejected() {
+        let top = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let dot = sticky_dot_trash(top.path());
+        symlink(elsewhere.path(), dot.join("1000")).unwrap();
+        // Shared is untrusted: fall through to the private trash.
+        let t = open_top(top.path(), top_trash(top.path(), 1000, true)).unwrap();
+        assert_eq!(t.files, top.path().join(".Trash-1000/files"));
+        // A symlinked private trash is an error.
+        let top2 = tempfile::tempdir().unwrap();
+        symlink(elsewhere.path(), top2.path().join(".Trash-1000")).unwrap();
+        let err = open_top(top2.path(), top_trash(top2.path(), 1000, false)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn existing_user_trash_loose_mode_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+        let top = tempfile::tempdir().unwrap();
+        let dot = sticky_dot_trash(top.path());
+        fs::create_dir(dot.join("1000")).unwrap();
+        fs::set_permissions(dot.join("1000"), fs::Permissions::from_mode(0o755)).unwrap();
+        let t = open_top(top.path(), top_trash(top.path(), 1000, true)).unwrap();
+        assert_eq!(t.files, top.path().join(".Trash-1000/files"));
+
+        let top2 = tempfile::tempdir().unwrap();
+        let private = top2.path().join(".Trash-1000");
+        fs::create_dir(&private).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = open_top(top2.path(), top_trash(top2.path(), 1000, false)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn existing_user_trash_ok_when_0700_and_ours() {
+        use std::os::unix::fs::PermissionsExt;
+        let top = tempfile::tempdir().unwrap();
+        let dot = sticky_dot_trash(top.path());
+        fs::create_dir(dot.join("1000")).unwrap();
+        fs::set_permissions(dot.join("1000"), fs::Permissions::from_mode(0o700)).unwrap();
+        let t = open_top(top.path(), top_trash(top.path(), 1000, true)).unwrap();
+        assert_eq!(t.files, dot.join("1000/files"));
+    }
+
+    #[test]
+    fn private_trash_created_0700() {
+        let top = tempfile::tempdir().unwrap();
+        let t = open_top(top.path(), top_trash(top.path(), 1000, false)).unwrap();
+        assert_eq!(t.files, top.path().join(".Trash-1000/files"));
+        assert_eq!(mode_of(&top.path().join(".Trash-1000")), 0o700);
+    }
+
+    #[test]
+    fn symlinked_files_dir_in_topdir_trash_rejected() {
+        let top = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let root = top.path().join(".Trash-1000");
+        fs::create_dir(&root).unwrap();
+        symlink(elsewhere.path(), root.join("files")).unwrap();
+        let f = top.path().join("a");
+        fs::write(&f, "x").unwrap();
+        let trash = TrashDir::at_topdir(&root, top.path().to_path_buf());
+        assert!(matches!(move_to_trash(&f, &trash), Err(TrashError::Io(_))));
+        assert!(f.exists());
+        assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
     }
 }

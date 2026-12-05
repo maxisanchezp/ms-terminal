@@ -113,8 +113,10 @@ impl RecoveryStore {
             .mode(0o700)
             .create(&self.dir)?;
         let content = self.dir.join(entry_name(original));
-        write_private(&content, text.as_bytes())?;
+        // The sidecar first: a crash in between leaves an `.origin` without
+        // content (skipped by `list`), never content nobody can attribute.
         write_private(&origin_path(&content), original.as_os_str().as_bytes())?;
+        write_private(&content, text.as_bytes())?;
         Ok(content)
     }
 
@@ -122,6 +124,17 @@ impl RecoveryStore {
     /// `-2`, `-3`... on collision) so a later `write` cannot overwrite it.
     /// `list` still reports it. Nothing to do when there is no backup.
     pub fn preserve(&self, original: &Path) -> io::Result<()> {
+        self.preserve_with(original, &rename_no_replace)
+    }
+
+    /// The content moves first: were the `.origin` move to fail after it, the
+    /// copy is unlisted but never lost, and the live name is free. Try to
+    /// roll the content back; if that fails too, leave it aside.
+    fn preserve_with(
+        &self,
+        original: &Path,
+        rename: &dyn Fn(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
         let content = self.dir.join(entry_name(original));
         if !content.exists() {
             return Ok(());
@@ -141,11 +154,15 @@ impl RecoveryStore {
             if to.exists() || origin_path(&to).exists() {
                 continue;
             }
+            rename(&content, &to)?;
             let from_origin = origin_path(&content);
-            if from_origin.exists() {
-                rename_no_replace(&from_origin, &origin_path(&to))?;
+            if from_origin.exists()
+                && let Err(e) = rename(&from_origin, &origin_path(&to))
+            {
+                let _ = rename(&to, &content);
+                return Err(e);
             }
-            return rename_no_replace(&content, &to);
+            return Ok(());
         }
         unreachable!()
     }
@@ -323,5 +340,74 @@ mod tests {
         let list = s.list().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].original, Path::new("/work/a.txt"));
+    }
+
+    #[test]
+    fn preserve_rolls_back_when_origin_rename_fails() {
+        let (_t, s) = store();
+        let orig = Path::new("/work/a.txt");
+        let content = s.write(orig, "old").unwrap();
+        let fail_origin = |from: &Path, to: &Path| {
+            if from
+                .as_os_str()
+                .as_bytes()
+                .ends_with(ORIGIN_SUFFIX.as_bytes())
+            {
+                Err(io::Error::other("injected"))
+            } else {
+                rename_no_replace(from, to)
+            }
+        };
+        assert!(s.preserve_with(orig, &fail_origin).is_err());
+        // The content is back under its live name, still listed.
+        assert_eq!(std::fs::read_to_string(&content).unwrap(), "old");
+        let list = s.list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].file, content);
+    }
+
+    #[test]
+    fn preserve_keeps_aside_copy_when_rollback_fails_too() {
+        let (_t, s) = store();
+        let orig = Path::new("/work/a.txt");
+        let content = s.write(orig, "old").unwrap();
+        let fail_after_first = |from: &Path, to: &Path| {
+            if from
+                .as_os_str()
+                .as_bytes()
+                .ends_with(ORIGIN_SUFFIX.as_bytes())
+                || to == content
+            {
+                Err(io::Error::other("injected"))
+            } else {
+                rename_no_replace(from, to)
+            }
+        };
+        assert!(s.preserve_with(orig, &fail_after_first).is_err());
+        // Content sits aside (unlisted, not lost); the live name is free.
+        assert!(!content.exists());
+        let aside: Vec<_> = std::fs::read_dir(s.dir())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains('~'))
+            .collect();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(std::fs::read_to_string(&aside[0]).unwrap(), "old");
+    }
+
+    #[test]
+    fn preserve_origin_failure_never_hides_the_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_t, s) = store();
+        let orig = Path::new("/work/a.txt");
+        let content = s.write(orig, "old").unwrap();
+        // A read-only dir fails every rename; nothing may move or vanish.
+        std::fs::set_permissions(s.dir(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let r = s.preserve(orig);
+        std::fs::set_permissions(s.dir(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        if r.is_err() {
+            assert_eq!(std::fs::read_to_string(&content).unwrap(), "old");
+            assert_eq!(s.list().unwrap().len(), 1);
+        }
     }
 }
