@@ -16,6 +16,9 @@ pub struct BackupPlan {
     pub write: Vec<(PathBuf, u64)>,
     /// Backups this session wrote for buffers that are no longer dirty.
     pub remove: Vec<PathBuf>,
+    /// The writes whose path this session has not written yet: an earlier
+    /// session's backup of it may exist and must be moved aside first.
+    pub preserve_first: Vec<PathBuf>,
 }
 
 /// Stable within one process; never persisted.
@@ -29,7 +32,7 @@ pub fn text_hash(text: &str) -> u64 {
 /// remove each written path that is no longer dirty. Never removes a backup
 /// this session did not write (it may hold an earlier session's only copy).
 pub fn plan_backups(dirty: &[(PathBuf, u64)], written: &HashMap<PathBuf, u64>) -> BackupPlan {
-    let write = dirty
+    let write: Vec<(PathBuf, u64)> = dirty
         .iter()
         .filter(|(path, hash)| written.get(path) != Some(hash))
         .cloned()
@@ -40,7 +43,17 @@ pub fn plan_backups(dirty: &[(PathBuf, u64)], written: &HashMap<PathBuf, u64>) -
         .cloned()
         .collect();
     remove.sort();
-    BackupPlan { write, remove }
+    let preserve_first = write
+        .iter()
+        .map(|(path, _)| path)
+        .filter(|path| !written.contains_key(*path))
+        .cloned()
+        .collect();
+    BackupPlan {
+        write,
+        remove,
+        preserve_first,
+    }
 }
 
 /// What a cycle's disk work achieved. Only successes change `written`.
@@ -60,11 +73,19 @@ pub fn run_backup_plan(
     texts: HashMap<PathBuf, SharedString>,
 ) -> BackupOutcome {
     let mut outcome = BackupOutcome::default();
-    for (path, hash) in plan.write {
+    for (path, hash) in &plan.write {
+        let (path, hash) = (path.clone(), *hash);
         let Some(text) = texts.get(&path) else {
             continue;
         };
-        match store.write(&path, text) {
+        // An earlier session's copy of this file must survive our first write.
+        let saved = if plan.preserve_first.contains(&path) {
+            store.preserve(&path)
+        } else {
+            Ok(())
+        }
+        .and_then(|()| store.write(&path, text));
+        match saved {
             Ok(_) => outcome.written.push((path, hash)),
             Err(e) => {
                 outcome.first_error.get_or_insert_with(|| e.to_string());
@@ -165,6 +186,15 @@ mod tests {
     }
 
     #[test]
+    fn plan_preserves_before_first_write_of_a_path_only() {
+        let written = HashMap::from([(p("/a"), 1)]);
+        let dirty = [(p("/a"), 2), (p("/b"), 3)];
+        let plan = plan_backups(&dirty, &written);
+        assert_eq!(plan.write, vec![(p("/a"), 2), (p("/b"), 3)]);
+        assert_eq!(plan.preserve_first, vec![p("/b")]);
+    }
+
+    #[test]
     fn plan_removes_only_what_this_session_wrote() {
         // /old has a backup from an earlier session: never in `written`.
         let written = HashMap::from([(p("/saved"), 1), (p("/still"), 2)]);
@@ -192,6 +222,7 @@ mod tests {
         let plan = BackupPlan {
             write: vec![(p("/a"), 7)],
             remove: vec![p("/gone")],
+            ..Default::default()
         };
         let texts = HashMap::from([(p("/a"), SharedString::from("text"))]);
         let out = run_backup_plan(&store, plan, texts);
@@ -212,7 +243,7 @@ mod tests {
         let store = RecoveryStore::new(blocker.join("recovery"));
         let plan = BackupPlan {
             write: vec![(p("/a"), 7)],
-            remove: vec![],
+            ..Default::default()
         };
         let texts = HashMap::from([(p("/a"), SharedString::from("t"))]);
         let out = run_backup_plan(&store, plan, texts);

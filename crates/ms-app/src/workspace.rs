@@ -1250,7 +1250,11 @@ impl Workspace {
     pub fn quit_for_signal(&mut self, cx: &mut Context<Self>) {
         if let Some(store) = &self.recovery {
             for (path, text) in self.dirty_texts(cx) {
-                if let Err(e) = store.write(&path, &text) {
+                // Keep an earlier session's copy; ours may be a fresh edit.
+                let first = !self.written.contains_key(&path);
+                let saved = if first { store.preserve(&path) } else { Ok(()) }
+                    .and_then(|()| store.write(&path, &text));
+                if let Err(e) = saved {
                     eprintln!("ms-terminal: recovery copy of {}: {e}", path.display());
                 }
             }
