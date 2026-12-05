@@ -10,6 +10,9 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::ops::rename_no_replace;
 
 const ORIGIN_SUFFIX: &str = ".origin";
 const MAX_NAME_BYTES: usize = 100;
@@ -115,6 +118,38 @@ impl RecoveryStore {
         Ok(content)
     }
 
+    /// Move an existing backup of `original` aside (to `<name>~<unix_secs>`,
+    /// `-2`, `-3`... on collision) so a later `write` cannot overwrite it.
+    /// `list` still reports it. Nothing to do when there is no backup.
+    pub fn preserve(&self, original: &Path) -> io::Result<()> {
+        let content = self.dir.join(entry_name(original));
+        if !content.exists() {
+            return Ok(());
+        }
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let base = format!("{}~{secs}", entry_name(original));
+        for n in 1u32.. {
+            let name = if n == 1 {
+                base.clone()
+            } else {
+                format!("{base}-{n}")
+            };
+            let to = self.dir.join(name);
+            if to.exists() || origin_path(&to).exists() {
+                continue;
+            }
+            let from_origin = origin_path(&content);
+            if from_origin.exists() {
+                rename_no_replace(&from_origin, &origin_path(&to))?;
+            }
+            return rename_no_replace(&content, &to);
+        }
+        unreachable!()
+    }
+
     pub fn remove(&self, original: &Path) -> io::Result<()> {
         let content = self.dir.join(entry_name(original));
         ignore_not_found(std::fs::remove_file(origin_path(&content)))?;
@@ -200,6 +235,57 @@ mod tests {
         let f = s.write(orig, "two").unwrap();
         assert_eq!(std::fs::read_to_string(f).unwrap(), "two");
         assert_eq!(s.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn preserve_moves_existing_pair_aside_and_list_keeps_it() {
+        let (_t, s) = store();
+        let orig = Path::new("/work/a.txt");
+        s.write(orig, "old").unwrap();
+        s.preserve(orig).unwrap();
+        s.write(orig, "new").unwrap();
+        let list = s.list().unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|e| e.original == orig));
+        let mut texts: Vec<String> = list
+            .iter()
+            .map(|e| std::fs::read_to_string(&e.file).unwrap())
+            .collect();
+        texts.sort();
+        assert_eq!(texts, ["new", "old"]);
+        // Removing this session's copy leaves the preserved one.
+        s.remove(orig).unwrap();
+        let left = s.list().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(std::fs::read_to_string(&left[0].file).unwrap(), "old");
+    }
+
+    #[test]
+    fn preserve_without_existing_is_noop() {
+        let (_t, s) = store();
+        s.preserve(Path::new("/work/a.txt")).unwrap();
+        assert!(s.list().unwrap().is_empty());
+        s.write(Path::new("/work/b.txt"), "x").unwrap();
+        s.preserve(Path::new("/work/a.txt")).unwrap();
+        assert_eq!(s.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn preserve_never_overwrites() {
+        let (_t, s) = store();
+        let orig = Path::new("/work/a.txt");
+        for text in ["one", "two", "three"] {
+            s.write(orig, text).unwrap();
+            s.preserve(orig).unwrap();
+        }
+        let mut texts: Vec<String> = s
+            .list()
+            .unwrap()
+            .iter()
+            .map(|e| std::fs::read_to_string(&e.file).unwrap())
+            .collect();
+        texts.sort();
+        assert_eq!(texts, ["one", "three", "two"]);
     }
 
     #[test]
