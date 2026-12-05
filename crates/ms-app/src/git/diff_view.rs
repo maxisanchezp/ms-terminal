@@ -210,8 +210,13 @@ impl DiffView {
     }
 
     /// What this tab shows; the workspace uses it to find an existing tab.
-    pub fn key(&self) -> (PathBuf, DiffSide) {
-        (self.path.clone(), self.side)
+    pub fn key(&self) -> (PathBuf, PathBuf, DiffSide) {
+        (self.repo.top().to_path_buf(), self.path.clone(), self.side)
+    }
+
+    /// The top of the repository this diff belongs to.
+    pub fn repo_top(&self) -> &Path {
+        self.repo.top()
     }
 
     pub fn painted_bounds(&self) -> Bounds<Pixels> {
