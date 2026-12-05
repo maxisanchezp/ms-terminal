@@ -80,11 +80,17 @@ impl Repo {
 
     /// Stages `paths`, including deletions.
     pub fn stage(&self, paths: &[PathBuf]) -> Result<(), GitError> {
+        if paths.is_empty() {
+            return Ok(());
+        }
         self.exec(&Op::Stage(paths), None, None).map(drop)
     }
 
     /// Unstages `paths`; set `unborn` when HEAD has no commit yet.
     pub fn unstage(&self, paths: &[PathBuf], unborn: bool) -> Result<(), GitError> {
+        if paths.is_empty() {
+            return Ok(());
+        }
         self.exec(&Op::Unstage { paths, unborn }, None, None)
             .map(drop)
     }
@@ -141,8 +147,10 @@ impl Repo {
     pub fn push(&self, cancel: &AtomicBool) -> Result<(), GitError> {
         match self.exec(&Op::Push, None, Some(cancel)) {
             Ok(_) => Ok(()),
+            // If `git remote` itself fails, the original push error stands.
             Err(GitError::Failed { stderr, .. })
-                if stderr.contains("has no upstream branch") && self.has_origin()? =>
+                if stderr.contains("has no upstream branch")
+                    && self.has_origin().unwrap_or(false) =>
             {
                 self.exec(&Op::PushSetUpstream, None, Some(cancel))
                     .map(drop)

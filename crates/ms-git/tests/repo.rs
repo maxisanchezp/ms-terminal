@@ -299,3 +299,71 @@ fn https_credential_prompt_does_not_hang() {
     );
     assert!(started.elapsed() < Duration::from_secs(10));
 }
+
+fn two_modified_files(dir: &Path) {
+    fs::write(dir.join("*"), "s1\n").unwrap();
+    fs::write(dir.join("a.txt"), "a1\n").unwrap();
+    sh(dir, &["add", "--", "*", "a.txt"]);
+    sh(dir, &["commit", "-q", "-m", "init"]);
+    fs::write(dir.join("*"), "s2\n").unwrap();
+    fs::write(dir.join("a.txt"), "a2\n").unwrap();
+}
+
+#[test]
+fn stage_treats_glob_names_literally() {
+    let (dir, repo) = repo();
+    two_modified_files(dir.path());
+    repo.stage(&[PathBuf::from("*")]).unwrap();
+    let s = repo.status().unwrap();
+    let star = s.entries.iter().find(|e| e.path == Path::new("*")).unwrap();
+    let a = s
+        .entries
+        .iter()
+        .find(|e| e.path == Path::new("a.txt"))
+        .unwrap();
+    assert_eq!(star.staged, Some(Change::Modified));
+    assert_eq!(a.staged, None);
+}
+
+#[test]
+fn discard_treats_glob_names_literally() {
+    let (dir, repo) = repo();
+    two_modified_files(dir.path());
+    let s = repo.status().unwrap();
+    let star = s.entries.iter().find(|e| e.path == Path::new("*")).unwrap();
+    repo.discard(star).unwrap();
+    assert_eq!(fs::read_to_string(dir.path().join("*")).unwrap(), "s1\n");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "a2\n"
+    );
+}
+
+#[test]
+fn diff_treats_glob_names_literally() {
+    let (dir, repo) = repo();
+    two_modified_files(dir.path());
+    let p = repo.diff(Path::new("*"), DiffSide::Unstaged).unwrap();
+    assert!(
+        p.text.contains("+s2") && !p.text.contains("a2"),
+        "{}",
+        p.text
+    );
+}
+
+#[test]
+fn empty_path_lists_do_nothing() {
+    let (dir, repo) = repo();
+    two_modified_files(dir.path());
+    repo.stage(&[]).unwrap();
+    repo.unstage(&[], false).unwrap();
+    let s = repo.status().unwrap();
+    assert!(s.entries.iter().all(|e| e.staged.is_none()), "{s:?}");
+}
+
+#[test]
+fn discover_inside_git_dir_is_none() {
+    let (dir, _) = repo();
+    let found = Repo::discover(git(), &dir.path().join(".git")).unwrap();
+    assert!(found.is_none());
+}
