@@ -131,12 +131,12 @@ Read-only, local-only by default. One provider module per tool behind a common i
 
 | Tool | Data source (verified on author's machine) | What we can show |
 |---|---|---|
-| Claude Code | `~/.claude/projects/**/*.jsonl` — per-message model and token usage | Tokens by model / day / project, estimated cost |
-| Codex | `~/.codex/sessions/**/*.jsonl` — `token_count` events, including `rate_limits` (used %, window, reset time) | Tokens, estimated cost, **limits** |
-| OpenCode | SQLite at `~/.local/share/opencode/opencode.db` (`message`, `session`, ... tables) | Tokens, cost by model |
+| Claude Code | `~/.claude/projects/**/*.jsonl` — per-message model and token usage | Tokens by model / day / project |
+| Codex | `~/.codex/sessions/**/*.jsonl` — `token_count` events, including `rate_limits` (used %, window, reset time) | Tokens, **limits** |
+| OpenCode | SQLite at `~/.local/share/opencode/opencode.db` (`message`, `session`, ... tables) | Tokens by model |
 
-- Cost is an estimate from a bundled price table per model. For subscription plans (author is on Claude Pro) it is shown as "API-equivalent cost", not money spent.
-- Claude Code 5-hour/weekly limits are not in the local logs. An **opt-in** setting enables calling the same undocumented endpoint Claude Code's `/usage` uses, with the credentials Claude Code already stores; labelled "unofficial, may break". Off by default.
+- No cost is shown, estimated or stored (author decision 2026-12-05): the tab reports tokens and limits only, so no price table is bundled.
+- Claude Code 5-hour/weekly limits are not in the local logs. An **opt-in** setting (`usage.claude_limits_opt_in` in `settings.json`) enables calling the same undocumented endpoint Claude Code's `/usage` uses, with the credentials Claude Code already stores; labelled "unofficial, may break". Off by default.
 - Views: summary per tool (today / 7 days / 30 days), breakdown by model, daily chart, limits with reset countdown where available.
 - Refreshes when the tab is opened and on file changes; never blocks the UI.
 
@@ -164,7 +164,7 @@ These were settled during design review; each is a proposal the author can overr
 - PTY library, git library, exact config file format (within §7.3's aim).
 - Remaining default shortcuts beyond the six listed (follow Zed's Linux defaults).
 - Which themes to ship.
-- Price table source and update mechanism.
+- ~~Price table source and update mechanism.~~ Not needed: cost was dropped (§7.5).
 - Testing strategy (Strict TDD is the author's default for logic; UI verified manually by the author).
 
 ## 9. Open questions
