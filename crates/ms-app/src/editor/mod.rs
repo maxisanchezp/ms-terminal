@@ -7,7 +7,7 @@ mod occurrence;
 pub mod prompt;
 mod sync;
 mod view;
-mod watch;
+pub(crate) mod watch;
 
 pub use sync::SaveResult;
 pub use view::{EditorView, EditorViewEvent, apply_settings_to_all};

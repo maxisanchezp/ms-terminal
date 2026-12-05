@@ -162,7 +162,6 @@ impl Hub {
     /// Watch the directory `dir` itself. The receiver gets one `()` per
     /// debounced burst of events on its entries (or on `dir` itself being
     /// removed or renamed), ignoring our own save temp files.
-    #[allow(dead_code, reason = "first used by the explorer (plan 4, task 5)")]
     pub fn subscribe_dir(
         self: &Arc<Self>,
         dir: &Path,
@@ -270,7 +269,8 @@ impl Drop for WatchHandle {
     }
 }
 
-/// Trailing debounce per file: each fires `DEBOUNCE` after its last event.
+/// Trailing debounce per file or directory: each fires `DEBOUNCE` after its
+/// last event.
 /// Exits when every sender is gone (the hub and all watchers dropped).
 fn debounce_loop(rx: &Receiver<Msg>, subs: &Mutex<Subs>) {
     let mut deadlines: HashMap<Key, Instant> = HashMap::new();
