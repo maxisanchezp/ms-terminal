@@ -4162,6 +4162,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ms-git"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "ms-keymap"
 version = "0.1.0"
 dependencies = [
