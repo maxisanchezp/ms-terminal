@@ -107,10 +107,11 @@ pub enum TabKind {
     Terminal,
     Editor,
     Search,
+    Diff,
 }
 
 /// Whether the app should quit after a tab closed, given the kinds that are
-/// left. A search tab alone is not a reason to keep the app open.
+/// left. A search or diff tab alone is not a reason to keep the app open.
 pub fn should_quit_when_closed(remaining: &[TabKind]) -> bool {
     !remaining
         .iter()
@@ -293,6 +294,12 @@ mod tests {
     #[test]
     fn quits_when_nothing_is_left() {
         assert!(should_quit_when_closed(&[]));
+    }
+
+    #[test]
+    fn diff_tabs_do_not_keep_app_alive() {
+        assert!(should_quit_when_closed(&[TabKind::Diff]));
+        assert!(!should_quit_when_closed(&[TabKind::Diff, TabKind::Editor]));
     }
 
     #[test]

@@ -2,6 +2,7 @@ mod actions;
 mod app_state;
 mod editor;
 mod explorer;
+mod git;
 mod input_router;
 mod keys;
 mod live_config;
