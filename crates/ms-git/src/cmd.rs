@@ -58,6 +58,17 @@ pub fn needs_terminal(stderr: &str) -> bool {
     MARKERS.iter().any(|m| stderr.contains(m))
 }
 
+/// True when git wanted an editor but none could run (no terminal).
+pub fn needs_editor(stderr: &str) -> bool {
+    const MARKERS: [&str; 3] = [
+        "terminal is dumb",
+        "problem with the editor",
+        "unable to start editor",
+    ];
+    let lower = stderr.to_lowercase();
+    MARKERS.iter().any(|m| lower.contains(m))
+}
+
 #[derive(Debug, Clone)]
 pub struct Git {
     program: PathBuf,
@@ -238,20 +249,26 @@ impl Git {
 /// How long a terminated process group may take to exit before it is killed.
 const TERM_GRACE: Duration = Duration::from_secs(2);
 
-/// Terminates the process group, kills it if it ignores SIGTERM for
-/// `TERM_GRACE`, and reaps the child, so no process is left behind.
+/// Terminates the process group, and always kills it afterwards (also when
+/// the leader exited within `TERM_GRACE`: other members may ignore SIGTERM and
+/// still hold the pipes). Reaps the child, so no process is left behind.
 fn reap(child: &mut std::process::Child, pid: libc::pid_t) -> Option<std::process::ExitStatus> {
     kill_group(pid, libc::SIGTERM);
     let deadline = std::time::Instant::now() + TERM_GRACE;
+    let mut status = None;
     while std::time::Instant::now() < deadline {
         match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
+            Ok(Some(s)) => {
+                status = Some(s);
+                break;
+            }
             Ok(None) => thread::sleep(POLL),
             Err(_) => break,
         }
     }
+    // ESRCH (group already gone) is ignored by `kill_group`.
     kill_group(pid, libc::SIGKILL);
-    child.wait().ok()
+    status.or_else(|| child.wait().ok())
 }
 
 fn kill_group(pid: libc::pid_t, signal: libc::c_int) {
@@ -362,5 +379,62 @@ mod tests {
             matches!(res, Err(GitError::NeedsTerminal { .. })),
             "{res:?}"
         );
+    }
+
+    #[test]
+    fn cancel_kills_whole_group_even_if_leader_exits_in_grace() {
+        let dir = TempDir::new().unwrap();
+        let pid_file = dir.path().join("sleeper.pid");
+        let body = format!(
+            "trap '' TERM\nsleep 30 &\necho $! > '{}'\ntrap 'exit 0' TERM\nwait",
+            pid_file.display()
+        );
+        let g = Git::system().with_program(script(&dir, "leader.sh", &body));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let setter = {
+            let cancel = Arc::clone(&cancel);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(500));
+                cancel.store(true, Ordering::Relaxed);
+            })
+        };
+        let started = Instant::now();
+        let res = run_script(&g, dir.path(), Some(&cancel));
+        let took = started.elapsed();
+        setter.join().unwrap();
+        assert!(matches!(res, Err(GitError::Cancelled)), "{res:?}");
+        let pid: libc::pid_t = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let gone = |pid: libc::pid_t| {
+            // SAFETY: signal 0 only probes for existence.
+            let r = unsafe { libc::kill(pid, 0) };
+            r == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !gone(pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let dead = gone(pid);
+        if !dead {
+            // SAFETY: do not leave a stray sleeper behind when the test fails.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        assert!(dead, "sleeper {pid} survived the cancel");
+        assert!(took < Duration::from_secs(5), "cancel took {took:?}");
+    }
+
+    #[test]
+    fn needs_editor_markers() {
+        assert!(needs_editor("error: Terminal is dumb, but EDITOR unset"));
+        assert!(needs_editor(
+            "error: There was a problem with the editor 'vi'."
+        ));
+        assert!(needs_editor("fatal: unable to start editor 'x'"));
+        assert!(!needs_editor("error: failed to push some refs"));
     }
 }
