@@ -11,6 +11,7 @@ mod name_prompt;
 mod palette;
 mod picker;
 mod project_search;
+mod recovery;
 mod sidebar;
 mod terminal;
 mod theme_apply;
@@ -22,7 +23,8 @@ use app_state::AppState;
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use input_router::InputRouter;
-use ms_config::config_dir;
+use ms_config::{config_dir, state_dir};
+use ms_files::RecoveryStore;
 use workspace::Workspace;
 
 fn main() {
@@ -31,6 +33,14 @@ fn main() {
     for note in &startup_notes {
         eprintln!("ms-terminal: {note}");
     }
+
+    // Backups left by an earlier session, read before this one writes any.
+    let leftovers = state_dir().and_then(|d| {
+        let store = RecoveryStore::new(d.join("recovery"));
+        let n = store.list().ok()?.len();
+        (n > 0).then(|| recovery::startup_notice(store.dir(), n))
+    });
+    let signals = recovery::watch_signals();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -59,6 +69,7 @@ fn main() {
             // focus is elsewhere (a dialog). Deferred: the window is busy
             // dispatching the action right now.
             let workspace = workspace.downgrade();
+            let signal_workspace = workspace.clone();
             cx.on_action(move |_: &actions::workspace::Quit, cx| {
                 let workspace = workspace.clone();
                 cx.defer(move |cx| {
@@ -67,6 +78,24 @@ fn main() {
                     });
                 });
             });
+            // SIGTERM/SIGHUP/SIGINT: back up unsaved buffers and quit unprompted.
+            if let Some(rx) = signals {
+                cx.spawn(async move |cx| {
+                    while rx.recv().await.is_ok() {
+                        cx.update(|cx| {
+                            if signal_workspace
+                                .update(cx, |ws, cx| ws.quit_for_signal(cx))
+                                .is_err()
+                            {
+                                cx.quit();
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+            let mut startup_notes = startup_notes;
+            startup_notes.extend(leftovers);
             live_config::push_notes(startup_notes, cx);
             if let Some(dir) = dir {
                 live_config::start(dir, cx);

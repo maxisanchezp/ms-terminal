@@ -246,6 +246,14 @@ impl EditorView {
         }
     }
 
+    /// The buffer's current text; `None` for a notice (no buffer).
+    pub fn text(&self, cx: &App) -> Option<SharedString> {
+        match &self.body {
+            Body::Text { state, .. } => Some(state.read(cx).value()),
+            Body::Notice(_) => None,
+        }
+    }
+
     /// Dirty, or the file was deleted on disk: closing would lose the only
     /// copy. The close and quit prompts ask on this.
     pub fn has_unsaved_work(&self, cx: &App) -> bool {

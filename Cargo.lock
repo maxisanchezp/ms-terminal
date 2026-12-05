@@ -4172,6 +4172,7 @@ dependencies = [
  "ms-usage",
  "notify 9.0.0",
  "serde_json",
+ "signal-hook",
  "smol",
  "tempfile",
  "unicode-width",
