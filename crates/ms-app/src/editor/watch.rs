@@ -75,6 +75,22 @@ enum Msg {
 struct Subs {
     next_id: u64,
     by_file: HashMap<PathBuf, Vec<(u64, smol::channel::Sender<()>)>>,
+    by_dir: HashMap<PathBuf, Vec<(u64, smol::channel::Sender<()>)>>,
+}
+
+/// What a debounce deadline is for.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Key {
+    File(PathBuf),
+    Dir(PathBuf),
+}
+
+/// Our atomic-save temp files (`.<name>.ms-tmp-<pid>`): never interesting
+/// to directory subscribers.
+fn is_save_temp(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with('.') && n.contains(".ms-tmp-"))
 }
 
 #[derive(Default)]
@@ -95,7 +111,9 @@ pub struct Hub {
 /// the directory watch.
 pub struct WatchHandle {
     hub: Arc<Hub>,
-    file: PathBuf,
+    /// The subscribed file, or the subscribed directory itself.
+    path: PathBuf,
+    is_dir: bool,
     id: u64,
 }
 
@@ -122,20 +140,7 @@ impl Hub {
         let dir = file
             .parent()
             .ok_or_else(|| format!("{} has no parent directory", file.display()))?;
-        {
-            let mut dirs = self.dirs.lock().unwrap();
-            if dirs.refs.acquire(&dir.to_path_buf()) {
-                match self.new_watcher(dir) {
-                    Ok(w) => {
-                        dirs.watchers.insert(dir.to_path_buf(), w);
-                    }
-                    Err(e) => {
-                        dirs.refs.release(&dir.to_path_buf());
-                        return Err(format!("can't watch {}: {e}", dir.display()));
-                    }
-                }
-            }
-        }
+        self.acquire_dir(dir)?;
         let (tx, rx) = smol::channel::bounded(1);
         let mut subs = self.subs.lock().unwrap();
         subs.next_id += 1;
@@ -147,10 +152,55 @@ impl Hub {
         drop(subs);
         let handle = WatchHandle {
             hub: self.clone(),
-            file: file.to_path_buf(),
+            path: file.to_path_buf(),
+            is_dir: false,
             id,
         };
         Ok((handle, rx))
+    }
+
+    /// Watch the directory `dir` itself. The receiver gets one `()` per
+    /// debounced burst of events on its entries (or on `dir` itself being
+    /// removed or renamed), ignoring our own save temp files.
+    #[allow(dead_code, reason = "first used by the explorer (plan 4, task 5)")]
+    pub fn subscribe_dir(
+        self: &Arc<Self>,
+        dir: &Path,
+    ) -> Result<(WatchHandle, smol::channel::Receiver<()>), String> {
+        self.acquire_dir(dir)?;
+        let (tx, rx) = smol::channel::bounded(1);
+        let mut subs = self.subs.lock().unwrap();
+        subs.next_id += 1;
+        let id = subs.next_id;
+        subs.by_dir
+            .entry(dir.to_path_buf())
+            .or_default()
+            .push((id, tx));
+        drop(subs);
+        let handle = WatchHandle {
+            hub: self.clone(),
+            path: dir.to_path_buf(),
+            is_dir: true,
+            id,
+        };
+        Ok((handle, rx))
+    }
+
+    /// Take a reference on the watcher for `dir`, creating it if needed.
+    fn acquire_dir(&self, dir: &Path) -> Result<(), String> {
+        let mut dirs = self.dirs.lock().unwrap();
+        if dirs.refs.acquire(&dir.to_path_buf()) {
+            match self.new_watcher(dir) {
+                Ok(w) => {
+                    dirs.watchers.insert(dir.to_path_buf(), w);
+                }
+                Err(e) => {
+                    dirs.refs.release(&dir.to_path_buf());
+                    return Err(format!("can't watch {}: {e}", dir.display()));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn new_watcher(&self, dir: &Path) -> notify::Result<RecommendedWatcher> {
@@ -193,14 +243,24 @@ impl Drop for WatchHandle {
     fn drop(&mut self) {
         {
             let mut subs = self.hub.subs.lock().unwrap();
-            if let Some(list) = subs.by_file.get_mut(&self.file) {
+            let map = if self.is_dir {
+                &mut subs.by_dir
+            } else {
+                &mut subs.by_file
+            };
+            if let Some(list) = map.get_mut(&self.path) {
                 list.retain(|(id, _)| *id != self.id);
                 if list.is_empty() {
-                    subs.by_file.remove(&self.file);
+                    map.remove(&self.path);
                 }
             }
         }
-        let Some(dir) = self.file.parent() else {
+        let dir = if self.is_dir {
+            Some(self.path.as_path())
+        } else {
+            self.path.parent()
+        };
+        let Some(dir) = dir else {
             return;
         };
         let mut dirs = self.hub.dirs.lock().unwrap();
@@ -213,7 +273,7 @@ impl Drop for WatchHandle {
 /// Trailing debounce per file: each fires `DEBOUNCE` after its last event.
 /// Exits when every sender is gone (the hub and all watchers dropped).
 fn debounce_loop(rx: &Receiver<Msg>, subs: &Mutex<Subs>) {
-    let mut deadlines: HashMap<PathBuf, Instant> = HashMap::new();
+    let mut deadlines: HashMap<Key, Instant> = HashMap::new();
     loop {
         let received = match deadlines.values().min() {
             Some(t) => rx.recv_timeout(t.saturating_duration_since(Instant::now())),
@@ -221,33 +281,52 @@ fn debounce_loop(rx: &Receiver<Msg>, subs: &Mutex<Subs>) {
         };
         match received {
             Ok(Msg::File(path)) => {
-                if subs.lock().unwrap().by_file.contains_key(&path) {
-                    deadlines.insert(path, Instant::now() + DEBOUNCE);
+                let due = Instant::now() + DEBOUNCE;
+                let subs = subs.lock().unwrap();
+                if subs.by_file.contains_key(&path) {
+                    deadlines.insert(Key::File(path.clone()), due);
+                }
+                // An entry of a watched directory, or the directory itself
+                // (removed or renamed).
+                if let Some(parent) = path.parent()
+                    && !is_save_temp(&path)
+                    && subs.by_dir.contains_key(parent)
+                {
+                    deadlines.insert(Key::Dir(parent.to_path_buf()), due);
+                }
+                if subs.by_dir.contains_key(&path) {
+                    deadlines.insert(Key::Dir(path), due);
                 }
             }
             Ok(Msg::Dir(dir)) => {
                 let due = Instant::now() + DEBOUNCE;
                 let subs = subs.lock().unwrap();
                 for file in subs.by_file.keys().filter(|f| f.parent() == Some(&dir)) {
-                    deadlines.insert(file.clone(), due);
+                    deadlines.insert(Key::File(file.clone()), due);
+                }
+                if subs.by_dir.contains_key(&dir) {
+                    deadlines.insert(Key::Dir(dir), due);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
         let now = Instant::now();
-        let ready: Vec<PathBuf> = deadlines
+        let ready: Vec<Key> = deadlines
             .iter()
             .filter(|(_, t)| **t <= now)
             .map(|(p, _)| p.clone())
             .collect();
-        for path in ready {
-            deadlines.remove(&path);
-            if let Some(list) = subs.lock().unwrap().by_file.get(&path) {
-                for (_, tx) in list {
-                    // Full means a wake-up is already pending.
-                    let _ = tx.try_send(());
-                }
+        for key in ready {
+            deadlines.remove(&key);
+            let subs = subs.lock().unwrap();
+            let list = match &key {
+                Key::File(path) => subs.by_file.get(path),
+                Key::Dir(path) => subs.by_dir.get(path),
+            };
+            for (_, tx) in list.into_iter().flatten() {
+                // Full means a wake-up is already pending.
+                let _ = tx.try_send(());
             }
         }
     }
@@ -377,5 +456,67 @@ mod tests {
         let hub = Hub::new();
         assert!(hub.first_failure());
         assert!(!hub.first_failure());
+    }
+
+    #[test]
+    fn dir_subscription_fires_on_create_rename_delete() {
+        let (_d, dir) = tmp();
+        let hub = Hub::new();
+        let (_h, rx) = hub.subscribe_dir(&dir).unwrap();
+        let a = dir.join("a");
+        let b = dir.join("b");
+
+        fs::write(&a, "x").unwrap();
+        assert!(next(&rx, SOON), "no event for create");
+        fs::rename(&a, &b).unwrap();
+        assert!(next(&rx, SOON), "no event for rename");
+        fs::remove_file(&b).unwrap();
+        assert!(next(&rx, SOON), "no event for delete");
+    }
+
+    #[test]
+    fn dir_subscription_ignores_our_temp_files() {
+        let (_d, dir) = tmp();
+        let hub = Hub::new();
+        let (_h, rx) = hub.subscribe_dir(&dir).unwrap();
+        let t = dir.join(".x.ms-tmp-1");
+        fs::write(&t, "x").unwrap();
+        fs::remove_file(&t).unwrap();
+        assert!(!next(&rx, Duration::from_millis(600)));
+    }
+
+    #[test]
+    fn dir_and_file_subscribers_share_one_watcher() {
+        let (_d, dir) = tmp();
+        let hub = Hub::new();
+        let file = dir.join("a.txt");
+        let (_hf, rxf) = hub.subscribe(&file).unwrap();
+        let (hd, _rxd) = hub.subscribe_dir(&dir).unwrap();
+        assert_eq!(hub.watched_dirs(), 1);
+        drop(hd);
+        assert_eq!(hub.watched_dirs(), 1);
+        fs::write(&file, "x").unwrap();
+        assert!(next(&rxf, SOON), "file subscriber lost its watch");
+    }
+
+    #[test]
+    fn dir_subscription_fires_when_dir_is_removed() {
+        let (_d, dir) = tmp();
+        let sub = dir.join("sub");
+        fs::create_dir(&sub).unwrap();
+        let hub = Hub::new();
+        let (_h, rx) = hub.subscribe_dir(&sub).unwrap();
+        fs::remove_dir(&sub).unwrap();
+        assert!(next(&rx, SOON), "no event for removed directory");
+    }
+
+    #[test]
+    fn dir_watch_is_released_with_the_handle() {
+        let (_d, dir) = tmp();
+        let hub = Hub::new();
+        let (h, _rx) = hub.subscribe_dir(&dir).unwrap();
+        assert_eq!(hub.watched_dirs(), 1);
+        drop(h);
+        assert_eq!(hub.watched_dirs(), 0);
     }
 }
