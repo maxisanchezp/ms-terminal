@@ -235,17 +235,30 @@ impl Git {
     }
 }
 
-/// Kills the process group and reaps the child, so no process is left behind.
+/// How long a terminated process group may take to exit before it is killed.
+const TERM_GRACE: Duration = Duration::from_secs(2);
+
+/// Terminates the process group, kills it if it ignores SIGTERM for
+/// `TERM_GRACE`, and reaps the child, so no process is left behind.
 fn reap(child: &mut std::process::Child, pid: libc::pid_t) -> Option<std::process::ExitStatus> {
-    kill_group(pid);
+    kill_group(pid, libc::SIGTERM);
+    let deadline = std::time::Instant::now() + TERM_GRACE;
+    while std::time::Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => thread::sleep(POLL),
+            Err(_) => break,
+        }
+    }
+    kill_group(pid, libc::SIGKILL);
     child.wait().ok()
 }
 
-fn kill_group(pid: libc::pid_t) {
+fn kill_group(pid: libc::pid_t, signal: libc::c_int) {
     // SAFETY: plain syscall; `pid` is our own child, which is its session and
     // process-group leader after `setsid`.
     unsafe {
-        libc::kill(-pid, libc::SIGTERM);
+        libc::kill(-pid, signal);
     }
 }
 
@@ -318,6 +331,25 @@ mod tests {
         setter.join().unwrap();
         assert!(matches!(res, Err(GitError::Cancelled)), "{res:?}");
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn cancel_kills_command_that_ignores_term() {
+        let dir = TempDir::new().unwrap();
+        let g = Git::system().with_program(script(&dir, "stubborn.sh", "trap '' TERM\nsleep 30"));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let setter = {
+            let cancel = Arc::clone(&cancel);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                cancel.store(true, Ordering::Relaxed);
+            })
+        };
+        let started = Instant::now();
+        let res = run_script(&g, dir.path(), Some(&cancel));
+        setter.join().unwrap();
+        assert!(matches!(res, Err(GitError::Cancelled)), "{res:?}");
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 
     #[test]
