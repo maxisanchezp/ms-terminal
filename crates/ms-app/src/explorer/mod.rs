@@ -44,7 +44,6 @@ fn is_dir_kind(kind: EntryKind) -> bool {
 }
 
 /// Rewrites `path` from under `from` to under `to`, if it is `from` or inside it.
-#[allow(dead_code, reason = "used by the explorer operations in Task 6")]
 fn rebase(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
     path.strip_prefix(from).ok().map(|rest| to.join(rest))
 }
@@ -180,7 +179,7 @@ impl ExplorerModel {
         &self.rows
     }
 
-    #[allow(dead_code, reason = "used by the explorer operations in Task 6")]
+    #[cfg(test)]
     pub fn selected(&self) -> Option<&Path> {
         self.selected.as_deref()
     }
@@ -195,7 +194,6 @@ impl ExplorerModel {
     }
 
     /// The selected dir, else the parent of the selected file, else the root.
-    #[allow(dead_code, reason = "used by the explorer operations in Task 6")]
     pub fn target_dir(&self) -> PathBuf {
         let Some(sel) = self.selected.as_deref() else {
             return self.root.clone();
@@ -211,7 +209,6 @@ impl ExplorerModel {
 
     /// Rewrites the `from` prefix to `to` in expanded dirs, listings and the
     /// selection after a rename.
-    #[allow(dead_code, reason = "used by the explorer operations in Task 6")]
     pub fn remap(&mut self, from: &Path, to: &Path) {
         self.expanded = self
             .expanded

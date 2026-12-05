@@ -1,6 +1,8 @@
 //! Pure workspace logic: pane navigation, tab cycling, font zoom and the
 //! quit decision.
 
+use std::path::{Path, PathBuf};
+
 /// A direction for moving pane focus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dir {
@@ -130,6 +132,17 @@ pub fn sidebar_toggle(shown: Option<SidebarKind>, pressed: SidebarKind) -> Optio
     } else {
         Some(pressed)
     }
+}
+
+/// Where `path` lives after `from` was renamed to `to`: `Some` when `path` is
+/// `from` or inside it, `None` for anything else (`srcx` is not inside `src`).
+pub fn retarget_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(from).ok()?;
+    Some(if rest.as_os_str().is_empty() {
+        to.to_path_buf()
+    } else {
+        to.join(rest)
+    })
 }
 
 /// How many unsaved names the quit dialog lists before summarising.
@@ -334,5 +347,19 @@ mod tests {
             sidebar_toggle(Some(SidebarKind::Explorer), SidebarKind::Git),
             Some(SidebarKind::Git)
         );
+    }
+
+    #[test]
+    fn retarget_matches_file_and_descendants_only() {
+        let (from, to) = (Path::new("/p/src"), Path::new("/p/lib"));
+        assert_eq!(
+            retarget_path(Path::new("/p/src/a.rs"), from, to),
+            Some(PathBuf::from("/p/lib/a.rs"))
+        );
+        assert_eq!(
+            retarget_path(Path::new("/p/src"), from, to),
+            Some(PathBuf::from("/p/lib"))
+        );
+        assert_eq!(retarget_path(Path::new("/p/srcx/a.rs"), from, to), None);
     }
 }

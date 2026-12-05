@@ -12,13 +12,22 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, h_flex};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, WindowExt as _, h_flex,
+};
 use gpui_kit::*;
-use ms_files::{DirEntryInfo, list_dir};
+use ms_files::{
+    DirEntryInfo, TrashDir, TrashError, create_dir, create_file, list_dir, move_to_trash,
+    rename_no_replace,
+};
 
 use super::{Applied, ExplorerModel, Row};
 use crate::actions::explorer as act;
+use crate::editor::prompt::{self, Kind, Prompt};
 use crate::editor::watch::{self, WatchHandle};
+use crate::name_prompt::{self, NamePrompt};
 use crate::workspace::Workspace;
 
 const ROW_HEIGHT: f32 = 22.0;
@@ -37,7 +46,7 @@ enum Event {
     /// Something changed in a watched directory.
     Refresh(PathBuf),
     /// The model changed behind the view's back (a new root): redraw it.
-    #[allow(dead_code, reason = "sent by set_root, used by Open Folder (Task 6)")]
+    #[allow(dead_code, reason = "sent by set_root, used by Open Folder (Task 11)")]
     Sync,
 }
 
@@ -47,10 +56,18 @@ struct Watch {
     _forward: Task<()>,
 }
 
+/// What a New File / New Folder dialog creates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NewKind {
+    File,
+    Folder,
+}
+
 /// Row source: a copy of the model's rows.
-#[derive(Default)]
 struct Rows {
     rows: Vec<Row>,
+    /// The view the right-click menu acts on.
+    view: WeakEntity<ExplorerView>,
 }
 
 impl ListDelegate for Rows {
@@ -83,9 +100,12 @@ impl ListDelegate for Rows {
             (true, false) => IconName::Folder,
             (false, _) => IconName::File,
         };
+        let path = row.path.clone();
+        let view = self.view.clone();
         Some(
             ListItem::new(("explorer-row", ix.row)).child(
                 h_flex()
+                    .id(("explorer-row-body", ix.row))
                     .w_full()
                     .h(px(ROW_HEIGHT))
                     .pl(px(INDENT * row.depth as f32))
@@ -98,7 +118,32 @@ impl ListDelegate for Rows {
                         chevron.map(|c| Icon::new(c).xsmall().text_color(theme.muted_foreground)),
                     ))
                     .child(Icon::new(icon).xsmall().text_color(colour).flex_shrink_0())
-                    .child(div().min_w_0().truncate().text_sm().child(row.name.clone())),
+                    .child(div().min_w_0().truncate().text_sm().child(row.name.clone()))
+                    .context_menu(move |menu, _, _| {
+                        let entry = |label: &'static str,
+                                     run: fn(
+                            &mut ExplorerView,
+                            &mut Window,
+                            &mut Context<ExplorerView>,
+                        )| {
+                            let (view, path) = (view.clone(), path.clone());
+                            PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.select_path(path.clone(), window, cx);
+                                    run(this, window, cx);
+                                });
+                            })
+                        };
+                        menu.item(entry("New File", |this, w, cx| {
+                            this.start_new(NewKind::File, w, cx)
+                        }))
+                        .item(entry("New Folder", |this, w, cx| {
+                            this.start_new(NewKind::Folder, w, cx)
+                        }))
+                        .separator()
+                        .item(entry("Rename", ExplorerView::start_rename))
+                        .item(entry("Move to Trash", ExplorerView::start_trash))
+                    }),
             ),
         )
     }
@@ -145,7 +190,11 @@ impl ExplorerView {
         cx: &mut Context<Self>,
     ) -> Self {
         let (events, incoming) = smol::channel::unbounded();
-        let list = cx.new(|cx| ListState::new(Rows::default(), window, cx));
+        let rows = Rows {
+            rows: Vec::new(),
+            view: cx.weak_entity(),
+        };
+        let list = cx.new(|cx| ListState::new(rows, window, cx));
         let list_events = cx.subscribe_in(
             &list,
             window,
@@ -182,13 +231,8 @@ impl ExplorerView {
         this
     }
 
-    #[allow(dead_code, reason = "used by the explorer operations in Task 6")]
-    pub fn model(&self) -> &ExplorerModel {
-        &self.model
-    }
-
     /// Show another folder: forget everything about the old one.
-    #[allow(dead_code, reason = "used by Open Folder (Task 6)")]
+    #[allow(dead_code, reason = "used by Open Folder (Task 11)")]
     pub fn set_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         self.model = ExplorerModel::new(root);
         self.generations.clear();
@@ -207,6 +251,268 @@ impl ExplorerView {
         if self.model.expanded_dirs().iter().any(|d| d == dir) {
             self.request_listing(dir.to_path_buf(), cx);
         }
+    }
+
+    // ---- file operations ---------------------------------------------
+
+    /// Select the row for `path`: the target of a right-click.
+    fn select_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.select(Some(path));
+        self.sync_list(window, cx);
+        cx.notify();
+    }
+
+    fn report(&self, message: String, window: &mut Window, cx: &mut Context<Self>) {
+        window.push_notification(Notification::error(message), cx);
+    }
+
+    /// Created, renamed or trashed something: the picker must list again.
+    fn invalidate_file_cache(&self, cx: &mut Context<Self>) {
+        let _ = self
+            .workspace
+            .update(cx, |ws, _| ws.invalidate_file_cache());
+    }
+
+    fn new_file(&mut self, _: &act::NewFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_new(NewKind::File, window, cx);
+    }
+
+    fn new_folder(&mut self, _: &act::NewFolder, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_new(NewKind::Folder, window, cx);
+    }
+
+    fn rename(&mut self, _: &act::Rename, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_rename(window, cx);
+    }
+
+    fn trash(&mut self, _: &act::Trash, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_trash(window, cx);
+    }
+
+    /// Ask for a name, then create the entry in the target folder.
+    fn start_new(&mut self, kind: NewKind, window: &mut Window, cx: &mut Context<Self>) {
+        let parent = self.model.target_dir();
+        let title = match kind {
+            NewKind::File => "New File",
+            NewKind::Folder => "New Folder",
+        };
+        let view = cx.weak_entity();
+        let into = parent.clone();
+        let init = NamePrompt {
+            title: title.into(),
+            initial: String::new(),
+            parent,
+            select_stem: false,
+        };
+        name_prompt::open(init, window, cx, move |name, window, cx| {
+            let _ = view.update(cx, |this, cx| {
+                this.create_entry(kind, into, name, window, cx)
+            });
+        });
+    }
+
+    fn create_entry(
+        &mut self,
+        kind: NewKind,
+        parent: PathBuf,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = parent.join(name);
+        let target = path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match kind {
+                        NewKind::File => create_file(&target),
+                        NewKind::Folder => create_dir(&target),
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => this.created(kind, &parent, path, window, cx),
+                Err(e) => this.report(e.to_string(), window, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Show the new entry: open its folder, select it, list again. A new file
+    /// opens in the editor.
+    fn created(
+        &mut self,
+        kind: NewKind,
+        parent: &Path,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.expand(parent);
+        self.model.select(Some(path.clone()));
+        self.invalidate_file_cache(cx);
+        self.after_change(window, cx);
+        self.refresh_dir(parent, cx);
+        if kind == NewKind::File {
+            let _ = self
+                .workspace
+                .update(cx, |ws, cx| ws.open_file(&path, None, window, cx));
+        }
+    }
+
+    /// Ask for the selected entry's new name, then rename it.
+    fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        let Some(parent) = row.path.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        let view = cx.weak_entity();
+        let (from, within) = (row.path.clone(), parent.clone());
+        let init = NamePrompt {
+            title: "Rename".into(),
+            initial: row.name.to_string(),
+            parent,
+            select_stem: !row.is_dir,
+        };
+        name_prompt::open(init, window, cx, move |name, window, cx| {
+            let _ = view.update(cx, |this, cx| {
+                this.rename_entry(from, within, name, window, cx)
+            });
+        });
+    }
+
+    fn rename_entry(
+        &mut self,
+        from: PathBuf,
+        parent: PathBuf,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let to = parent.join(name);
+        if to == from {
+            return;
+        }
+        let (old, new) = (from.clone(), to.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            // Editors hold canonical paths, so they are matched on those.
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    rename_no_replace(&old, &new)
+                        .map(|()| (canonical_entry(&old), canonical_entry(&new)))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok((old, new)) => this.renamed(&from, &to, &parent, (&old, &new), window, cx),
+                Err(e) => this.report(e.to_string(), window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn renamed(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        parent: &Path,
+        canonical: (&Path, &Path),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.remap(from, to);
+        self.model.select(Some(to.to_path_buf()));
+        let _ = self.workspace.update(cx, |ws, cx| {
+            ws.retarget_editors(canonical.0, canonical.1, window, cx);
+            ws.invalidate_file_cache();
+        });
+        self.after_change(window, cx);
+        self.refresh_dir(parent, cx);
+    }
+
+    /// Ask before moving the selected entry to the Trash.
+    fn start_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        let (path, name) = (row.path, row.name.to_string());
+        cx.spawn_in(window, async move |this, cx| {
+            let key = path.clone();
+            let canonical = cx
+                .background_executor()
+                .spawn(async move { canonical_entry(&key) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.ask_trash(path, &canonical, &name, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    fn ask_trash(
+        &mut self,
+        path: PathBuf,
+        canonical: &Path,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let unsaved = self
+            .workspace
+            .upgrade()
+            .is_some_and(|ws| ws.read(cx).has_unsaved_under(canonical, cx));
+        let lines = unsaved
+            .then(|| "It has unsaved changes in an open tab.".to_string())
+            .into_iter()
+            .collect();
+        let question = Prompt {
+            title: format!("Move \u{201c}{name}\u{201d} to Trash?"),
+            lines,
+            buttons: vec![("Move to Trash", Kind::Danger), ("Cancel", Kind::Plain)],
+            initial_focus: 0,
+        };
+        let view = cx.weak_entity();
+        prompt::open(question, window, cx, move |choice, window, cx| {
+            if choice == Some(0) {
+                let _ = view.update(cx, |this, cx| this.trash_entry(path, window, cx));
+            }
+        });
+    }
+
+    fn trash_entry(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let target = path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let trash = TrashDir::home().map_err(TrashError::Io)?;
+                    move_to_trash(&target, &trash)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(_) => this.trashed(&path, window, cx),
+                Err(TrashError::CrossDevice) => this.report(
+                    "This file is on another filesystem. Delete it from a terminal.".to_string(),
+                    window,
+                    cx,
+                ),
+                Err(TrashError::Io(e)) => this.report(e.to_string(), window, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// The entry is gone from its folder; open editors keep their buffer and
+    /// show their own Deleted state when their watcher notices.
+    fn trashed(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_file_cache(cx);
+        if let Some(parent) = path.parent() {
+            self.refresh_dir(parent, cx);
+        }
+        self.after_change(window, cx);
     }
 
     fn handle(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
@@ -376,6 +682,19 @@ impl ExplorerView {
     }
 }
 
+/// `path` with the symlinks in its parent folder resolved, which is how an
+/// editor tab names a file. The entry itself is not followed, and need not
+/// exist (a path that was just renamed away).
+fn canonical_entry(path: &Path) -> PathBuf {
+    match (
+        path.parent().and_then(|p| std::fs::canonicalize(p).ok()),
+        path.file_name(),
+    ) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
 impl Render for ExplorerView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -389,6 +708,10 @@ impl Render for ExplorerView {
             .track_focus(&self.root_focus)
             .on_action(cx.listener(Self::expand))
             .on_action(cx.listener(Self::collapse))
+            .on_action(cx.listener(Self::new_file))
+            .on_action(cx.listener(Self::new_folder))
+            .on_action(cx.listener(Self::rename))
+            .on_action(cx.listener(Self::trash))
             .size_full()
             .flex()
             .flex_col()
