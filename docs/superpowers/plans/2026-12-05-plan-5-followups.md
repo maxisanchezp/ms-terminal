@@ -1,6 +1,6 @@
 # Plan 5 follow-ups (carry into Plan 6+)
 
-Deferred from Plan 5's task and whole-branch reviews, after the final fix wave. None blocked the merge.
+Deferred from Plan 5's task and whole-branch reviews, after the final fix wave. None blocked acceptance.
 
 ## Acceptance still pending
 - The author has not yet run `docs/superpowers/acceptance/2026-12-05-plan-5-checklist.md` (AI usage tab). Failures are fixed forward.

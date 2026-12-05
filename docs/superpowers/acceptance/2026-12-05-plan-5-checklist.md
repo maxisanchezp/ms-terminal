@@ -70,7 +70,7 @@ find ~/.claude/projects -name '*.jsonl' -print0 | xargs -0 cat 2>/dev/null \
 ```
 
 - [ ] Open the Claude Code section, "Today" line. Expect: `out` equals `output` from the one-liner and `in` equals `input` (the tab abbreviates, e.g. 12.3K; the headline is input + output). Do it with no Claude Code session running, otherwise the two numbers drift by seconds.
-- [ ] If they differ, run the same one-liner without the `.timestamp` filters and compare "Last 30 days" is NOT expected to match (only today is). Note the difference in the follow-ups doc; do not paste log lines.
+- [ ] If they differ, note both numbers (not log lines) in the follow-ups doc. Only "Today" is meant to be compared this way.
 - [ ] Day boundary: the one-liner uses your local midnight (UTC-3 here). Expect: a message sent between 21:00 and 23:59 local counts in today's number, not tomorrow's.
 - [ ] No double counting: a resumed session (`claude --resume`) does not make "Today" jump by the whole old history.
 - [ ] "By model" lists your models and "By project" lists project folders as `~/...` paths; the sums are consistent with the totals row.
@@ -103,7 +103,7 @@ WHERE json_extract(data,'\$.role') = 'assistant'
 ```
 
 - [ ] Expect: rows with input / output(+reasoning) / cache read / cache write equal the OpenCode section's "Today" breakdown (`output` in the tab includes reasoning tokens). Use `date -d '29 days ago 00:00'` as the lower bound to check "Last 30 days" (30 days inclusive of today).
-- [ ] If you have not used OpenCode in the last 30 days: the section shows "No usage recorded in the last 30 days." (the usage_dump from Task 6 saw 0 for you).
+- [ ] If you have not used OpenCode in the last 30 days: the section shows "No usage recorded in the last 30 days.".
 - [ ] While OpenCode is running and writing, the tab does not error and does not lock the DB: OpenCode keeps working.
 
 ## 6. Claude limits, opt-in OFF (the default)
