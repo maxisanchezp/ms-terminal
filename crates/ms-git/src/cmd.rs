@@ -161,23 +161,27 @@ impl Git {
         let mut since_cancel_check = Duration::ZERO;
         let mut cancelled = false;
         let mut over_cap = false;
+        let mut wait_err: Option<io::Error> = None;
         let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {}
+                Err(e) => {
+                    wait_err = Some(e);
+                    break reap(&mut child, pid);
+                }
             }
             if cap_hit.load(Ordering::Acquire) {
                 // The reader stopped at the cap: stop git.
                 over_cap = true;
-                kill_group(pid);
-                break child.wait()?;
+                break reap(&mut child, pid);
             }
             since_cancel_check += POLL;
             if since_cancel_check >= CANCEL_POLL {
                 since_cancel_check = Duration::ZERO;
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     cancelled = true;
-                    kill_group(pid);
-                    break child.wait()?;
+                    break reap(&mut child, pid);
                 }
             }
             thread::sleep(POLL);
@@ -188,15 +192,23 @@ impl Git {
         }
         let stdout = out_thread.join().unwrap_or_default();
         let stderr = err_thread.join().unwrap_or_default();
+        if let Some(e) = wait_err {
+            return Err(e.into());
+        }
         if cancelled {
             return Err(GitError::Cancelled);
         }
+        let status = status.ok_or_else(|| io::Error::other("git was not reaped"))?;
         // The reader drops its pipe at the cap, so git may die of SIGPIPE before
         // we kill it; either way the cap flag is the truth.
         let truncated = over_cap || cap_hit.load(Ordering::Acquire);
         let ok = truncated || status.code().is_some_and(|c| ok_codes.contains(&c));
         if !ok {
-            let stderr = String::from_utf8_lossy(&stderr).into_owned();
+            let mut stderr = String::from_utf8_lossy(&stderr).into_owned();
+            if stderr.trim().is_empty() {
+                // Some refusals (e.g. "nothing to commit") are printed on stdout.
+                stderr = String::from_utf8_lossy(&stdout).into_owned();
+            }
             return Err(if needs_terminal(&stderr) {
                 GitError::NeedsTerminal { stderr }
             } else {
@@ -217,6 +229,12 @@ impl Git {
     }
 }
 
+/// Kills the process group and reaps the child, so no process is left behind.
+fn reap(child: &mut std::process::Child, pid: libc::pid_t) -> Option<std::process::ExitStatus> {
+    kill_group(pid);
+    child.wait().ok()
+}
+
 fn kill_group(pid: libc::pid_t) {
     // SAFETY: plain syscall; `pid` is our own child, which is its session and
     // process-group leader after `setsid`.
@@ -226,7 +244,8 @@ fn kill_group(pid: libc::pid_t) {
 }
 
 /// Reads until EOF or until more than `max` bytes were seen. Returns the
-/// bytes (at most `max + 1`) and whether the cap was exceeded.
+/// bytes (at most `max` plus one read chunk, 16 KiB) and whether the cap was
+/// exceeded.
 fn read_capped(r: &mut impl Read, max: usize) -> (Vec<u8>, bool) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
@@ -242,5 +261,52 @@ fn read_capped(r: &mut impl Read, max: usize) -> (Vec<u8>, bool) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => return (buf, false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+    use tempfile::TempDir;
+
+    fn script(dir: &TempDir, name: &str, body: &str) -> PathBuf {
+        let path = dir.path().join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn cancel_kills_running_command() {
+        let dir = TempDir::new().unwrap();
+        let g = Git::system().with_program(script(&dir, "slow.sh", "sleep 30"));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let setter = {
+            let cancel = Arc::clone(&cancel);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                cancel.store(true, Ordering::Relaxed);
+            })
+        };
+        let started = Instant::now();
+        let res = g.run(dir.path(), &[OsStr::new("status")], None, Some(&cancel));
+        setter.join().unwrap();
+        assert!(matches!(res, Err(GitError::Cancelled)), "{res:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn prompt_failure_becomes_needs_terminal() {
+        let dir = TempDir::new().unwrap();
+        let body = "echo \"fatal: could not read Username for 'https://x': terminal prompts disabled\" >&2\nexit 128";
+        let g = Git::system().with_program(script(&dir, "prompt.sh", body));
+        let res = g.run(dir.path(), &[OsStr::new("fetch")], None, None);
+        assert!(
+            matches!(res, Err(GitError::NeedsTerminal { .. })),
+            "{res:?}"
+        );
     }
 }

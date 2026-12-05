@@ -1,9 +1,11 @@
 use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
-use ms_git::{Change, DiffSide, Git, MAX_PATCH_BYTES, Repo};
+use ms_git::{Change, DiffSide, Git, GitError, MAX_PATCH_BYTES, Repo};
 use tempfile::TempDir;
 
 const ENV: [(&str, &str); 7] = [
@@ -144,4 +146,156 @@ fn diff_caps_large_patch() {
     assert!(p.truncated);
     assert!(p.text.len() <= MAX_PATCH_BYTES);
     assert!(p.text.ends_with('\n'));
+}
+
+fn commit_file(dir: &Path, name: &str, content: &str) {
+    fs::write(dir.join(name), content).unwrap();
+    sh(dir, &["add", name]);
+    sh(dir, &["commit", "-q", "-m", "init"]);
+}
+
+fn log_count(dir: &Path) -> usize {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-list", "--count", "HEAD"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+}
+
+#[test]
+fn stage_then_unstage_round_trips() {
+    let (dir, repo) = repo();
+    commit_file(dir.path(), "a.txt", "one\n");
+    fs::write(dir.path().join("a.txt"), "two\n").unwrap();
+    fs::write(dir.path().join("-weird name"), "x").unwrap();
+    let paths = [PathBuf::from("a.txt"), PathBuf::from("-weird name")];
+    repo.stage(&paths).unwrap();
+    let s = repo.status().unwrap();
+    assert!(s.entries.iter().all(|e| e.staged.is_some()), "{s:?}");
+    assert_eq!(s.entries.len(), 2);
+    repo.unstage(&paths, false).unwrap();
+    let s = repo.status().unwrap();
+    assert!(s.entries.iter().all(|e| e.staged.is_none()), "{s:?}");
+}
+
+#[test]
+fn unstage_works_on_unborn_head() {
+    let (dir, repo) = repo();
+    fs::write(dir.path().join("f.txt"), "x").unwrap();
+    let paths = [PathBuf::from("f.txt")];
+    repo.stage(&paths).unwrap();
+    let s = repo.status().unwrap();
+    assert!(s.branch.unborn);
+    assert_eq!(s.entries[0].staged, Some(Change::Added));
+    repo.unstage(&paths, true).unwrap();
+    let s = repo.status().unwrap();
+    assert!(s.entries[0].untracked, "{s:?}");
+}
+
+#[test]
+fn stage_records_deletion() {
+    let (dir, repo) = repo();
+    commit_file(dir.path(), "a.txt", "one\n");
+    fs::remove_file(dir.path().join("a.txt")).unwrap();
+    repo.stage(&[PathBuf::from("a.txt")]).unwrap();
+    let s = repo.status().unwrap();
+    assert_eq!(s.entries[0].staged, Some(Change::Deleted));
+}
+
+#[test]
+fn discard_restores_tracked_and_refuses_untracked() {
+    let (dir, repo) = repo();
+    commit_file(dir.path(), "a.txt", "one\n");
+    fs::write(dir.path().join("a.txt"), "two\n").unwrap();
+    fs::write(dir.path().join("u.txt"), "u").unwrap();
+    let s = repo.status().unwrap();
+    let tracked = s.entries.iter().find(|e| !e.untracked).unwrap();
+    let untracked = s.entries.iter().find(|e| e.untracked).unwrap();
+    repo.discard(tracked).unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "one\n"
+    );
+    match repo.discard(untracked) {
+        Err(GitError::Failed { stderr, .. }) => assert!(stderr.contains("trashed")),
+        other => panic!("{other:?}"),
+    }
+    assert!(dir.path().join("u.txt").exists());
+}
+
+#[test]
+fn commit_multiline_message_and_amend() {
+    let (dir, repo) = repo();
+    assert_eq!(repo.last_commit_message().unwrap(), None);
+    fs::write(dir.path().join("a.txt"), "x").unwrap();
+    repo.stage(&[PathBuf::from("a.txt")]).unwrap();
+    repo.commit("t\n\nbody", false).unwrap();
+    assert_eq!(
+        repo.last_commit_message().unwrap().as_deref(),
+        Some("t\n\nbody\n")
+    );
+    repo.commit("t2", true).unwrap();
+    assert_eq!(log_count(dir.path()), 1);
+    assert_eq!(repo.last_commit_message().unwrap().as_deref(), Some("t2\n"));
+}
+
+#[test]
+fn commit_failure_surfaces_stderr() {
+    let (dir, repo) = repo();
+    commit_file(dir.path(), "a.txt", "x");
+    match repo.commit("nothing", false) {
+        Err(GitError::Failed { stderr, .. }) => {
+            assert!(stderr.contains("nothing"), "{stderr}")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn push_to_local_bare_remote_sets_upstream() {
+    let (dir, repo) = repo();
+    let remote = TempDir::new().unwrap();
+    sh(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+    commit_file(dir.path(), "a.txt", "x");
+    sh(
+        dir.path(),
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    let cancel = AtomicBool::new(false);
+    repo.push(&cancel).unwrap();
+    let s = repo.status().unwrap();
+    assert_eq!(s.branch.upstream.as_deref(), Some("origin/main"));
+    repo.fetch(&cancel).unwrap();
+    repo.pull(&cancel).unwrap();
+}
+
+#[test]
+fn push_without_origin_fails_without_retry() {
+    let (dir, repo) = repo();
+    commit_file(dir.path(), "a.txt", "x");
+    let cancel = AtomicBool::new(false);
+    assert!(matches!(repo.push(&cancel), Err(GitError::Failed { .. })));
+}
+
+#[test]
+fn https_credential_prompt_does_not_hang() {
+    let (dir, repo) = repo();
+    commit_file(dir.path(), "a.txt", "x");
+    sh(
+        dir.path(),
+        &["remote", "add", "origin", "https://127.0.0.1:9/x.git"],
+    );
+    let cancel = AtomicBool::new(false);
+    let started = Instant::now();
+    let res = repo.fetch(&cancel);
+    assert!(
+        matches!(
+            res,
+            Err(GitError::NeedsTerminal { .. } | GitError::Failed { .. })
+        ),
+        "{res:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
 }
