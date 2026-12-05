@@ -19,6 +19,7 @@ use gpui_kit::base::Placement;
 use gpui_kit::base::dock::{DockPlacement, InsertTarget, NodeId, PaneRef, PanelId};
 use gpui_kit::component::dock::{DockArea, DockLayout, DockSkin, PanelHandle};
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::{ActiveTheme as _, TitleBar, WindowExt as _};
 use gpui_kit::*;
 use ms_config::{KEYMAP_FILE, SETTINGS_FILE, config_dir};
@@ -28,13 +29,15 @@ use crate::actions::workspace as act;
 use crate::app_state::{AppState, ensure_config_file};
 use crate::editor::prompt::{self, Kind, Prompt};
 use crate::editor::{EditorView, EditorViewEvent, SaveResult};
+use crate::explorer::view::ExplorerView;
 use crate::palette::{self, Mode};
 use crate::picker::{self, PickerInit};
 use crate::project_search::{ProjectSearchEvent, ProjectSearchView};
+use crate::sidebar::Sidebar;
 use crate::terminal::{TerminalView, TerminalViewEvent};
 use crate::workspace_model::{
-    Dir, PaneRect, QuitDecision, TabKind, neighbour, next_index, quit_decision,
-    should_quit_when_closed, unsaved_lines, zoomed,
+    Dir, PaneRect, QuitDecision, SidebarKind, TabKind, neighbour, next_index, quit_decision,
+    should_quit_when_closed, sidebar_toggle, unsaved_lines, zoomed,
 };
 
 /// What a dock tab holds: a terminal or an editor.
@@ -134,6 +137,12 @@ pub struct Workspace {
     /// The last complete file listing for the open-file picker, and when it
     /// was built. Never a cancelled (partial) listing.
     file_cache: Option<(Arc<FileList>, Instant)>,
+    /// The left panel; not a dock item, so it never enters `tabs`.
+    sidebar: Entity<Sidebar>,
+    /// Which panel the sidebar shows; `None` while it is hidden (always on launch).
+    sidebar_shown: Option<SidebarKind>,
+    /// The tab that had focus when the sidebar took it, to give it back.
+    sidebar_return: Option<PanelId>,
 }
 
 impl Workspace {
@@ -141,12 +150,18 @@ impl Workspace {
         let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
         let dock = cx
             .new(|cx| DockArea::new("main", Some(1), window, cx).with_renderer(DockSkin::new(cx)));
+        let workspace = cx.weak_entity();
+        let explorer = cx.new(|cx| ExplorerView::new(root.clone(), workspace, window, cx));
+        let sidebar = cx.new(|cx| Sidebar::new(explorer, cx));
         let mut this = Self {
             dock,
             root,
             tabs: Vec::new(),
             quit_saving: false,
             file_cache: None,
+            sidebar,
+            sidebar_shown: None,
+            sidebar_return: None,
         };
         // Closing the window goes through the same unsaved-work check as Ctrl+Q.
         let weak = cx.weak_entity();
@@ -324,6 +339,47 @@ impl Workspace {
             .map(|t| &t.item)
             .find(|i| i.has_focus(window, cx))
             .cloned()
+    }
+
+    /// `ToggleExplorer` / `ToggleGitPanel`: show `pressed` (focused), switch to
+    /// it, or hide the sidebar when it is the panel already shown.
+    fn toggle_sidebar(
+        &mut self,
+        pressed: SidebarKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let inside = self.sidebar.read(cx).has_focus_within(window, cx);
+        let next = sidebar_toggle(self.sidebar_shown, pressed);
+        self.sidebar_shown = next;
+        match next {
+            Some(kind) => {
+                if !inside && let Some(item) = self.focused(window, cx) {
+                    self.sidebar_return = Some(item.id());
+                }
+                self.sidebar.update(cx, |s, cx| {
+                    s.set_kind(kind, cx);
+                    s.focus(window, cx);
+                });
+            }
+            None if inside => {
+                let back = self
+                    .sidebar_return
+                    .take()
+                    .and_then(|id| self.item_for(id))
+                    .or_else(|| {
+                        self.groups(cx)
+                            .into_iter()
+                            .find_map(|g| g.active_item().cloned())
+                    })
+                    .or_else(|| self.tabs.first().map(|t| t.item.clone()));
+                if let Some(item) = back {
+                    self.focus_item(&item, window, cx);
+                }
+            }
+            None => {}
+        }
+        cx.notify();
     }
 
     /// cwd for a new terminal: the focused one's last OSC 7 directory, else the root.
@@ -916,6 +972,12 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &act::SearchAllFiles, w, cx| this.search_all_files(w, cx)),
             )
+            .on_action(cx.listener(|this, _: &act::ToggleExplorer, w, cx| {
+                this.toggle_sidebar(SidebarKind::Explorer, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &act::ToggleGitPanel, w, cx| {
+                this.toggle_sidebar(SidebarKind::Git, w, cx)
+            }))
             .on_action(cx.listener(|this, _: &act::NewTerminal, w, cx| this.new_terminal(w, cx)))
             .on_action(cx.listener(|this, _: &act::CloseTab, w, cx| this.close_tab(w, cx)))
             .on_action(cx.listener(|this, _: &act::Quit, w, cx| this.quit_requested(w, cx)))
@@ -964,6 +1026,18 @@ impl Render for Workspace {
                     })
                     .child("ms-terminal"),
             )
-            .child(div().flex_1().min_h_0().child(self.dock.clone()))
+            .child(
+                div().flex_1().min_h_0().child(
+                    h_resizable("workspace")
+                        .child(
+                            resizable_panel()
+                                .size(px(260.))
+                                .size_range(px(180.)..px(560.))
+                                .visible(self.sidebar_shown.is_some())
+                                .child(self.sidebar.clone()),
+                        )
+                        .child(resizable_panel().child(self.dock.clone())),
+                ),
+            )
     }
 }

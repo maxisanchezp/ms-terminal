@@ -1,6 +1,8 @@
 //! Pure explorer tree model: listings in, flat rows and selection out.
 //! Nothing here touches the disk; the view feeds it `ms_files::list_dir` results.
 
+pub mod view;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -32,6 +34,7 @@ fn is_dir_kind(kind: EntryKind) -> bool {
     matches!(kind, EntryKind::Dir | EntryKind::Symlink { to_dir: true })
 }
 
+#[allow(dead_code, reason = "used by the explorer operations in Task 6")]
 /// Rewrites `path` from under `from` to under `to`, if it is `from` or inside it.
 fn rebase(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
     path.strip_prefix(from).ok().map(|rest| to.join(rest))
@@ -72,6 +75,7 @@ impl ExplorerModel {
     /// Returns the new expanded state.
     pub fn toggle(&mut self, dir: &Path) -> bool {
         let now = if self.expanded.remove(dir) {
+            self.select_dir_if_hidden(dir);
             false
         } else {
             self.expanded.insert(dir.to_path_buf());
@@ -89,7 +93,20 @@ impl ExplorerModel {
 
     pub fn collapse(&mut self, dir: &Path) {
         if self.expanded.remove(dir) {
+            self.select_dir_if_hidden(dir);
             self.rebuild();
+        }
+    }
+
+    /// A selection inside a dir that was just collapsed would vanish with its
+    /// row: move it to the dir.
+    fn select_dir_if_hidden(&mut self, dir: &Path) {
+        if self
+            .selected
+            .as_deref()
+            .is_some_and(|sel| sel != dir && sel.starts_with(dir))
+        {
+            self.selected = Some(dir.to_path_buf());
         }
     }
 
@@ -123,6 +140,7 @@ impl ExplorerModel {
         &self.rows
     }
 
+    #[allow(dead_code, reason = "used by the explorer operations in Task 6")]
     pub fn selected(&self) -> Option<&Path> {
         self.selected.as_deref()
     }
@@ -136,6 +154,7 @@ impl ExplorerModel {
         self.rows.iter().position(|r| r.path == sel)
     }
 
+    #[allow(dead_code, reason = "used by the explorer operations in Task 6")]
     /// The selected dir, else the parent of the selected file, else the root.
     pub fn target_dir(&self) -> PathBuf {
         let Some(sel) = self.selected.as_deref() else {
@@ -150,6 +169,7 @@ impl ExplorerModel {
         }
     }
 
+    #[allow(dead_code, reason = "used by the explorer operations in Task 6")]
     /// Rewrites the `from` prefix to `to` in expanded dirs, listings and the
     /// selection after a rename.
     pub fn remap(&mut self, from: &Path, to: &Path) {
@@ -452,5 +472,24 @@ mod tests {
         );
         assert!(m.rows()[0].is_dir);
         assert_eq!(m.rows()[1].name.as_ref(), "b\u{fffd}d");
+    }
+
+    #[test]
+    fn collapse_moves_selection_from_hidden_child_to_dir() {
+        let mut m = model();
+        m.expand(&p("/r/src"));
+        m.set_listing(&p("/r/src"), vec![file("/r/src", "main.rs")]);
+        m.select(Some(p("/r/src/main.rs")));
+        m.collapse(&p("/r/src"));
+        assert_eq!(m.selected(), Some(p("/r/src").as_path()));
+        m.expand(&p("/r/src"));
+        m.select(Some(p("/r/src/main.rs")));
+        assert!(!m.toggle(&p("/r/src")));
+        assert_eq!(m.selected(), Some(p("/r/src").as_path()));
+        // A selection outside the dir stays put.
+        m.select(Some(p("/r/Cargo.toml")));
+        m.expand(&p("/r/src"));
+        m.collapse(&p("/r/src"));
+        assert_eq!(m.selected(), Some(p("/r/Cargo.toml").as_path()));
     }
 }

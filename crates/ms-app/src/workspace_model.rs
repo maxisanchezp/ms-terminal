@@ -115,6 +115,23 @@ pub fn should_quit_when_closed(remaining: &[TabKind]) -> bool {
         .any(|k| matches!(k, TabKind::Terminal | TabKind::Editor))
 }
 
+/// Which panel the left sidebar shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarKind {
+    Explorer,
+    Git,
+}
+
+/// The sidebar after `pressed` was toggled while `shown` was showing: pressing
+/// the shown kind hides it, anything else shows `pressed`.
+pub fn sidebar_toggle(shown: Option<SidebarKind>, pressed: SidebarKind) -> Option<SidebarKind> {
+    if shown == Some(pressed) {
+        None
+    } else {
+        Some(pressed)
+    }
+}
+
 /// How many unsaved names the quit dialog lists before summarising.
 const LISTED_UNSAVED: usize = 8;
 
@@ -293,5 +310,29 @@ mod tests {
         assert_eq!(lines.len(), 9);
         assert_eq!(lines[7], "f7");
         assert_eq!(lines[8], "…and 3 more");
+    }
+
+    #[test]
+    fn toggle_from_hidden_shows_pressed_kind() {
+        assert_eq!(
+            sidebar_toggle(None, SidebarKind::Explorer),
+            Some(SidebarKind::Explorer)
+        );
+    }
+
+    #[test]
+    fn toggle_shown_kind_hides() {
+        assert_eq!(
+            sidebar_toggle(Some(SidebarKind::Git), SidebarKind::Git),
+            None
+        );
+    }
+
+    #[test]
+    fn toggle_other_kind_switches() {
+        assert_eq!(
+            sidebar_toggle(Some(SidebarKind::Explorer), SidebarKind::Git),
+            Some(SidebarKind::Git)
+        );
     }
 }
