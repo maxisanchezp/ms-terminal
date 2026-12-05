@@ -16,7 +16,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, IndexPath, Sizable a
 use gpui_kit::*;
 use ms_files::{DirEntryInfo, list_dir};
 
-use super::{ExplorerModel, Row};
+use super::{Applied, ExplorerModel, Row};
 use crate::actions::explorer as act;
 use crate::editor::watch::{self, WatchHandle};
 use crate::workspace::Workspace;
@@ -223,24 +223,18 @@ impl ExplorerView {
                 }
                 self.generations.remove(&dir);
                 self.listing_tasks.remove(&dir);
-                match result {
-                    Ok(entries) => self.model.set_listing(&dir, entries),
-                    // The directory is gone: collapse it quietly.
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => self.forget(&dir),
-                    // Unreadable. Show it empty rather than ask again forever;
-                    // a dir already listed keeps its last listing.
-                    Err(_) if self.model.needs_listing().contains(&dir) => {
-                        self.model.set_listing(&dir, Vec::new());
-                    }
-                    Err(_) => return,
+                match self.model.apply_listed(&dir, result) {
+                    Applied::Changed => {}
+                    Applied::Forgot => self.drop_pending_under(&dir),
+                    Applied::Unchanged => return,
                 }
                 self.after_change(window, cx);
             }
         }
     }
 
-    fn forget(&mut self, dir: &Path) {
-        self.model.forget(dir);
+    /// Cancel listings requested at or below a dir the model forgot.
+    fn drop_pending_under(&mut self, dir: &Path) {
         self.generations.retain(|d, _| !d.starts_with(dir));
         self.listing_tasks.retain(|d, _| !d.starts_with(dir));
     }

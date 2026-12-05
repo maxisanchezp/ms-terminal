@@ -354,8 +354,8 @@ impl Workspace {
         self.sidebar_shown = next;
         match next {
             Some(kind) => {
-                if !inside && let Some(item) = self.focused(window, cx) {
-                    self.sidebar_return = Some(item.id());
+                if !inside {
+                    self.sidebar_return = self.focused(window, cx).map(|item| item.id());
                 }
                 self.sidebar.update(cx, |s, cx| {
                     s.set_kind(kind, cx);
