@@ -37,8 +37,8 @@ use crate::project_search::{ProjectSearchEvent, ProjectSearchView};
 use crate::sidebar::Sidebar;
 use crate::terminal::{TerminalView, TerminalViewEvent};
 use crate::workspace_model::{
-    Dir, PaneRect, QuitDecision, SidebarKind, TabKind, neighbour, next_index, quit_decision,
-    retarget_path, should_quit_when_closed, sidebar_toggle, unsaved_lines, zoomed,
+    Dir, PaneRect, QuitDecision, SidebarKind, TabKind, neighbour, new_terminal_cwd, next_index,
+    quit_decision, retarget_path, should_quit_when_closed, sidebar_toggle, unsaved_lines, zoomed,
 };
 
 /// What a dock tab holds: a terminal or an editor.
@@ -148,6 +148,8 @@ pub struct Workspace {
     file_cache: Option<(Arc<FileList>, Instant)>,
     /// The left panel; not a dock item, so it never enters `tabs`.
     sidebar: Entity<Sidebar>,
+    /// The explorer inside the sidebar.
+    explorer: Entity<ExplorerView>,
     /// The git panel inside the sidebar. It exists while the sidebar is hidden,
     /// so palette git commands work then.
     git_panel: Entity<GitPanel>,
@@ -165,7 +167,7 @@ impl Workspace {
         let workspace = cx.weak_entity();
         let explorer = cx.new(|cx| ExplorerView::new(root.clone(), workspace.clone(), window, cx));
         let git_panel = cx.new(|cx| GitPanel::new(root.clone(), workspace, window, cx));
-        let sidebar = cx.new(|cx| Sidebar::new(explorer, git_panel.clone(), cx));
+        let sidebar = cx.new(|cx| Sidebar::new(explorer.clone(), git_panel.clone(), cx));
         let mut this = Self {
             dock,
             root,
@@ -173,6 +175,7 @@ impl Workspace {
             quit_saving: false,
             file_cache: None,
             sidebar,
+            explorer,
             git_panel,
             sidebar_shown: None,
             sidebar_return: None,
@@ -406,10 +409,63 @@ impl Workspace {
 
     /// cwd for a new terminal: the focused one's last OSC 7 directory, else the root.
     fn new_terminal_cwd(&self, focused: Option<&Item>, cx: &App) -> PathBuf {
-        focused
+        let inherited = focused
             .and_then(Item::terminal)
-            .and_then(|t| t.read(cx).last_cwd().cloned())
-            .unwrap_or_else(|| self.root.clone())
+            .and_then(|t| t.read(cx).last_cwd().cloned());
+        new_terminal_cwd(inherited.as_deref(), &self.root)
+    }
+
+    /// `workspace::OpenFolder`: pick a folder and make it the root.
+    fn open_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = match picked.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next().map(Ok),
+                Ok(Ok(None)) => None,
+                Ok(Err(e)) => Some(Err(e.to_string())),
+                Err(e) => Some(Err(e.to_string())),
+            };
+            let _ = this.update_in(cx, |this, window, cx| match outcome {
+                Some(Ok(path)) => this.set_root(path, window, cx),
+                Some(Err(e)) => window.push_notification(
+                    Notification::error(format!("Couldn't open the folder picker: {e}")),
+                    cx,
+                ),
+                None => {}
+            });
+        })
+        .detach();
+    }
+
+    /// Make `root` the workspace folder. Existing terminals, editors and
+    /// tabs are untouched; new terminals start here, the explorer and the git
+    /// panel show it and the file picker lists it.
+    pub fn set_root(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let root = match root.canonicalize() {
+            Ok(r) if r.is_dir() => r,
+            Ok(r) => {
+                let message = format!("{} is not a folder", r.display());
+                window.push_notification(Notification::error(message), cx);
+                return;
+            }
+            Err(e) => {
+                let message = format!("Couldn't open {}: {e}", root.display());
+                window.push_notification(Notification::error(message), cx);
+                return;
+            }
+        };
+        self.root = root.clone();
+        self.invalidate_file_cache();
+        self.explorer
+            .update(cx, |e, cx| e.set_root(root.clone(), cx));
+        self.git_panel
+            .update(cx, |p, cx| p.set_root(root, window, cx));
+        cx.notify();
     }
 
     fn group_of(&self, item: &Item, cx: &App) -> Option<NodeId> {
@@ -1120,6 +1176,7 @@ impl Render for Workspace {
                     this.git_action(GitAction::Refresh, w, cx)
                 }),
             )
+            .on_action(cx.listener(|this, _: &act::OpenFolder, w, cx| this.open_folder(w, cx)))
             .on_action(cx.listener(|this, _: &act::NewTerminal, w, cx| this.new_terminal(w, cx)))
             .on_action(cx.listener(|this, _: &act::CloseTab, w, cx| this.close_tab(w, cx)))
             .on_action(cx.listener(|this, _: &act::Quit, w, cx| this.quit_requested(w, cx)))

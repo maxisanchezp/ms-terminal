@@ -3,6 +3,12 @@
 
 use std::path::{Path, PathBuf};
 
+/// cwd for a new terminal: the directory it inherits (the focused terminal's
+/// last OSC 7 one), else the workspace root.
+pub fn new_terminal_cwd(inherited: Option<&Path>, root: &Path) -> PathBuf {
+    inherited.unwrap_or(root).to_path_buf()
+}
+
 /// A direction for moving pane focus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dir {
@@ -162,6 +168,16 @@ pub fn unsaved_lines(names: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
     use std::prelude::v1::test;
+
+    #[test]
+    fn new_terminal_uses_inherited_cwd_else_root() {
+        let root = Path::new("/work/root");
+        assert_eq!(
+            new_terminal_cwd(Some(Path::new("/work/other")), root),
+            PathBuf::from("/work/other")
+        );
+        assert_eq!(new_terminal_cwd(None, root), PathBuf::from("/work/root"));
+    }
 
     const L: PaneRect = PaneRect {
         x: 0.0,
