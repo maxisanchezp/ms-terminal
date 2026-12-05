@@ -56,6 +56,6 @@ Deferred from Plan 4's task and whole-branch reviews. None blocked the merge.
 - Carried from Plan 3 and still open: crash safety for unsaved edits, the failed-terminal tab focus, and the other items in `docs/superpowers/plans/2026-11-27-plan-3-followups.md` that Plan 4 did not touch.
 
 ## Router / docs
-- The `input_router.rs` doc line "Dialog, PopupMenu and Command stay overlays" is indented under the GitDiff bullet.
-- A blank line is missing before the new router tests.
-- The router tests do not assert that `Dialog` and `Command` stay overlays under the new `Explorer`, `GitPanel` and `GitDiff` contexts.
+- ~~The `input_router.rs` doc line "Dialog, PopupMenu and Command stay overlays" is indented under the GitDiff bullet.~~ (done in Plan 5)
+- ~~A blank line is missing before the new router tests.~~ (done in Plan 5)
+- ~~The router tests do not assert that `Dialog` and `Command` stay overlays under the new `Explorer`, `GitPanel` and `GitDiff` contexts.~~ (done in Plan 5)

@@ -78,6 +78,7 @@ impl CommandRegistry {
             ("git::Pull", "Git: Pull"),
             ("git::Push", "Git: Push"),
             ("git::Refresh", "Git: Refresh"),
+            ("usage::Open", "Open AI Usage"),
         ] {
             r.register(id, title);
         }
