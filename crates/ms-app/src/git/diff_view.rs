@@ -361,8 +361,14 @@ mod tests {
     fn changed_patch_replaces_view() {
         let a = fingerprint(&Ok(("diff --git a b", false)));
         assert!(!keeps_view(None, a));
-        assert!(!keeps_view(Some(a), fingerprint(&Ok(("diff --git a c", false)))));
-        assert!(!keeps_view(Some(a), fingerprint(&Ok(("diff --git a b", true)))));
+        assert!(!keeps_view(
+            Some(a),
+            fingerprint(&Ok(("diff --git a c", false)))
+        ));
+        assert!(!keeps_view(
+            Some(a),
+            fingerprint(&Ok(("diff --git a b", true)))
+        ));
         assert!(!keeps_view(Some(a), fingerprint(&Err("diff --git a b"))));
     }
 
