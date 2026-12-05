@@ -415,9 +415,10 @@ impl ProjectSearchView {
         !finished
     }
 
-    /// A toggle changed: show the results of the same text under the new mode.
+    /// A toggle changed: search the query field's current text under the new mode.
     fn rerun(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = self.last_query.clone().filter(|t| !t.is_empty()) {
+        let field = self.query.read(cx).value().to_string();
+        if let Some(text) = rerun_text(&field, self.last_query.as_deref()) {
             self.run(text, window, cx);
         }
     }
@@ -611,5 +612,34 @@ impl Render for ProjectSearchView {
                     .min_h_0()
                     .child(List::new(&self.list).size_full()),
             )
+    }
+}
+
+/// What a toggle re-runs: the field as it is now, so edits that were never
+/// submitted count. An empty field has nothing to search. `_last` is the
+/// previously submitted query, deliberately not used.
+fn rerun_text(field: &str, _last: Option<&str>) -> Option<String> {
+    (!field.is_empty()).then(|| field.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::prelude::v1::test;
+
+    use super::rerun_text;
+
+    #[test]
+    fn toggle_reruns_current_text() {
+        assert_eq!(
+            rerun_text("edited", Some("submitted")),
+            Some("edited".to_string())
+        );
+        assert_eq!(rerun_text("edited", None), Some("edited".to_string()));
+    }
+
+    #[test]
+    fn toggle_with_empty_field_does_nothing() {
+        assert_eq!(rerun_text("", Some("submitted")), None);
+        assert_eq!(rerun_text("", None), None);
     }
 }
