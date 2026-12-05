@@ -141,6 +141,21 @@ pub fn parse_usage_response(body: &str) -> Result<Vec<LimitWindow>, LimitsError>
     Ok(out)
 }
 
+/// curl arguments. `-q` must come first: curl only honours it as the first
+/// argument, and it keeps a user `~/.curlrc` (verbose/trace) from echoing the
+/// bearer token to stderr or disk.
+pub fn curl_args() -> [&'static str; 7] {
+    [
+        "-q",
+        "--silent",
+        "--show-error",
+        "--max-time",
+        "15",
+        "--config",
+        "-",
+    ]
+}
+
 /// Blocking; the only function here that spawns a process.
 pub fn fetch_claude_limits(
     credentials: &Path,
@@ -148,14 +163,7 @@ pub fn fetch_claude_limits(
 ) -> Result<Vec<LimitWindow>, LimitsError> {
     let token = read_access_token(credentials, now_ms)?;
     let mut child = Command::new("curl")
-        .args([
-            "--silent",
-            "--show-error",
-            "--max-time",
-            "15",
-            "--config",
-            "-",
-        ])
+        .args(curl_args())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -277,7 +285,54 @@ mod tests {
     }
 
     #[test]
+    fn curl_args_disable_curlrc_first() {
+        assert_eq!(curl_args()[0], "-q");
+        assert_eq!(
+            curl_args(),
+            [
+                "-q",
+                "--silent",
+                "--show-error",
+                "--max-time",
+                "15",
+                "--config",
+                "-"
+            ]
+        );
+    }
+
+    #[test]
+    fn interpret_curl_edge_shapes() {
+        assert_eq!(interpret_curl(true, "\n200", ""), Ok(String::new()));
+        // No newline before the status code: the write-out is missing.
+        assert_eq!(
+            interpret_curl(true, "200", ""),
+            Err(LimitsError::BadResponse)
+        );
+    }
+
+    #[test]
     fn display_texts_are_exact() {
+        assert_eq!(
+            LimitsError::Expired.to_string(),
+            "Claude Code sign-in expired. Run claude to refresh it."
+        );
+        assert_eq!(
+            LimitsError::Unauthorized.to_string(),
+            "Claude rejected the stored sign-in. Run claude to refresh it."
+        );
+        assert_eq!(
+            LimitsError::RateLimited.to_string(),
+            "Claude's usage endpoint is rate limiting; will retry."
+        );
+        assert_eq!(
+            LimitsError::CurlMissing.to_string(),
+            "curl not found on PATH."
+        );
+        assert_eq!(
+            LimitsError::BadResponse.to_string(),
+            "Unexpected response from Claude's usage endpoint (unofficial, may have changed)."
+        );
         assert_eq!(
             LimitsError::NotSignedIn.to_string(),
             "No Claude Code sign-in found."

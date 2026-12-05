@@ -22,8 +22,8 @@ use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 use ms_usage::{
-    Availability, LimitWindow, RefreshOptions, Row, Summary, Tokens, Tool, ToolReport, UsageEngine,
-    UsagePaths, limit_status,
+    Availability, LimitWindow, LimitsFetcher, RefreshOptions, Row, Summary, Tokens, Tool,
+    ToolReport, UsageEngine, UsagePaths, limit_status,
 };
 
 use super::format::{day_label, format_tokens, limit_line, tilde};
@@ -68,6 +68,9 @@ pub struct UsageView {
     in_flight: bool,
     pending_force: bool,
     refresh_task: Task<()>,
+    /// The Claude limits fetch (curl) runs on its own so a slow network never
+    /// delays the log refreshes. Dropping the view cancels it.
+    limits_task: Task<()>,
     /// Dropping the view cancels the poll.
     _poll: Task<()>,
     root_focus: FocusHandle,
@@ -108,6 +111,7 @@ impl UsageView {
             in_flight: false,
             pending_force: false,
             refresh_task: Task::ready(()),
+            limits_task: Task::ready(()),
             _poll: poll,
             root_focus: cx.focus_handle(),
             painted_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -144,25 +148,72 @@ impl UsageView {
             force,
         };
         self.refresh_task = cx.spawn(async move |this, cx| {
-            let reports = cx
+            let (reports, due) = cx
                 .background_spawn(async move {
                     let now_ms = chrono::Utc::now().timestamp_millis();
                     // A poisoned lock only means an earlier refresh panicked.
                     let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
-                    engine.refresh(now_ms, &chrono::Local, opts)
+                    let reports = engine.refresh(now_ms, &chrono::Local, opts);
+                    let due = engine.claude_limits_due(now_ms, opts);
+                    (reports, due.map(|fetcher| (fetcher, now_ms)))
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| this.apply(reports, cx));
+            let _ = this.update(cx, |this, cx| this.apply(reports, due, cx));
         });
     }
 
-    fn apply(&mut self, reports: Vec<ToolReport>, cx: &mut Context<Self>) {
+    fn apply(
+        &mut self,
+        reports: Vec<ToolReport>,
+        due: Option<(LimitsFetcher, i64)>,
+        cx: &mut Context<Self>,
+    ) {
         self.reports = Some(reports);
         self.updated_at = Some(chrono::Utc::now().timestamp_millis());
         self.in_flight = false;
+        if let Some((fetcher, now_ms)) = due {
+            self.fetch_claude_limits(fetcher, now_ms, cx);
+        }
         cx.notify();
         if std::mem::take(&mut self.pending_force) {
             self.refresh(true, cx);
+        }
+    }
+}
+
+impl UsageView {
+    /// Runs the blocking fetch in the background, outside the engine lock,
+    /// then records the outcome and patches the Claude report.
+    fn fetch_claude_limits(&mut self, fetcher: LimitsFetcher, now_ms: i64, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        self.limits_task = cx.spawn(async move |this, cx| {
+            let shown = cx
+                .background_spawn(async move {
+                    let result = fetcher(now_ms);
+                    let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
+                    engine.record_claude_limits(result)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| this.apply_claude_limits(shown, cx));
+        });
+    }
+
+    fn apply_claude_limits(
+        &mut self,
+        (limits, note): (Vec<LimitWindow>, Option<String>),
+        cx: &mut Context<Self>,
+    ) {
+        let claude = self
+            .reports
+            .iter_mut()
+            .flatten()
+            .find(|r| r.tool == Tool::ClaudeCode);
+        if let Some(report) = claude {
+            report.limits = limits;
+            report.limits_note = note;
+            cx.notify();
         }
     }
 }
@@ -266,11 +317,17 @@ fn limit_row(ix: usize, w: &LimitWindow, now_s: i64, cx: &App) -> impl IntoEleme
         .child(muted(limit_line(&status), cx))
 }
 
-fn totals(summary: &Summary) -> DescriptionList {
+fn totals(summary: &Summary, cx: &App) -> DescriptionList {
+    let muted_fg = cx.theme().muted_foreground;
     let item = |label: &'static str, t: &Tokens| {
         let value = v_flex()
             .child(format!("{} tokens", format_tokens(t.fresh())))
-            .child(div().text_xs().child(token_breakdown(t)))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child(token_breakdown(t)),
+            )
             .into_any_element();
         (label, value)
     };
@@ -368,7 +425,7 @@ impl UsageView {
         if matches!(report.availability, Availability::Ready) && summary.last_30_days.is_zero() {
             return col.child(muted("No usage recorded in the last 30 days.", cx));
         }
-        col = col.child(totals(summary));
+        col = col.child(totals(summary, cx));
         if let Some(chart) = daily_chart(summary) {
             col = col.child(
                 v_flex()

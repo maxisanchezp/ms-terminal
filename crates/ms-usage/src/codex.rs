@@ -1,6 +1,6 @@
 //! Codex provider: `~/.codex/sessions/YYYY/MM/DD/*.jsonl`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 
@@ -156,12 +156,15 @@ impl Derived {
         if let (Some(limits), Some(at_ms)) = (payload.rate_limits, at_ms)
             && self.rate.as_ref().is_none_or(|(known, _)| at_ms >= *known)
         {
-            let windows = [limits.primary, limits.secondary]
+            let windows: Vec<LimitWindow> = [limits.primary, limits.secondary]
                 .into_iter()
                 .flatten()
                 .filter_map(RawWindow::into_limit)
                 .collect();
-            self.rate = Some((at_ms, windows));
+            // A snapshot without any complete window must not hide an older one.
+            if !windows.is_empty() {
+                self.rate = Some((at_ms, windows));
+            }
         }
     }
 }
@@ -228,7 +231,8 @@ impl Provider for CodexProvider {
             Err(e) => return Availability::Failed(format!("can't read logs: {e}")),
         }
         let before = self.files.len();
-        self.files.retain(|path, _| found.contains(path));
+        let present: HashSet<&PathBuf> = found.iter().collect();
+        self.files.retain(|path, _| present.contains(path));
         let mut changed = self.files.len() != before;
         for path in found {
             let state = self.files.entry(path.clone()).or_default();
@@ -477,6 +481,29 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn snapshot_without_windows_does_not_hide_older_limits() {
+        let old = token_count_with(
+            "2026-12-05T09:00:00.000Z",
+            "null",
+            &rate(
+                r#"{"used_percent":10.0,"window_minutes":300,"resets_at":111}"#,
+                "null",
+            ),
+        );
+        let empty = token_count_with("2026-12-05T11:00:00.000Z", "null", &rate("null", "null"));
+        let incomplete = token_count_with(
+            "2026-12-05T12:00:00.000Z",
+            "null",
+            &rate(r#"{"used_percent":50.0,"window_minutes":300}"#, "null"),
+        );
+        let (_d, _f, mut p) = setup(&[old, empty, incomplete]);
+        p.refresh();
+        let limits = p.limits();
+        assert_eq!(limits.len(), 1);
+        assert_eq!(limits[0].used_percent, 10.0);
     }
 
     #[test]

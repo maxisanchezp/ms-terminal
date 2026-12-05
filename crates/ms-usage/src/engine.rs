@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use chrono::TimeZone;
 
@@ -15,6 +16,8 @@ pub const CODEX_NO_LIMITS: &str = "No rate-limit data in the Codex logs yet.";
 
 /// Minimum gap between two Claude usage fetches, unless forced.
 const FETCH_INTERVAL_MS: i64 = 60_000;
+/// Minimum gap even for a forced fetch.
+const FORCED_FETCH_INTERVAL_MS: i64 = 10_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct UsagePaths {
@@ -53,12 +56,16 @@ pub struct ToolReport {
     pub limits_note: Option<String>,
 }
 
-pub type LimitsFetcher = Box<dyn FnMut(i64) -> Result<Vec<LimitWindow>, LimitsError> + Send>;
+/// Blocking (curl); run it off the engine lock, never on the UI thread.
+pub type LimitsFetcher = Arc<dyn Fn(i64) -> Result<Vec<LimitWindow>, LimitsError> + Send + Sync>;
 
 /// Claude limits state: the last attempt and the last successful windows,
 /// kept apart so a failed fetch never drops good data.
 #[derive(Default)]
 struct ClaudeLimits {
+    /// True while the opt-in is on; results recorded after it turned off are dropped.
+    enabled: bool,
+    fetch_in_flight: bool,
     last_attempt_ms: Option<i64>,
     good: Vec<LimitWindow>,
     note: Option<String>,
@@ -79,7 +86,7 @@ impl UsageEngine {
                 Box::new(CodexProvider::new(paths.codex_home.join("sessions"))),
                 Box::new(OpenCodeProvider::new(paths.opencode_db.clone())),
             ],
-            Box::new(move |now| fetch_claude_limits(&credentials, now)),
+            Arc::new(move |now| fetch_claude_limits(&credentials, now)),
         )
     }
 
@@ -91,14 +98,14 @@ impl UsageEngine {
         }
     }
 
-    /// Blocking: reads logs and may spawn `curl`. Reports follow `Tool::ALL`.
+    /// Blocking: reads logs only; never spawns `curl`. Reports follow `Tool::ALL`.
     pub fn refresh<Tz: TimeZone>(
         &mut self,
         now_ms: i64,
         tz: &Tz,
         opts: RefreshOptions,
     ) -> Vec<ToolReport> {
-        self.refresh_claude_limits(now_ms, opts);
+        self.apply_claude_opt_in(opts);
         let mut reports: Vec<ToolReport> = self
             .providers
             .iter_mut()
@@ -128,30 +135,64 @@ impl UsageEngine {
         reports
     }
 
-    fn refresh_claude_limits(&mut self, now_ms: i64, opts: RefreshOptions) {
-        if !opts.claude_limits_opt_in {
+    /// Opt-out resets the cached state and shows the hint; opt-in keeps it.
+    fn apply_claude_opt_in(&mut self, opts: RefreshOptions) {
+        if opts.claude_limits_opt_in {
+            self.claude.enabled = true;
+        } else {
             self.claude = ClaudeLimits {
                 note: Some(CLAUDE_LIMITS_OFF.to_owned()),
                 ..ClaudeLimits::default()
             };
-            return;
         }
-        let due = opts.force
-            || self
-                .claude
-                .last_attempt_ms
-                .is_none_or(|at| now_ms.saturating_sub(at) >= FETCH_INTERVAL_MS);
+    }
+
+    /// The fetcher to run (off any lock) when a Claude limits fetch is due.
+    /// Marks the fetch in flight; pair it with `record_claude_limits`.
+    pub fn claude_limits_due(
+        &mut self,
+        now_ms: i64,
+        opts: RefreshOptions,
+    ) -> Option<LimitsFetcher> {
+        if !opts.claude_limits_opt_in || self.claude.fetch_in_flight {
+            return None;
+        }
+        let min_gap = if opts.force {
+            FORCED_FETCH_INTERVAL_MS
+        } else {
+            FETCH_INTERVAL_MS
+        };
+        let due = self.claude.last_attempt_ms.is_none_or(|at| {
+            let gap = now_ms.saturating_sub(at);
+            // A negative gap means the clock stepped back.
+            gap < 0 || gap >= min_gap
+        });
         if !due {
-            return;
+            return None;
         }
+        self.claude.enabled = true;
         self.claude.last_attempt_ms = Some(now_ms);
-        match (self.fetcher)(now_ms) {
+        self.claude.fetch_in_flight = true;
+        Some(self.fetcher.clone())
+    }
+
+    /// Stores a fetch outcome and returns what the Claude report shows now.
+    pub fn record_claude_limits(
+        &mut self,
+        result: Result<Vec<LimitWindow>, LimitsError>,
+    ) -> (Vec<LimitWindow>, Option<String>) {
+        if !self.claude.enabled {
+            return (Vec::new(), Some(CLAUDE_LIMITS_OFF.to_owned()));
+        }
+        self.claude.fetch_in_flight = false;
+        match result {
             Ok(windows) => {
                 self.claude.good = windows;
                 self.claude.note = None;
             }
             Err(e) => self.claude.note = Some(e.to_string()),
         }
+        (self.claude.good.clone(), self.claude.note.clone())
     }
 }
 
@@ -212,7 +253,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(0u32));
         let counter = calls.clone();
         let script: Script = Arc::new(Mutex::new(script));
-        let fetcher: LimitsFetcher = Box::new(move |_now| {
+        let fetcher: LimitsFetcher = Arc::new(move |_now| {
             *counter.lock().unwrap() += 1;
             let mut s = script.lock().unwrap();
             if s.is_empty() {
@@ -251,75 +292,118 @@ mod tests {
         assert_send::<UsageEngine>();
     }
 
+    fn forced() -> RefreshOptions {
+        RefreshOptions {
+            claude_limits_opt_in: true,
+            force: true,
+        }
+    }
+
+    fn claude_limits(r: &[ToolReport]) -> (Vec<LimitWindow>, Option<String>) {
+        let c = report(r, Tool::ClaudeCode);
+        (c.limits.clone(), c.limits_note.clone())
+    }
+
     #[test]
-    fn opt_out_never_calls_fetcher_and_sets_hint() {
+    fn refresh_never_calls_fetcher() {
+        let (fetcher, calls) = counting(vec![]);
+        let mut engine = UsageEngine::with_parts(all_fakes(), fetcher);
+        let r = engine.refresh(0, &Utc, ON);
+        engine.refresh(100_000, &Utc, forced());
+        assert_eq!(*calls.lock().unwrap(), 0);
+        assert_eq!(claude_limits(&r), (vec![], None));
+    }
+
+    #[test]
+    fn opt_out_sets_hint_and_due_is_none() {
         let (fetcher, calls) = counting(vec![]);
         let mut engine = UsageEngine::with_parts(all_fakes(), fetcher);
         let reports = engine.refresh(1_000_000, &Utc, OFF);
         let claude = report(&reports, Tool::ClaudeCode);
-        assert_eq!(*calls.lock().unwrap(), 0);
         assert!(claude.limits.is_empty());
         assert_eq!(claude.limits_note.as_deref(), Some(CLAUDE_LIMITS_OFF));
+        assert!(engine.claude_limits_due(1_000_000, OFF).is_none());
+        assert_eq!(*calls.lock().unwrap(), 0);
     }
 
     #[test]
-    fn opt_out_clears_cached_windows() {
-        let (fetcher, _calls) = counting(vec![]);
-        let mut engine = UsageEngine::with_parts(all_fakes(), fetcher);
-        let reports = engine.refresh(0, &Utc, ON);
-        assert_eq!(report(&reports, Tool::ClaudeCode).limits.len(), 1);
-        let reports = engine.refresh(1_000, &Utc, OFF);
-        assert!(report(&reports, Tool::ClaudeCode).limits.is_empty());
-    }
-
-    #[test]
-    fn opt_in_fetches_at_most_once_a_minute_unless_forced() {
+    fn due_at_most_once_a_minute() {
         let (fetcher, calls) = counting(vec![]);
         let mut engine = UsageEngine::with_parts(all_fakes(), fetcher);
         let t = 10_000_000;
-        engine.refresh(t, &Utc, ON);
-        engine.refresh(t + 30_000, &Utc, ON);
-        engine.refresh(t + 61_000, &Utc, ON);
-        engine.refresh(
-            t + 62_000,
-            &Utc,
-            RefreshOptions {
-                claude_limits_opt_in: true,
-                force: true,
-            },
-        );
-        assert_eq!(*calls.lock().unwrap(), 3);
+        let f = engine.claude_limits_due(t, ON).expect("first is due");
+        assert_eq!(f(t), Ok(vec![win("5h", 1.0)]));
+        engine.record_claude_limits(Ok(vec![win("5h", 1.0)]));
+        assert!(engine.claude_limits_due(t + 30_000, ON).is_none());
+        assert!(engine.claude_limits_due(t + 61_000, ON).is_some());
+        assert_eq!(*calls.lock().unwrap(), 1);
     }
 
     #[test]
-    fn fetch_error_keeps_last_good_windows_with_note() {
-        let (fetcher, _calls) = counting(vec![
-            Ok(vec![win("5h", 40.0)]),
-            Err(LimitsError::Network("down".into())),
-            Ok(vec![win("5h", 50.0)]),
-        ]);
+    fn force_has_10s_minimum_gap() {
+        let (fetcher, _) = counting(vec![]);
         let mut engine = UsageEngine::with_parts(all_fakes(), fetcher);
-        let r = engine.refresh(0, &Utc, ON);
-        assert_eq!(report(&r, Tool::ClaudeCode).limits_note, None);
+        let t = 10_000_000;
+        assert!(engine.claude_limits_due(t, ON).is_some());
+        engine.record_claude_limits(Ok(vec![]));
+        assert!(engine.claude_limits_due(t + 5_000, forced()).is_none());
+        assert!(engine.claude_limits_due(t + 11_000, forced()).is_some());
+    }
 
-        let r = engine.refresh(61_000, &Utc, ON);
-        let claude = report(&r, Tool::ClaudeCode);
-        assert_eq!(claude.limits, vec![win("5h", 40.0)]);
-        assert_eq!(
-            claude.limits_note.as_deref(),
-            Some(LimitsError::Network("down".into()).to_string().as_str())
-        );
+    #[test]
+    fn no_second_fetch_while_in_flight() {
+        let (fetcher, _) = counting(vec![]);
+        let mut engine = UsageEngine::with_parts(all_fakes(), fetcher);
+        assert!(engine.claude_limits_due(0, ON).is_some());
+        assert!(engine.claude_limits_due(100_000, ON).is_none());
+        assert!(engine.claude_limits_due(100_000, forced()).is_none());
+        engine.record_claude_limits(Ok(vec![]));
+        assert!(engine.claude_limits_due(100_000, ON).is_some());
+    }
 
-        // Throttled refresh still shows the last attempt's outcome.
+    #[test]
+    fn record_error_keeps_last_good_windows_with_note() {
+        let (fetcher, _) = counting(vec![]);
+        let mut engine = UsageEngine::with_parts(all_fakes(), fetcher);
+        engine.refresh(0, &Utc, ON);
+        engine.claude_limits_due(0, ON).unwrap();
+        let shown = engine.record_claude_limits(Ok(vec![win("5h", 40.0)]));
+        assert_eq!(shown, (vec![win("5h", 40.0)], None));
+
+        engine.claude_limits_due(61_000, ON).unwrap();
+        let err = LimitsError::Network("down".into());
+        let shown = engine.record_claude_limits(Err(err.clone()));
+        assert_eq!(shown, (vec![win("5h", 40.0)], Some(err.to_string())));
+
+        // A later log refresh keeps showing the last outcome.
         let r = engine.refresh(70_000, &Utc, ON);
-        let claude = report(&r, Tool::ClaudeCode);
-        assert_eq!(claude.limits, vec![win("5h", 40.0)]);
-        assert!(claude.limits_note.is_some());
+        assert_eq!(claude_limits(&r), shown);
 
-        let r = engine.refresh(130_000, &Utc, ON);
-        let claude = report(&r, Tool::ClaudeCode);
-        assert_eq!(claude.limits, vec![win("5h", 50.0)]);
-        assert_eq!(claude.limits_note, None);
+        engine.claude_limits_due(130_000, ON).unwrap();
+        let shown = engine.record_claude_limits(Ok(vec![win("5h", 50.0)]));
+        assert_eq!(shown, (vec![win("5h", 50.0)], None));
+    }
+
+    #[test]
+    fn record_after_opt_out_is_ignored() {
+        let (fetcher, _) = counting(vec![]);
+        let mut engine = UsageEngine::with_parts(all_fakes(), fetcher);
+        engine.refresh(0, &Utc, ON);
+        engine.claude_limits_due(0, ON).unwrap();
+        engine.refresh(1_000, &Utc, OFF);
+        let shown = engine.record_claude_limits(Ok(vec![win("5h", 9.0)]));
+        assert_eq!(shown, (vec![], Some(CLAUDE_LIMITS_OFF.to_owned())));
+        let r = engine.refresh(2_000, &Utc, OFF);
+        assert!(report(&r, Tool::ClaudeCode).limits.is_empty());
+    }
+
+    #[test]
+    fn backwards_clock_counts_as_due() {
+        let (fetcher, _) = counting(vec![]);
+        let mut engine = UsageEngine::with_parts(all_fakes(), fetcher);
+        assert!(engine.claude_limits_due(10_000_000, ON).is_some());
+        engine.record_claude_limits(Ok(vec![]));
+        assert!(engine.claude_limits_due(5_000_000, ON).is_some());
     }
 
     #[test]

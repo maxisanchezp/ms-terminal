@@ -32,14 +32,10 @@ struct Message {
 
 #[derive(Deserialize, Default)]
 struct Usage {
-    #[serde(default)]
-    input_tokens: u64,
-    #[serde(default)]
-    output_tokens: u64,
-    #[serde(default)]
-    cache_read_input_tokens: u64,
-    #[serde(default)]
-    cache_creation_input_tokens: u64,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
 }
 
 pub fn parse_claude_line(line: &[u8]) -> Option<(String, UsageRecord)> {
@@ -59,10 +55,10 @@ pub fn parse_claude_line(line: &[u8]) -> Option<(String, UsageRecord)> {
         return None;
     }
     let tokens = Tokens {
-        input: usage.input_tokens,
-        output: usage.output_tokens,
-        cache_read: usage.cache_read_input_tokens,
-        cache_write: usage.cache_creation_input_tokens,
+        input: usage.input_tokens.unwrap_or(0),
+        output: usage.output_tokens.unwrap_or(0),
+        cache_read: usage.cache_read_input_tokens.unwrap_or(0),
+        cache_write: usage.cache_creation_input_tokens.unwrap_or(0),
     };
     if tokens.is_zero() {
         return None;
@@ -108,7 +104,8 @@ impl ClaudeProvider {
     /// Reads what was appended everywhere. Returns true when the derived
     /// state is stale and must be rebuilt from scratch.
     fn read_all(&mut self, found: &[PathBuf]) -> bool {
-        if self.files.keys().any(|known| !found.contains(known)) {
+        let present: HashSet<&PathBuf> = found.iter().collect();
+        if self.files.keys().any(|known| !present.contains(known)) {
             return true;
         }
         for path in found {
@@ -241,6 +238,43 @@ mod tests {
         assert!(parse_claude_line(b"{\"type\":\"assistant\",").is_none());
         assert!(parse_claude_line(b"not json at all").is_none());
         assert!(parse_claude_line(b"").is_none());
+    }
+
+    #[test]
+    fn explicit_null_usage_field_counts_as_zero() {
+        let l = line("m1", Some("r1"), TS, 10, 20).replace(
+            "\"cache_read_input_tokens\":7",
+            "\"cache_read_input_tokens\":null",
+        );
+        let (_, rec) = parse_claude_line(l.as_bytes()).unwrap();
+        assert_eq!(
+            rec.tokens,
+            Tokens {
+                input: 10,
+                output: 20,
+                cache_read: 0,
+                cache_write: 3
+            }
+        );
+    }
+
+    #[test]
+    fn partial_last_line_counted_once_when_completed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("proj/s.jsonl");
+        let l = line("m1", Some("r1"), TS, 10, 20);
+        let (head, rest) = l.split_at(l.len() / 2);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, head).unwrap();
+        let mut p = ClaudeProvider::new(dir.path().to_path_buf());
+        assert_eq!(p.refresh(), Availability::Ready);
+        assert_eq!(p.records().len(), 0);
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(f, "{rest}").unwrap();
+        p.refresh();
+        assert_eq!(p.records().len(), 1);
+        p.refresh();
+        assert_eq!(p.records().len(), 1);
     }
 
     #[test]
