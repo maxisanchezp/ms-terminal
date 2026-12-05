@@ -3,6 +3,7 @@
 //! UI-free; every IO call blocks, so run it on a background thread.
 
 mod claude;
+mod claude_limits;
 mod codex;
 mod discover;
 mod limits;
@@ -13,6 +14,10 @@ mod summary;
 pub mod tail;
 
 pub use claude::{ClaudeProvider, parse_claude_line};
+pub use claude_limits::{
+    LimitsError, curl_config, fetch_claude_limits, interpret_curl, parse_usage_response,
+    read_access_token,
+};
 pub use codex::CodexProvider;
 pub use limits::{LimitStatus, limit_status, window_label};
 pub use model::{Availability, LimitWindow, Tokens, Tool, UsageRecord};
