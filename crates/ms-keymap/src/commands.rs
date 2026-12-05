@@ -66,6 +66,18 @@ impl CommandRegistry {
             ("workspace::Quit", "Quit"),
             ("theme::Select", "Select Theme"),
             ("terminal::Clear", "Clear Scrollback"),
+            ("workspace::OpenFolder", "Open Folder"),
+            ("explorer::NewFile", "New File"),
+            ("explorer::NewFolder", "New Folder"),
+            ("explorer::Rename", "Rename"),
+            ("explorer::Trash", "Move to Trash"),
+            ("explorer::Expand", "Expand Folder"),
+            ("explorer::Collapse", "Collapse Folder"),
+            ("git::Commit", "Git: Commit"),
+            ("git::Fetch", "Git: Fetch"),
+            ("git::Pull", "Git: Pull"),
+            ("git::Push", "Git: Push"),
+            ("git::Refresh", "Git: Refresh"),
         ] {
             r.register(id, title);
         }

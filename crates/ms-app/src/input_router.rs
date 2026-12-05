@@ -15,12 +15,15 @@ use crate::keys::{is_text_input, to_ms_keystroke};
 use crate::terminal::TerminalView;
 
 /// Contexts that belong to this app, outermost first.
-const OURS: [&str; 5] = [
+const OURS: [&str; 8] = [
     "Workspace",
     "Editor",
     "Terminal",
     "TerminalSearch",
     "ProjectSearch",
+    "Explorer",
+    "GitPanel",
+    "GitDiff",
 ];
 
 /// Contexts of gpui-kit that sit above the focused view and are NOT overlays.
@@ -88,7 +91,7 @@ fn primary(ctx: &KeyContext) -> Option<&str> {
     ctx.primary().map(|e| e.key.as_ref())
 }
 
-/// Our contexts (`Workspace`, `Editor`, `Terminal`, `TerminalSearch`, `ProjectSearch`), in stack order (outer to inner).
+/// Our contexts (`Workspace`, `Editor`, `Terminal`, `TerminalSearch`, `ProjectSearch`, `Explorer`, `GitPanel`, `GitDiff`), in stack order (outer to inner).
 pub fn context_stack(ctx: &[KeyContext]) -> Vec<&'static str> {
     ctx.iter()
         .filter_map(|c| {
@@ -109,6 +112,13 @@ pub fn context_stack(ctx: &[KeyContext]) -> Vec<&'static str> {
 /// - Inside the search tab (our `ProjectSearch` context, an ancestor), the
 ///   kit's `Input` (the query) and `List` (the results) are not overlays.
 ///   Without that ancestor they still are: the picker and palette swallow keys.
+/// - Inside the explorer (our `Explorer` context, an ancestor), the kit's
+///   `List` (the tree) is not an overlay.
+/// - Inside the git panel (our `GitPanel` context, an ancestor), the kit's
+///   `List` (the changes) and `Input` (the commit message) are not overlays.
+/// - Inside a git diff tab (our `GitDiff` context, an ancestor), the kit's
+///   `Diff` element is not an overlay.
+///   `Dialog`, `PopupMenu` and `Command` stay overlays everywhere.
 /// - Inside the terminal's search bar (our `TerminalSearch` context, an
 ///   ancestor), the kit's `Input` is not an overlay. A `List` there still is.
 pub fn overlay_active(ctx: &[KeyContext]) -> bool {
@@ -116,6 +126,9 @@ pub fn overlay_active(ctx: &[KeyContext]) -> bool {
     let mut in_search_panel = false;
     let mut in_project_search = false;
     let mut in_terminal_search = false;
+    let mut in_explorer = false;
+    let mut in_git_panel = false;
+    let mut in_git_diff = false;
     ctx.iter().any(|c| {
         let Some(n) = primary(c) else { return false };
         if n == "ProjectSearch" {
@@ -126,6 +139,18 @@ pub fn overlay_active(ctx: &[KeyContext]) -> bool {
             in_terminal_search = true;
             return false;
         }
+        if n == "Explorer" {
+            in_explorer = true;
+            return false;
+        }
+        if n == "GitPanel" {
+            in_git_panel = true;
+            return false;
+        }
+        if n == "GitDiff" {
+            in_git_diff = true;
+            return false;
+        }
         if OURS.contains(&n) || KIT_ALLOWED.contains(&n) {
             return false;
         }
@@ -133,6 +158,12 @@ pub fn overlay_active(ctx: &[KeyContext]) -> bool {
             return false;
         }
         if in_project_search && matches!(n, "Input" | "List") {
+            return false;
+        }
+        if (in_explorer && n == "List")
+            || (in_git_panel && matches!(n, "List" | "Input"))
+            || (in_git_diff && n == "Diff")
+        {
             return false;
         }
         if !in_editor {
@@ -979,6 +1010,99 @@ mod tests {
         assert_eq!(
             go(gk("cs", "p", None), &c),
             Route::Dispatch("command_palette::Toggle".into())
+        );
+    }
+    #[test]
+    fn explorer_list_is_not_overlay() {
+        assert!(!overlay_active(&ctx(&[
+            "Root",
+            "Workspace",
+            "Explorer",
+            "List"
+        ])));
+    }
+
+    #[test]
+    fn git_panel_input_and_list_are_not_overlays() {
+        for last in ["Input", "List"] {
+            let c = ctx(&["Root", "Workspace", "GitPanel", last]);
+            assert!(!overlay_active(&c), "{last}");
+        }
+    }
+
+    #[test]
+    fn git_diff_view_is_not_overlay() {
+        assert!(!overlay_active(&ctx(&[
+            "Root",
+            "Workspace",
+            "GitDiff",
+            "Diff"
+        ])));
+    }
+
+    #[test]
+    fn bare_list_or_diff_without_ancestor_is_overlay() {
+        assert!(overlay_active(&ctx(&["Root", "Workspace", "List"])));
+        assert!(overlay_active(&ctx(&["Root", "Workspace", "Diff"])));
+        // Explorer does not exempt Input or Diff; GitPanel does not exempt Diff.
+        assert!(overlay_active(&ctx(&[
+            "Root",
+            "Workspace",
+            "Explorer",
+            "Input"
+        ])));
+        assert!(overlay_active(&ctx(&[
+            "Root",
+            "Workspace",
+            "Explorer",
+            "Diff"
+        ])));
+        assert!(overlay_active(&ctx(&[
+            "Root",
+            "Workspace",
+            "GitPanel",
+            "Diff"
+        ])));
+    }
+
+    #[test]
+    fn popup_menu_in_explorer_stays_overlay() {
+        for outer in ["Explorer", "GitPanel", "GitDiff"] {
+            let c = ctx(&["Root", "Workspace", outer, "List", "PopupMenu"]);
+            assert!(overlay_active(&c), "{outer}");
+        }
+    }
+
+    #[test]
+    fn ctrl_shift_p_in_explorer_opens_palette() {
+        let c = ctx(&["Root", "Workspace", "Explorer", "List"]);
+        assert_eq!(
+            go(gk("cs", "p", None), &c),
+            Route::Dispatch("command_palette::Toggle".into())
+        );
+    }
+
+    #[test]
+    fn f2_in_explorer_routes_to_rename() {
+        let c = ctx(&["Root", "Workspace", "Explorer", "List"]);
+        assert_eq!(
+            go(gk("", "f2", None), &c),
+            Route::Dispatch("explorer::Rename".into())
+        );
+    }
+
+    #[test]
+    fn plain_letter_in_git_input_propagates() {
+        let c = ctx(&["Root", "Workspace", "GitPanel", "Input"]);
+        assert_eq!(go(gk("", "x", None), &c), Route::Propagate);
+    }
+
+    #[test]
+    fn ctrl_enter_in_git_panel_routes_to_commit() {
+        let c = ctx(&["Root", "Workspace", "GitPanel", "Input"]);
+        assert_eq!(
+            go(gk("c", "enter", None), &c),
+            Route::Dispatch("git::Commit".into())
         );
     }
 }
