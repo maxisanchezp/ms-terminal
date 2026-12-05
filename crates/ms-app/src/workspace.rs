@@ -36,7 +36,9 @@ use crate::git::{DiffView, DiffViewEvent, GitAction, GitPanel};
 use crate::palette::{self, Mode};
 use crate::picker::{self, PickerInit};
 use crate::project_search::{ProjectSearchEvent, ProjectSearchView};
-use crate::recovery::{BackupOutcome, BackupPlan, plan_backups, run_backup_plan, text_hash};
+use crate::recovery::{
+    BackupOutcome, BackupPlan, RecoveryGuard, plan_backups, run_backup_plan, text_hash,
+};
 use crate::sidebar::Sidebar;
 use crate::terminal::{TerminalView, TerminalViewEvent};
 use crate::usage::{UsageView, UsageViewEvent};
@@ -171,7 +173,7 @@ pub struct Workspace {
     /// The tab that had focus when the sidebar took it, to give it back.
     sidebar_return: Option<PanelId>,
     /// Where unsaved buffers are backed up; `None` without a state dir.
-    recovery: Option<RecoveryStore>,
+    recovery: Option<Arc<RecoveryGuard>>,
     /// Backups this session wrote, with the hash of the text in each.
     written: HashMap<PathBuf, u64>,
     /// A failed backup was already reported this session.
@@ -203,7 +205,8 @@ impl Workspace {
             git_panel,
             sidebar_shown: None,
             sidebar_return: None,
-            recovery: state_dir().map(|d| RecoveryStore::new(d.join("recovery"))),
+            recovery: state_dir()
+                .map(|d| Arc::new(RecoveryGuard::new(RecoveryStore::new(d.join("recovery"))))),
             written: HashMap::new(),
             backup_warned: false,
             _backup_cycle: None,
@@ -1200,10 +1203,10 @@ impl Workspace {
                     Ok(None) => continue,
                     Err(_) => return,
                 };
-                let (store, plan, texts) = job;
+                let (guard, plan, texts) = job;
                 let outcome = cx
                     .background_executor()
-                    .spawn(async move { run_backup_plan(&store, plan, texts) })
+                    .spawn(async move { run_backup_plan(&guard, plan, texts) })
                     .await;
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.finish_backup(outcome, window, cx)
@@ -1216,15 +1219,19 @@ impl Workspace {
     fn backup_job(
         &mut self,
         cx: &mut Context<Self>,
-    ) -> Option<(RecoveryStore, BackupPlan, HashMap<PathBuf, SharedString>)> {
-        let store = self.recovery.clone()?;
+    ) -> Option<(
+        Arc<RecoveryGuard>,
+        BackupPlan,
+        HashMap<PathBuf, SharedString>,
+    )> {
+        let guard = self.recovery.clone()?;
         let texts = self.dirty_texts(cx);
         let dirty: Vec<(PathBuf, u64)> = texts
             .iter()
             .map(|(path, text)| (path.clone(), text_hash(text)))
             .collect();
         let plan = plan_backups(&dirty, &self.written);
-        (!plan.write.is_empty() || !plan.remove.is_empty()).then_some((store, plan, texts))
+        (!plan.write.is_empty() || !plan.remove.is_empty()).then_some((guard, plan, texts))
     }
 
     /// `(path, text)` of every dirty buffer. Notices have no text.
@@ -1266,9 +1273,11 @@ impl Workspace {
 
     /// Delete the backups this session wrote (a normal quit: nothing is lost).
     fn remove_backups(&mut self) {
-        if let Some(store) = &self.recovery {
+        if let Some(guard) = &self.recovery {
+            // Quitting is set first so a late job write cannot undo this.
+            let _io = guard.begin_quit();
             for path in self.written.keys() {
-                let _ = store.remove(path);
+                let _ = guard.store.remove(path);
             }
         }
         self.written.clear();
@@ -1278,7 +1287,10 @@ impl Workspace {
     /// prompting and whatever a prompt or a running Save All is doing. Backups
     /// stay for the next start to report.
     pub fn quit_for_signal(&mut self, cx: &mut Context<Self>) {
-        if let Some(store) = &self.recovery {
+        if let Some(guard) = &self.recovery {
+            // Stop the backup job and wait for its in-flight file operation.
+            let _io = guard.begin_quit();
+            let store = &guard.store;
             for (path, text) in self.dirty_texts(cx) {
                 // Keep an earlier session's copy; ours may be a fresh edit.
                 let first = !self.written.contains_key(&path);
