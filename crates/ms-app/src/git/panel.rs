@@ -23,7 +23,7 @@ use gpui_kit::*;
 use ms_files::{TrashDir, TrashError, move_to_trash};
 use ms_git::{DiffSide, Entry, Git, GitError, Repo, Status};
 
-use super::model::{Sections, branch_line, can_commit, row_badge, sections};
+use super::model::{Sections, branch_line, can_commit, commit_blocker, has_diff, row_badge, sections};
 use crate::editor::prompt::{self, Kind, Prompt};
 use crate::picker::QueryTracker;
 use crate::workspace::Workspace;
@@ -57,6 +57,16 @@ struct Busy {
     name: &'static str,
     /// Set for fetch, pull and push.
     cancel: Option<Arc<AtomicBool>>,
+}
+
+/// The toast for an action dropped because there is no usable repository.
+fn unavailable_notice(state: &RepoState) -> Option<String> {
+    match state {
+        RepoState::NoRepo => Some("Not a git repository".to_owned()),
+        RepoState::NoGit => Some("git is not installed".to_owned()),
+        RepoState::Failed(e) => Some(e.clone()),
+        RepoState::Unknown | RepoState::Ready(_) => None,
+    }
 }
 
 /// The failed operation shown in the strip; its stderr is in `error_text`.
@@ -286,7 +296,12 @@ impl GitPanel {
             Err(e) => self.repo = RepoState::Failed(e.to_string()),
         }
         if !matches!(self.repo, RepoState::Ready(_)) {
-            self.pending = None;
+            let dropped = self.pending.take();
+            if dropped.is_some_and(|a| a != GitAction::Refresh)
+                && let Some(text) = unavailable_notice(&self.repo)
+            {
+                window.push_notification(Notification::error(text), cx);
+            }
         }
         cx.notify();
     }
@@ -334,13 +349,17 @@ impl GitPanel {
                     self.dispatch(action, window, cx);
                 }
             }
-            Err(GitError::NotInstalled) => {
-                self.repo = RepoState::NoGit;
-                self.pending = None;
-            }
             Err(e) => {
-                self.status_error = Some(e.to_string());
-                self.pending = None;
+                let text = e.to_string();
+                if matches!(e, GitError::NotInstalled) {
+                    self.repo = RepoState::NoGit;
+                } else {
+                    self.status_error = Some(text.clone());
+                }
+                if self.pending.take().is_some_and(|a| a != GitAction::Refresh) {
+                    let text = unavailable_notice(&self.repo).unwrap_or(text);
+                    window.push_notification(Notification::error(text), cx);
+                }
             }
         }
         if std::mem::take(&mut self.status_queued) {
@@ -428,7 +447,16 @@ impl GitPanel {
         // Never logged.
         let message = self.message.read(cx).value().to_string();
         let amend = self.amend;
-        if self.busy.is_some() || !can_commit(self.sections.staged.len(), &message, amend) {
+        if self.busy.is_some() {
+            return;
+        }
+        if !can_commit(self.sections.staged.len(), &message, amend) {
+            // With the panel shown the disabled Commit button says it all.
+            if !self.shown
+                && let Some(text) = commit_blocker(self.sections.staged.len(), &message, amend)
+            {
+                window.push_notification(Notification::error(text), cx);
+            }
             return;
         }
         self.start_op(
@@ -580,6 +608,9 @@ impl GitPanel {
         let RepoState::Ready(repo) = &self.repo else {
             return;
         };
+        if !has_diff(entry) && !entry.conflicted {
+            return;
+        }
         let repo = repo.clone();
         let path = entry.path.clone();
         let (conflicted, untracked) = (entry.conflicted, entry.untracked);
@@ -922,5 +953,29 @@ impl Render for GitPanel {
             .children(self.render_error(cx))
             .child(self.render_header(cx))
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::prelude::v1::test;
+
+    use super::*;
+
+    #[test]
+    fn unavailable_repo_has_a_notice() {
+        assert_eq!(
+            unavailable_notice(&RepoState::NoRepo).as_deref(),
+            Some("Not a git repository")
+        );
+        assert_eq!(
+            unavailable_notice(&RepoState::NoGit).as_deref(),
+            Some("git is not installed")
+        );
+        assert_eq!(
+            unavailable_notice(&RepoState::Failed("boom".into())).as_deref(),
+            Some("boom")
+        );
+        assert_eq!(unavailable_notice(&RepoState::Unknown), None);
     }
 }

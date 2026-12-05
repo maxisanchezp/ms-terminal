@@ -33,6 +33,22 @@ pub fn can_commit(staged: usize, message: &str, amend: bool) -> bool {
     !message.trim().is_empty() && (staged > 0 || amend)
 }
 
+/// Why a commit is refused, when it is: the text for a toast.
+pub fn commit_blocker(staged: usize, message: &str, amend: bool) -> Option<&'static str> {
+    if staged == 0 && !amend {
+        Some("Nothing to commit")
+    } else if message.trim().is_empty() {
+        Some("Enter a commit message")
+    } else {
+        None
+    }
+}
+
+/// False for an untracked directory (`dir/`): `git diff` cannot show one.
+pub fn has_diff(entry: &Entry) -> bool {
+    !(entry.untracked && entry.path.as_os_str().as_encoded_bytes().ends_with(b"/"))
+}
+
 /// The letter shown on a row: the staged change in the Staged section, the
 /// working-tree state (`?` untracked, `U` conflicted) in Changes.
 pub fn row_badge(entry: &Entry, staged_section: bool) -> char {
@@ -154,6 +170,35 @@ mod tests {
         assert!(can_commit(0, "msg", true));
         assert!(!can_commit(3, "  \n", false));
         assert!(can_commit(1, "x", false));
+    }
+
+    #[test]
+    fn commit_blocker_explains_refusal() {
+        assert_eq!(commit_blocker(0, "msg", false), Some("Nothing to commit"));
+        assert_eq!(commit_blocker(0, "", false), Some("Nothing to commit"));
+        assert_eq!(
+            commit_blocker(2, "  \n", false),
+            Some("Enter a commit message")
+        );
+        assert_eq!(commit_blocker(0, "", true), Some("Enter a commit message"));
+        assert_eq!(commit_blocker(1, "x", false), None);
+        assert_eq!(commit_blocker(0, "x", true), None);
+    }
+
+    #[test]
+    fn untracked_directory_has_no_diff() {
+        let dir = Entry {
+            untracked: true,
+            ..entry("newdir/")
+        };
+        let file = Entry {
+            untracked: true,
+            ..entry("newdir/a.rs")
+        };
+        let tracked = entry("src/");
+        assert!(!has_diff(&dir));
+        assert!(has_diff(&file));
+        assert!(has_diff(&tracked));
     }
 
     #[test]
