@@ -143,7 +143,6 @@ impl GitPanel {
     }
 
     /// Look at another folder: forget the repository and the status.
-    #[allow(dead_code, reason = "used by Open Folder (Task 11)")]
     pub fn set_root(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.root = root;
         self.repo = RepoState::Unknown;
@@ -158,6 +157,11 @@ impl GitPanel {
         self.status_queued = false;
         self.status_task = Task::ready(());
         self.pending = None;
+        // An operation on the old repository must not refresh or report
+        // against the new one: stop it and forget it.
+        self.cancel_op(cx);
+        self.busy = None;
+        self.op_task = Task::ready(());
         self.error = None;
         if self.shown {
             self.discover(window, cx);
@@ -197,7 +201,13 @@ impl GitPanel {
     /// with the sidebar hidden: the repository is found first if needed.
     pub fn run(&mut self, action: GitAction, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.repo, RepoState::Ready(_)) {
-            self.dispatch(action, window, cx);
+            // A commit needs the staged count: wait for the first status.
+            if action == GitAction::Commit && self.status.is_none() {
+                self.pending = Some(action);
+                self.refresh(window, cx);
+            } else {
+                self.dispatch(action, window, cx);
+            }
         } else {
             self.pending = Some(action);
             self.discover(window, cx);

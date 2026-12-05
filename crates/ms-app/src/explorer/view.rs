@@ -46,7 +46,6 @@ enum Event {
     /// Something changed in a watched directory.
     Refresh(PathBuf),
     /// The model changed behind the view's back (a new root): redraw it.
-    #[allow(dead_code, reason = "sent by set_root, used by Open Folder (Task 11)")]
     Sync,
 }
 
@@ -232,7 +231,6 @@ impl ExplorerView {
     }
 
     /// Show another folder: forget everything about the old one.
-    #[allow(dead_code, reason = "used by Open Folder (Task 11)")]
     pub fn set_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         self.model = ExplorerModel::new(root);
         self.generations.clear();
