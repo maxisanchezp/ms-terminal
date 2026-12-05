@@ -2,17 +2,15 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use chrono::DateTime;
 use serde::Deserialize;
 
+use crate::discover::discover;
 use crate::{
     Availability, Provider, TailOutcome, TailState, Tokens, Tool, UsageRecord, read_appended,
 };
-
-/// `<slug>/<session>/subagents/<agent>.jsonl` is the deepest layout.
-const MAX_DEPTH: usize = 4;
 
 #[derive(Deserialize)]
 struct Line {
@@ -133,25 +131,6 @@ impl ClaudeProvider {
         }
         false
     }
-}
-
-fn discover(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let Ok(entry) = entry else { continue };
-        let path = entry.path();
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_dir() {
-            if depth < MAX_DEPTH {
-                // A subdirectory that vanished or is unreadable is not fatal.
-                let _ = discover(&path, depth + 1, out);
-            }
-        } else if kind.is_file() && path.extension().is_some_and(|e| e == "jsonl") {
-            out.push(path);
-        }
-    }
-    Ok(())
 }
 
 impl Provider for ClaudeProvider {
