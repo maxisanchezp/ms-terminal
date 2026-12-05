@@ -6,6 +6,7 @@ mod disk;
 mod language;
 mod load;
 mod ops;
+mod recovery;
 mod save;
 mod trash;
 
@@ -17,5 +18,6 @@ pub use load::{
     to_disk_text,
 };
 pub use ops::{NameError, create_dir, create_file, rename_no_replace, validate_name};
+pub use recovery::{RecoveryEntry, RecoveryStore};
 pub use save::atomic_write;
 pub use trash::{TrashDir, TrashError, move_to_trash};
