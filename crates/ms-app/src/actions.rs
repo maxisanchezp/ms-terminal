@@ -29,6 +29,7 @@ define_actions! {
     ],
     explorer: [NewFile, NewFolder, Rename, Trash, Expand, Collapse],
     git: [Commit, Fetch, Pull, Push, Refresh],
+    usage: [Open],
     editor: [Find, Save, Redo, ToggleSoftWrap, SelectNextOccurrence],
     terminal: [Copy, Paste, Clear, SearchScrollback],
     command_palette: [Toggle],

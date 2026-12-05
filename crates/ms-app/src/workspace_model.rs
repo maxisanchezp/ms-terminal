@@ -114,6 +114,7 @@ pub enum TabKind {
     Editor,
     Search,
     Diff,
+    Usage,
 }
 
 /// Whether the app should quit after a tab closed, given the kinds that are
@@ -316,6 +317,15 @@ mod tests {
     fn diff_tabs_do_not_keep_app_alive() {
         assert!(should_quit_when_closed(&[TabKind::Diff]));
         assert!(!should_quit_when_closed(&[TabKind::Diff, TabKind::Editor]));
+    }
+
+    #[test]
+    fn usage_tabs_do_not_keep_app_alive() {
+        assert!(should_quit_when_closed(&[TabKind::Usage]));
+        assert!(!should_quit_when_closed(&[
+            TabKind::Usage,
+            TabKind::Terminal
+        ]));
     }
 
     #[test]

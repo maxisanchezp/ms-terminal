@@ -15,7 +15,7 @@ use crate::keys::{is_text_input, to_ms_keystroke};
 use crate::terminal::TerminalView;
 
 /// Contexts that belong to this app, outermost first.
-const OURS: [&str; 8] = [
+const OURS: [&str; 9] = [
     "Workspace",
     "Editor",
     "Terminal",
@@ -24,6 +24,7 @@ const OURS: [&str; 8] = [
     "Explorer",
     "GitPanel",
     "GitDiff",
+    "UsageView",
 ];
 
 /// Contexts of gpui-kit that sit above the focused view and are NOT overlays.
@@ -91,7 +92,7 @@ fn primary(ctx: &KeyContext) -> Option<&str> {
     ctx.primary().map(|e| e.key.as_ref())
 }
 
-/// Our contexts (`Workspace`, `Editor`, `Terminal`, `TerminalSearch`, `ProjectSearch`, `Explorer`, `GitPanel`, `GitDiff`), in stack order (outer to inner).
+/// Our contexts (`Workspace`, `Editor`, `Terminal`, `TerminalSearch`, `ProjectSearch`, `Explorer`, `GitPanel`, `GitDiff`, `UsageView`), in stack order (outer to inner).
 pub fn context_stack(ctx: &[KeyContext]) -> Vec<&'static str> {
     ctx.iter()
         .filter_map(|c| {
@@ -118,7 +119,7 @@ pub fn context_stack(ctx: &[KeyContext]) -> Vec<&'static str> {
 ///   `List` (the changes) and `Input` (the commit message) are not overlays.
 /// - Inside a git diff tab (our `GitDiff` context, an ancestor), the kit's
 ///   `Diff` element is not an overlay.
-///   `Dialog`, `PopupMenu` and `Command` stay overlays everywhere.
+/// - `Dialog`, `PopupMenu` and `Command` stay overlays everywhere.
 /// - Inside the terminal's search bar (our `TerminalSearch` context, an
 ///   ancestor), the kit's `Input` is not an overlay. A `List` there still is.
 pub fn overlay_active(ctx: &[KeyContext]) -> bool {
@@ -1038,6 +1039,31 @@ mod tests {
             "GitDiff",
             "Diff"
         ])));
+    }
+
+    #[test]
+    fn usage_view_is_ours_and_global_keys_route() {
+        let c = ctx(&["Root", "Workspace", "UsageView"]);
+        assert!(!overlay_active(&c));
+        assert_eq!(context_stack(&c), vec!["Workspace", "UsageView"]);
+        assert_eq!(
+            go(gk("cs", "p", None), &c),
+            Route::Dispatch("command_palette::Toggle".into())
+        );
+        assert_eq!(
+            go(gk("cs", "f", None), &c),
+            Route::Dispatch("workspace::SearchAllFiles".into())
+        );
+    }
+
+    #[test]
+    fn dialog_and_command_stay_overlays_under_sidebar_and_usage_contexts() {
+        for outer in ["Explorer", "GitPanel", "GitDiff", "UsageView"] {
+            for inner in ["Dialog", "Command"] {
+                let c = ctx(&["Root", "Workspace", outer, inner]);
+                assert!(overlay_active(&c), "{inner} under {outer}");
+            }
+        }
     }
 
     #[test]

@@ -36,6 +36,7 @@ use crate::picker::{self, PickerInit};
 use crate::project_search::{ProjectSearchEvent, ProjectSearchView};
 use crate::sidebar::Sidebar;
 use crate::terminal::{TerminalView, TerminalViewEvent};
+use crate::usage::{UsageView, UsageViewEvent};
 use crate::workspace_model::{
     Dir, PaneRect, QuitDecision, SidebarKind, TabKind, neighbour, new_terminal_cwd, next_index,
     quit_decision, retarget_path, should_quit_when_closed, sidebar_toggle, unsaved_lines, zoomed,
@@ -50,6 +51,8 @@ enum Item {
     Search(Entity<ProjectSearchView>),
     /// A read-only git diff of one file and side.
     Diff(Entity<DiffView>),
+    /// The one AI usage tab. Never dirty.
+    Usage(Entity<UsageView>),
 }
 
 impl Item {
@@ -59,6 +62,7 @@ impl Item {
             Item::Editor(v) => PanelId::from(v.entity_id()),
             Item::Search(v) => PanelId::from(v.entity_id()),
             Item::Diff(v) => PanelId::from(v.entity_id()),
+            Item::Usage(v) => PanelId::from(v.entity_id()),
         }
     }
 
@@ -68,6 +72,7 @@ impl Item {
             Item::Editor(v) => v.focus_handle(cx),
             Item::Search(v) => v.focus_handle(cx),
             Item::Diff(v) => v.focus_handle(cx),
+            Item::Usage(v) => v.focus_handle(cx),
         }
     }
 
@@ -77,6 +82,7 @@ impl Item {
             Item::Editor(v) => Arc::new(PanelHandle::new(v.clone())),
             Item::Search(v) => Arc::new(PanelHandle::new(v.clone())),
             Item::Diff(v) => Arc::new(PanelHandle::new(v.clone())),
+            Item::Usage(v) => Arc::new(PanelHandle::new(v.clone())),
         }
     }
 
@@ -88,6 +94,7 @@ impl Item {
             Item::Editor(v) => v.read(cx).has_focus_within(window, cx),
             Item::Search(v) => v.read(cx).has_focus_within(window, cx),
             Item::Diff(v) => v.read(cx).has_focus_within(window, cx),
+            Item::Usage(v) => v.read(cx).has_focus_within(window, cx),
         }
     }
 
@@ -97,6 +104,7 @@ impl Item {
             Item::Editor(v) => v.read(cx).painted_bounds(),
             Item::Search(v) => v.read(cx).painted_bounds(),
             Item::Diff(v) => v.read(cx).painted_bounds(),
+            Item::Usage(v) => v.read(cx).painted_bounds(),
         }
     }
 
@@ -106,13 +114,14 @@ impl Item {
             Item::Editor(_) => TabKind::Editor,
             Item::Search(_) => TabKind::Search,
             Item::Diff(_) => TabKind::Diff,
+            Item::Usage(_) => TabKind::Usage,
         }
     }
 
     fn terminal(&self) -> Option<&Entity<TerminalView>> {
         match self {
             Item::Terminal(v) => Some(v),
-            Item::Editor(_) | Item::Search(_) | Item::Diff(_) => None,
+            Item::Editor(_) | Item::Search(_) | Item::Diff(_) | Item::Usage(_) => None,
         }
     }
 }
@@ -574,6 +583,44 @@ impl Workspace {
         view.update(cx, |v, cx| v.prepare(seed, window, cx));
     }
 
+    /// `usage::Open`: show the single AI usage tab (creating it in the focused
+    /// tab group if need be), refreshing an existing one at once.
+    fn open_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self.tabs.iter().find_map(|t| match &t.item {
+            Item::Usage(v) => Some((t.item.clone(), v.clone())),
+            _ => None,
+        });
+        if let Some((item, view)) = existing {
+            view.update(cx, |v, cx| v.refresh(true, cx));
+            self.focus_item(&item, window, cx);
+            return;
+        }
+        let focused = self.focused(window, cx);
+        let target = self.tabs_target(focused.as_ref(), cx);
+        let view = cx.new(|cx| UsageView::new(window, cx));
+        let events = cx.subscribe_in(
+            &view,
+            window,
+            |this, usage, event: &UsageViewEvent, window, cx| match event {
+                UsageViewEvent::CloseRequested => {
+                    this.request_close(&Item::Usage(usage.clone()), window, cx)
+                }
+                // The dock closed the tab itself; forget it.
+                UsageViewEvent::Closed => {
+                    let item = Item::Usage(usage.clone());
+                    this.tabs.retain(|t| t.item != item);
+                }
+            },
+        );
+        let item = Item::Usage(view);
+        self.tabs.push(Tab {
+            item: item.clone(),
+            _events: events,
+        });
+        self.place(&item, target, window, cx);
+        self.focus_item(&item, window, cx);
+    }
+
     /// Show the diff of `path` (relative to the repository top) on `side`.
     /// A tab with the same file and side is focused instead of a new one.
     pub fn open_diff(
@@ -863,6 +910,7 @@ impl Workspace {
             Item::Editor(v) => dock.remove_panel(v.clone(), window, cx),
             Item::Search(v) => dock.remove_panel(v.clone(), window, cx),
             Item::Diff(v) => dock.remove_panel(v.clone(), window, cx),
+            Item::Usage(v) => dock.remove_panel(v.clone(), window, cx),
         });
         if let Item::Search(v) = &tab.item {
             v.update(cx, |v, _| v.cancel());
@@ -1159,6 +1207,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &act::ToggleGitPanel, w, cx| {
                 this.toggle_sidebar(SidebarKind::Git, w, cx)
             }))
+            .on_action(
+                cx.listener(|this, _: &crate::actions::usage::Open, w, cx| this.open_usage(w, cx)),
+            )
             .on_action(cx.listener(|this, _: &crate::actions::git::Commit, w, cx| {
                 this.git_action(GitAction::Commit, w, cx)
             }))

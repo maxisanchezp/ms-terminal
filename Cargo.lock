@@ -4160,6 +4160,7 @@ dependencies = [
 name = "ms-app"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "gpui-kit",
  "ms-config",
  "ms-files",
@@ -4168,6 +4169,7 @@ dependencies = [
  "ms-search",
  "ms-term-core",
  "ms-theme",
+ "ms-usage",
  "notify 9.0.0",
  "serde_json",
  "smol",

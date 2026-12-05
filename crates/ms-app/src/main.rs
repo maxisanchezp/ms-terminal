@@ -14,6 +14,7 @@ mod project_search;
 mod sidebar;
 mod terminal;
 mod theme_apply;
+mod usage;
 mod workspace;
 mod workspace_model;
 
