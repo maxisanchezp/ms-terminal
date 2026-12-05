@@ -1,0 +1,246 @@
+//! The single place that spawns `git`.
+
+use std::ffi::{OsStr, OsString};
+use std::io::{self, Read, Write};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+#[derive(Debug)]
+pub enum GitError {
+    NotInstalled,
+    Failed { code: Option<i32>, stderr: String },
+    NeedsTerminal { stderr: String },
+    Cancelled,
+    Io(io::Error),
+}
+
+impl std::fmt::Display for GitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GitError::NotInstalled => write!(f, "git is not installed"),
+            GitError::Failed { stderr, .. } | GitError::NeedsTerminal { stderr } => {
+                write!(f, "{}", stderr.trim())
+            }
+            GitError::Cancelled => write!(f, "cancelled"),
+            GitError::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for GitError {}
+
+impl From<io::Error> for GitError {
+    fn from(e: io::Error) -> Self {
+        if e.kind() == io::ErrorKind::NotFound {
+            GitError::NotInstalled
+        } else {
+            GitError::Io(e)
+        }
+    }
+}
+
+/// True when git's stderr says it wanted a terminal (prompt, pinentry, ssh).
+pub fn needs_terminal(stderr: &str) -> bool {
+    const MARKERS: [&str; 7] = [
+        "terminal prompts disabled",
+        "could not read Username",
+        "could not read Password",
+        "Host key verification failed",
+        "Permission denied (publickey",
+        "pinentry",
+        "Inappropriate ioctl for device",
+    ];
+    MARKERS.iter().any(|m| stderr.contains(m))
+}
+
+#[derive(Debug, Clone)]
+pub struct Git {
+    program: PathBuf,
+    env: Vec<(OsString, OsString)>,
+}
+
+const POLL: Duration = Duration::from_millis(5);
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+
+impl Git {
+    pub fn system() -> Git {
+        Git {
+            program: PathBuf::from("git"),
+            env: Vec::new(),
+        }
+    }
+
+    pub fn with_env(mut self, k: impl Into<OsString>, v: impl Into<OsString>) -> Git {
+        self.env.push((k.into(), v.into()));
+        self
+    }
+
+    /// Replaces the executable (used to run a fake program in tests).
+    pub fn with_program(mut self, program: impl Into<PathBuf>) -> Git {
+        self.program = program.into();
+        self
+    }
+
+    /// Runs git with `-C cwd`, returning stdout/stderr on exit status 0.
+    pub(crate) fn run(
+        &self,
+        cwd: &Path,
+        args: &[&OsStr],
+        stdin: Option<&[u8]>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Output, GitError> {
+        self.run_capped(cwd, args, stdin, cancel, usize::MAX, &[0])
+            .map(|(out, _)| out)
+    }
+
+    /// Like `run`, but reads at most `max_stdout` bytes of stdout: when more is
+    /// produced the process group is terminated and the flag is `true`. Exit
+    /// codes in `ok_codes` count as success.
+    pub(crate) fn run_capped(
+        &self,
+        cwd: &Path,
+        args: &[&OsStr],
+        stdin: Option<&[u8]>,
+        cancel: Option<&AtomicBool>,
+        max_stdout: usize,
+        ok_codes: &[i32],
+    ) -> Result<(Output, bool), GitError> {
+        let mut cmd = Command::new(&self.program);
+        cmd.arg("-C").arg(cwd).args(args);
+        for (k, v) in &self.env {
+            cmd.env(k, v);
+        }
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // SAFETY: the closure runs between fork and exec and only calls
+        // `libc::setsid`, which is async-signal-safe and allocates nothing.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn()?;
+        let pid = child.id() as libc::pid_t;
+
+        let stdin_thread = stdin.map(|bytes| {
+            let mut pipe = child.stdin.take();
+            let data = bytes.to_vec();
+            thread::spawn(move || {
+                if let Some(p) = pipe.as_mut() {
+                    let _ = p.write_all(&data);
+                }
+            })
+        });
+        let mut out_pipe = child.stdout.take().expect("piped stdout");
+        let mut err_pipe = child.stderr.take().expect("piped stderr");
+        let cap_hit = Arc::new(AtomicBool::new(false));
+        let out_thread = {
+            let cap_hit = Arc::clone(&cap_hit);
+            thread::spawn(move || {
+                let (buf, hit) = read_capped(&mut out_pipe, max_stdout);
+                cap_hit.store(hit, Ordering::Release);
+                buf
+            })
+        };
+        let err_thread = thread::spawn(move || read_capped(&mut err_pipe, usize::MAX).0);
+
+        let mut since_cancel_check = Duration::ZERO;
+        let mut cancelled = false;
+        let mut over_cap = false;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if cap_hit.load(Ordering::Acquire) {
+                // The reader stopped at the cap: stop git.
+                over_cap = true;
+                kill_group(pid);
+                break child.wait()?;
+            }
+            since_cancel_check += POLL;
+            if since_cancel_check >= CANCEL_POLL {
+                since_cancel_check = Duration::ZERO;
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    cancelled = true;
+                    kill_group(pid);
+                    break child.wait()?;
+                }
+            }
+            thread::sleep(POLL);
+        };
+
+        if let Some(t) = stdin_thread {
+            let _ = t.join();
+        }
+        let stdout = out_thread.join().unwrap_or_default();
+        let stderr = err_thread.join().unwrap_or_default();
+        if cancelled {
+            return Err(GitError::Cancelled);
+        }
+        // The reader drops its pipe at the cap, so git may die of SIGPIPE before
+        // we kill it; either way the cap flag is the truth.
+        let truncated = over_cap || cap_hit.load(Ordering::Acquire);
+        let ok = truncated || status.code().is_some_and(|c| ok_codes.contains(&c));
+        if !ok {
+            let stderr = String::from_utf8_lossy(&stderr).into_owned();
+            return Err(if needs_terminal(&stderr) {
+                GitError::NeedsTerminal { stderr }
+            } else {
+                GitError::Failed {
+                    code: status.code(),
+                    stderr,
+                }
+            });
+        }
+        Ok((
+            Output {
+                status,
+                stdout,
+                stderr,
+            },
+            truncated,
+        ))
+    }
+}
+
+fn kill_group(pid: libc::pid_t) {
+    // SAFETY: plain syscall; `pid` is our own child, which is its session and
+    // process-group leader after `setsid`.
+    unsafe {
+        libc::kill(-pid, libc::SIGTERM);
+    }
+}
+
+/// Reads until EOF or until more than `max` bytes were seen. Returns the
+/// bytes (at most `max + 1`) and whether the cap was exceeded.
+fn read_capped(r: &mut impl Read, max: usize) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        match r.read(&mut chunk) {
+            Ok(0) => return (buf, false),
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > max {
+                    return (buf, true);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return (buf, false),
+        }
+    }
+}

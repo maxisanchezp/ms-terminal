@@ -1,0 +1,147 @@
+use std::ffi::OsStr;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use ms_git::{Change, DiffSide, Git, MAX_PATCH_BYTES, Repo};
+use tempfile::TempDir;
+
+const ENV: [(&str, &str); 7] = [
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_AUTHOR_NAME", "T"),
+    ("GIT_AUTHOR_EMAIL", "t@example.com"),
+    ("GIT_COMMITTER_NAME", "T"),
+    ("GIT_COMMITTER_EMAIL", "t@example.com"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+];
+
+fn git() -> Git {
+    ENV.iter()
+        .fold(Git::system(), |g, (k, v)| g.with_env(*k, *v))
+}
+
+fn sh(dir: &Path, args: &[&str]) {
+    let mut c = Command::new("git");
+    c.arg("-C").arg(dir).args(args.iter().map(OsStr::new));
+    for (k, v) in ENV {
+        c.env(k, v);
+    }
+    let out = c.output().unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn repo() -> (TempDir, Repo) {
+    let dir = TempDir::new().unwrap();
+    sh(dir.path(), &["init", "-q", "-b", "main"]);
+    let repo = Repo::discover(git(), dir.path()).unwrap().expect("repo");
+    (dir, repo)
+}
+
+#[test]
+fn discover_returns_none_outside_repo() {
+    let dir = TempDir::new().unwrap();
+    // Keep git from walking up into an enclosing repository.
+    let g = git().with_env("GIT_CEILING_DIRECTORIES", dir.path().parent().unwrap());
+    assert!(Repo::discover(g, dir.path()).unwrap().is_none());
+}
+
+#[test]
+fn discover_from_subdirectory_finds_top() {
+    let (dir, _) = repo();
+    let sub = dir.path().join("a/b");
+    fs::create_dir_all(&sub).unwrap();
+    let found = Repo::discover(git(), &sub).unwrap().unwrap();
+    assert_eq!(
+        found.top().canonicalize().unwrap(),
+        dir.path().canonicalize().unwrap()
+    );
+}
+
+#[test]
+fn repo_is_send_and_sync() {
+    fn check<T: Send + Sync>() {}
+    check::<Repo>();
+}
+
+#[test]
+fn missing_program_is_not_installed() {
+    let dir = TempDir::new().unwrap();
+    let g = Git::system().with_program("/nonexistent/git-xyz");
+    assert!(matches!(
+        Repo::discover(g, dir.path()),
+        Err(ms_git::GitError::NotInstalled)
+    ));
+}
+
+#[test]
+fn status_on_unborn_repo_lists_untracked() {
+    let (dir, repo) = repo();
+    fs::write(dir.path().join("f.txt"), "x").unwrap();
+    let s = repo.status().unwrap();
+    assert!(s.branch.unborn);
+    assert_eq!(s.branch.head.as_deref(), Some("main"));
+    assert_eq!(s.entries.len(), 1);
+    assert!(s.entries[0].untracked);
+    assert_eq!(s.entries[0].path, Path::new("f.txt"));
+}
+
+#[test]
+fn status_reports_staged_and_unstaged_on_same_file() {
+    let (dir, repo) = repo();
+    let f = dir.path().join("a.txt");
+    fs::write(&f, "one\n").unwrap();
+    sh(dir.path(), &["add", "a.txt"]);
+    sh(dir.path(), &["commit", "-q", "-m", "init"]);
+    fs::write(&f, "two\n").unwrap();
+    sh(dir.path(), &["add", "a.txt"]);
+    fs::write(&f, "three\n").unwrap();
+    let s = repo.status().unwrap();
+    assert!(!s.branch.unborn);
+    assert_eq!(s.entries.len(), 1);
+    assert_eq!(s.entries[0].staged, Some(Change::Modified));
+    assert_eq!(s.entries[0].unstaged, Some(Change::Modified));
+}
+
+#[test]
+fn diff_untracked_shows_added_lines() {
+    let (dir, repo) = repo();
+    fs::write(dir.path().join("n.txt"), "hello\n").unwrap();
+    let p = repo.diff(Path::new("n.txt"), DiffSide::Untracked).unwrap();
+    assert!(p.text.contains("+hello"), "{}", p.text);
+    assert!(!p.truncated);
+}
+
+#[test]
+fn diff_staged_differs_from_unstaged() {
+    let (dir, repo) = repo();
+    let f = dir.path().join("a.txt");
+    fs::write(&f, "one\n").unwrap();
+    sh(dir.path(), &["add", "a.txt"]);
+    sh(dir.path(), &["commit", "-q", "-m", "init"]);
+    fs::write(&f, "two\n").unwrap();
+    sh(dir.path(), &["add", "a.txt"]);
+    fs::write(&f, "three\n").unwrap();
+    let staged = repo.diff(Path::new("a.txt"), DiffSide::Staged).unwrap();
+    let unstaged = repo.diff(Path::new("a.txt"), DiffSide::Unstaged).unwrap();
+    assert!(staged.text.contains("+two") && !staged.text.contains("+three"));
+    assert!(unstaged.text.contains("+three") && unstaged.text.contains("-two"));
+}
+
+#[test]
+fn diff_caps_large_patch() {
+    let (dir, repo) = repo();
+    let line = "0123456789abcdef0123456789abcdef0123456789abcdef\n";
+    let content = line.repeat(3 * 1024 * 1024 / line.len() + 1);
+    fs::write(dir.path().join("big.txt"), content).unwrap();
+    let p = repo
+        .diff(Path::new("big.txt"), DiffSide::Untracked)
+        .unwrap();
+    assert!(p.truncated);
+    assert!(p.text.len() <= MAX_PATCH_BYTES);
+    assert!(p.text.ends_with('\n'));
+}
