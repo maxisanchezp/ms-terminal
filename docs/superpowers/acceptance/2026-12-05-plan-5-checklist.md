@@ -21,9 +21,10 @@ What the tab shows, per tool (Claude Code, Codex, OpenCode; segmented tabs at th
 ## 0. Setup (once, in a normal shell)
 
 ```sh
-# Local-day bounds in UTC (the author is UTC-3), used by the Claude comparison below.
-export S=$(date -u -d 'today 00:00' +%Y-%m-%dT%H:%M:%S)
-export E=$(date -u -d 'tomorrow 00:00' +%Y-%m-%dT%H:%M:%S)
+# Local-day bounds converted to UTC (the author is UTC-3), used by the Claude comparison below.
+# (Local midnight as an epoch, then printed in UTC; `date -u -d 'today 00:00'` would be UTC midnight instead.)
+export S=$(date -u -d @$(date -d 'today 00:00' +%s) +%Y-%m-%dT%H:%M:%S)
+export E=$(date -u -d @$(date -d 'tomorrow 00:00' +%s) +%Y-%m-%dT%H:%M:%S)
 echo "local day = [$S, $E) UTC"
 ```
 
@@ -101,7 +102,7 @@ WHERE json_extract(data,'\$.role') = 'assistant'
   AND time_created <  $(date -d 'tomorrow 00:00' +%s)000;"
 ```
 
-- [ ] Expect: rows with input / output(+reasoning) / cache read / cache write equal the OpenCode section's "Today" breakdown (`output` in the tab includes reasoning tokens). Use `date -d '30 days ago 00:00'` as the lower bound to check "Last 30 days" (30 days inclusive of today means 29 days ago).
+- [ ] Expect: rows with input / output(+reasoning) / cache read / cache write equal the OpenCode section's "Today" breakdown (`output` in the tab includes reasoning tokens). Use `date -d '29 days ago 00:00'` as the lower bound to check "Last 30 days" (30 days inclusive of today).
 - [ ] If you have not used OpenCode in the last 30 days: the section shows "No usage recorded in the last 30 days." (the usage_dump from Task 6 saw 0 for you).
 - [ ] While OpenCode is running and writing, the tab does not error and does not lock the DB: OpenCode keeps working.
 
