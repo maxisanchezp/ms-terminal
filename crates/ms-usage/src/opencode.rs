@@ -3,19 +3,52 @@
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::{Availability, Provider, Tokens, Tool, UsageRecord};
 
+/// Every extraction is guarded by `json_valid` so one malformed row can never
+/// make `json_extract` error for the whole query.
 const QUERY: &str = "SELECT time_created,
-       json_extract(data, '$.providerID'), json_extract(data, '$.modelID'),
-       json_extract(data, '$.path.cwd'),
-       json_extract(data, '$.tokens.input'), json_extract(data, '$.tokens.output'),
-       json_extract(data, '$.tokens.reasoning'),
-       json_extract(data, '$.tokens.cache.read'), json_extract(data, '$.tokens.cache.write')
+       CASE WHEN json_valid(data) THEN json_extract(data, '$.providerID') END,
+       CASE WHEN json_valid(data) THEN json_extract(data, '$.modelID') END,
+       CASE WHEN json_valid(data) THEN json_extract(data, '$.path.cwd') END,
+       CASE WHEN json_valid(data) THEN json_extract(data, '$.tokens.input') END,
+       CASE WHEN json_valid(data) THEN json_extract(data, '$.tokens.output') END,
+       CASE WHEN json_valid(data) THEN json_extract(data, '$.tokens.reasoning') END,
+       CASE WHEN json_valid(data) THEN json_extract(data, '$.tokens.cache.read') END,
+       CASE WHEN json_valid(data) THEN json_extract(data, '$.tokens.cache.write') END
 FROM message
-WHERE json_extract(data, '$.role') = 'assistant'
-  AND json_extract(data, '$.tokens') IS NOT NULL";
+WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.role') END = 'assistant'
+  AND CASE WHEN json_valid(data) THEN json_extract(data, '$.tokens') END IS NOT NULL";
+
+/// Lenient numeric read: any odd storage class degrades to 0, never an error.
+fn count(v: Value) -> u64 {
+    match v {
+        Value::Integer(i) => i.max(0) as u64,
+        Value::Real(f) => float_count(f),
+        Value::Text(t) => {
+            let t = t.trim();
+            t.parse::<i64>()
+                .map(|i| i.max(0) as u64)
+                .or_else(|_| t.parse::<f64>().map(float_count))
+                .unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+fn float_count(f: f64) -> u64 {
+    if f.is_finite() { f.max(0.0) as u64 } else { 0 }
+}
+
+fn text(v: Value) -> Option<String> {
+    match v {
+        Value::Text(t) => Some(t),
+        _ => None,
+    }
+}
 
 type Stamp = Option<(SystemTime, u64)>;
 type Fingerprint = (Stamp, Stamp);
@@ -52,10 +85,9 @@ impl OpenCodeProvider {
         )?;
         conn.busy_timeout(Duration::from_secs(2))?;
         let mut stmt = conn.prepare(QUERY)?;
-        let count = |v: Option<i64>| v.unwrap_or(0).max(0) as u64;
         let rows = stmt.query_map([], |row| {
-            let provider: Option<String> = row.get(1)?;
-            let model_id: Option<String> = row.get(2)?;
+            let provider = text(row.get::<_, Value>(1)?);
+            let model_id = text(row.get::<_, Value>(2)?);
             let model = match (provider, model_id) {
                 (Some(p), Some(m)) => format!("{p}/{m}"),
                 (None, Some(m)) => m,
@@ -63,10 +95,15 @@ impl OpenCodeProvider {
                 (None, None) => String::new(),
             };
             let reasoning = count(row.get(6)?);
+            let at_ms = match row.get::<_, Value>(0)? {
+                Value::Integer(i) => i,
+                Value::Real(f) if f.is_finite() => f as i64,
+                _ => 0,
+            };
             Ok(UsageRecord {
-                at_ms: row.get::<_, Option<i64>>(0)?.unwrap_or(0),
+                at_ms,
                 model,
-                project: row.get(3)?,
+                project: text(row.get::<_, Value>(3)?),
                 tokens: Tokens {
                     input: count(row.get(4)?),
                     output: count(row.get(5)?).saturating_add(reasoning),
@@ -77,6 +114,7 @@ impl OpenCodeProvider {
         })?;
         let mut records = Vec::new();
         for row in rows {
+            // Value reads cannot fail, so an Err here is a real SQLite error.
             let record = row?;
             if !record.tokens.is_zero() {
                 records.push(record);
@@ -213,6 +251,61 @@ mod tests {
         }
         assert_eq!(p.refresh(), Availability::Ready);
         assert_eq!(p.records().len(), 51);
+    }
+
+    #[test]
+    fn malformed_json_row_is_skipped_others_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = make_db(dir.path());
+        insert(&path, 1, ASSISTANT);
+        insert(&path, 2, "{not json");
+        insert(&path, 3, ASSISTANT);
+        let mut p = OpenCodeProvider::new(path);
+        assert_eq!(p.refresh(), Availability::Ready);
+        assert_eq!(p.records().len(), 2);
+    }
+
+    #[test]
+    fn real_and_text_token_values_are_coerced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = make_db(dir.path());
+        insert(
+            &path,
+            1,
+            r#"{"role":"assistant","modelID":"m","tokens":{"input":12.0,"output":"7","reasoning":null,"cache":{"read":-4,"write":"x"}}}"#,
+        );
+        let mut p = OpenCodeProvider::new(path);
+        assert_eq!(p.refresh(), Availability::Ready);
+        let t = p.records()[0].tokens;
+        assert_eq!(
+            t,
+            Tokens {
+                input: 12,
+                output: 7,
+                cache_read: 0,
+                cache_write: 0
+            }
+        );
+    }
+
+    #[test]
+    fn failed_query_keeps_previous_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = make_db(dir.path());
+        insert(&path, 1, ASSISTANT);
+        let mut p = OpenCodeProvider::new(path.clone());
+        assert_eq!(p.refresh(), Availability::Ready);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("ALTER TABLE message RENAME TO message_old")
+            .unwrap();
+        match p.refresh() {
+            Availability::Failed(s) => {
+                assert!(s.starts_with("Can't read OpenCode database: "), "{s}")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(p.records().len(), 1);
     }
 
     #[test]
