@@ -10,10 +10,11 @@
 //! the bounds of its active terminal (the only one that paints); groups whose
 //! terminal has not painted yet are left out.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::Placement;
 use gpui_kit::base::dock::{DockPlacement, InsertTarget, NodeId, PaneRef, PanelId};
@@ -22,7 +23,8 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::{ActiveTheme as _, TitleBar, WindowExt as _};
 use gpui_kit::*;
-use ms_config::{KEYMAP_FILE, SETTINGS_FILE, config_dir};
+use ms_config::{KEYMAP_FILE, SETTINGS_FILE, config_dir, state_dir};
+use ms_files::RecoveryStore;
 use ms_search::FileList;
 
 use crate::actions::workspace as act;
@@ -34,6 +36,7 @@ use crate::git::{DiffView, DiffViewEvent, GitAction, GitPanel};
 use crate::palette::{self, Mode};
 use crate::picker::{self, PickerInit};
 use crate::project_search::{ProjectSearchEvent, ProjectSearchView};
+use crate::recovery::{BackupOutcome, BackupPlan, plan_backups, run_backup_plan, text_hash};
 use crate::sidebar::Sidebar;
 use crate::terminal::{TerminalView, TerminalViewEvent};
 use crate::usage::{UsageView, UsageViewEvent};
@@ -166,7 +169,18 @@ pub struct Workspace {
     sidebar_shown: Option<SidebarKind>,
     /// The tab that had focus when the sidebar took it, to give it back.
     sidebar_return: Option<PanelId>,
+    /// Where unsaved buffers are backed up; `None` without a state dir.
+    recovery: Option<RecoveryStore>,
+    /// Backups this session wrote, with the hash of the text in each.
+    written: HashMap<PathBuf, u64>,
+    /// A failed backup was already reported this session.
+    backup_warned: bool,
+    /// The periodic backup loop; dropped with the workspace.
+    _backup_cycle: Option<Task<()>>,
 }
+
+/// How often unsaved buffers are backed up.
+const BACKUP_INTERVAL: Duration = Duration::from_secs(5);
 
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -188,7 +202,15 @@ impl Workspace {
             git_panel,
             sidebar_shown: None,
             sidebar_return: None,
+            recovery: state_dir().map(|d| RecoveryStore::new(d.join("recovery"))),
+            written: HashMap::new(),
+            backup_warned: false,
+            _backup_cycle: None,
         };
+        this._backup_cycle = this
+            .recovery
+            .is_some()
+            .then(|| this.start_backup_cycle(window, cx));
         // Closing the window goes through the same unsaved-work check as Ctrl+Q.
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -1038,7 +1060,10 @@ impl Workspace {
         let dirty = self.dirty_editors(cx);
         let busy = self.quit_saving || prompt::is_open(cx);
         match quit_decision(dirty.len(), busy) {
-            QuitDecision::Quit => true,
+            QuitDecision::Quit => {
+                self.remove_backups();
+                true
+            }
             QuitDecision::Ignore => false,
             QuitDecision::Prompt => {
                 self.ask_unsaved_on_quit(&dirty, window, cx);
@@ -1077,7 +1102,10 @@ impl Workspace {
             move |choice, window, cx| {
                 let _ = weak.update(cx, |this, cx| match choice {
                     Some(0) => this.save_all_then_quit(window, cx),
-                    Some(1) => cx.quit(),
+                    Some(1) => {
+                        this.remove_backups();
+                        cx.quit()
+                    }
                     _ => {}
                 });
             },
@@ -1121,11 +1149,113 @@ impl Workspace {
                 };
                 match message {
                     Some(m) => window.push_notification(Notification::error(m), cx),
-                    None => cx.quit(),
+                    None => {
+                        this.remove_backups();
+                        cx.quit()
+                    }
                 }
             });
         })
         .detach();
+    }
+
+    /// Back up every unsaved buffer every `BACKUP_INTERVAL`: text is read on
+    /// the UI thread, files are written on the background executor.
+    fn start_backup_cycle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(BACKUP_INTERVAL).await;
+                let job = match this.update(cx, |this, cx| this.backup_job(cx)) {
+                    Ok(Some(job)) => job,
+                    Ok(None) => continue,
+                    Err(_) => return,
+                };
+                let (store, plan, texts) = job;
+                let outcome = cx
+                    .background_executor()
+                    .spawn(async move { run_backup_plan(&store, plan, texts) })
+                    .await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.finish_backup(outcome, window, cx)
+                });
+            }
+        })
+    }
+
+    /// The work of one cycle, or `None` when there is nothing to do.
+    fn backup_job(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(RecoveryStore, BackupPlan, HashMap<PathBuf, SharedString>)> {
+        let store = self.recovery.clone()?;
+        let texts = self.dirty_texts(cx);
+        let dirty: Vec<(PathBuf, u64)> = texts
+            .iter()
+            .map(|(path, text)| (path.clone(), text_hash(text)))
+            .collect();
+        let plan = plan_backups(&dirty, &self.written);
+        (!plan.write.is_empty() || !plan.remove.is_empty()).then_some((store, plan, texts))
+    }
+
+    /// `(path, text)` of every dirty buffer. Notices have no text.
+    fn dirty_texts(&self, cx: &App) -> HashMap<PathBuf, SharedString> {
+        self.dirty_editors(cx)
+            .iter()
+            .filter_map(|e| {
+                let e = e.read(cx);
+                Some((e.path().to_path_buf(), e.text(cx)?))
+            })
+            .collect()
+    }
+
+    /// Record what the cycle did; report the first write failure.
+    fn finish_backup(
+        &mut self,
+        outcome: BackupOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (path, hash) in outcome.written {
+            self.written.insert(path, hash);
+        }
+        for path in outcome.removed {
+            self.written.remove(&path);
+        }
+        if let Some(error) = outcome.first_error
+            && !self.backup_warned
+        {
+            self.backup_warned = true;
+            window.push_notification(
+                Notification::warning(format!(
+                    "Couldn't save a recovery copy of unsaved edits: {error}"
+                )),
+                cx,
+            );
+        }
+    }
+
+    /// Delete the backups this session wrote (a normal quit: nothing is lost).
+    fn remove_backups(&mut self) {
+        if let Some(store) = &self.recovery {
+            for path in self.written.keys() {
+                let _ = store.remove(path);
+            }
+        }
+        self.written.clear();
+    }
+
+    /// SIGTERM/SIGHUP/SIGINT: write every unsaved buffer now and quit, without
+    /// prompting and whatever a prompt or a running Save All is doing. Backups
+    /// stay for the next start to report.
+    pub fn quit_for_signal(&mut self, cx: &mut Context<Self>) {
+        if let Some(store) = &self.recovery {
+            for (path, text) in self.dirty_texts(cx) {
+                if let Err(e) = store.write(&path, &text) {
+                    eprintln!("ms-terminal: recovery copy of {}: {e}", path.display());
+                }
+            }
+        }
+        cx.quit();
     }
 
     /// Change the terminal font size (memory only) and make every terminal re-measure.

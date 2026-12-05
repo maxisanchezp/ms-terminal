@@ -19,6 +19,7 @@ ms-theme = { path = "../ms-theme" }
 ms-term-core = { path = "../ms-term-core" }
 ms-usage = { path = "../ms-usage" }
 notify = "9"
+signal-hook = "0.4"
 serde_json = { version = "1", features = ["preserve_order"] }
 smol = "2"
 unicode-width = "0.2"
