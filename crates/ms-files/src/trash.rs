@@ -1,9 +1,10 @@
 //! Freedesktop Trash: move entries into the user's trash, never unlink.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::OpenOptions;
+use std::fs::{DirBuilder, OpenOptions};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use crate::ops::rename_no_replace;
@@ -12,6 +13,17 @@ use crate::ops::rename_no_replace;
 pub struct TrashDir {
     files: PathBuf,
     info: PathBuf,
+    /// `None` for the home trash; for a topdir trash, `Path=` is relative to it.
+    topdir: Option<PathBuf>,
+}
+
+/// Where the trash lives on a non-home filesystem (freedesktop spec 0.7).
+#[derive(Debug, PartialEq, Eq)]
+pub enum TopTrash {
+    /// `$topdir/.Trash/$uid`
+    Shared(PathBuf),
+    /// `$topdir/.Trash-$uid`
+    Private(PathBuf),
 }
 
 #[derive(Debug)]
@@ -39,16 +51,93 @@ impl TrashDir {
         TrashDir {
             files: root.join("files"),
             info: root.join("info"),
+            topdir: None,
         }
     }
+
+    /// A trash under `root` whose `.trashinfo` paths are relative to `topdir`.
+    pub fn at_topdir(root: &Path, topdir: PathBuf) -> TrashDir {
+        TrashDir {
+            topdir: Some(topdir),
+            ..TrashDir::at(root)
+        }
+    }
+
+    /// The trash `path` should be moved into: the home trash when `path` is on
+    /// the same filesystem, otherwise the trash of its mount root (`topdir`).
+    pub fn for_path(path: &Path) -> io::Result<TrashDir> {
+        let home = TrashDir::home()?;
+        let abs = std::path::absolute(path)?;
+        // lstat: the entry itself is what gets renamed, not a symlink target.
+        let dev_of = |p: &Path| std::fs::symlink_metadata(p).ok().map(|m| m.dev());
+        let home_dev = home
+            .files
+            .parent()
+            .and_then(|root| root.ancestors().find_map(&dev_of));
+        let path_dev = dev_of(&abs);
+        if home_dev.is_none() || path_dev.is_none() || home_dev == path_dev {
+            return Ok(home);
+        }
+        let topdir = find_topdir(&abs, &dev_of);
+        // SAFETY: `getuid` has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        open_top(&topdir, top_trash(&topdir, uid, dot_trash_ok(&topdir)))
+    }
+}
+
+/// The mount root of `path`: its highest ancestor on the same device.
+pub fn find_topdir(path: &Path, dev_of: &dyn Fn(&Path) -> Option<u64>) -> PathBuf {
+    let mut top = path.parent().unwrap_or(path);
+    let Some(dev) = dev_of(path) else {
+        return top.to_path_buf();
+    };
+    for ancestor in path.ancestors().skip(1) {
+        if dev_of(ancestor) == Some(dev) {
+            top = ancestor;
+        } else {
+            break;
+        }
+    }
+    top.to_path_buf()
+}
+
+pub fn top_trash(topdir: &Path, uid: u32, dot_trash_ok: bool) -> TopTrash {
+    if dot_trash_ok {
+        TopTrash::Shared(topdir.join(".Trash").join(uid.to_string()))
+    } else {
+        TopTrash::Private(topdir.join(format!(".Trash-{uid}")))
+    }
+}
+
+/// `$topdir/.Trash` is usable only as a real directory (not a symlink) with
+/// the sticky bit set.
+fn dot_trash_ok(topdir: &Path) -> bool {
+    std::fs::symlink_metadata(topdir.join(".Trash"))
+        .is_ok_and(|m| m.is_dir() && m.mode() & libc::S_ISVTX != 0)
+}
+
+/// Creates the (0700) trash root of a topdir trash. The topdir itself and a
+/// shared `.Trash` must already exist; they are never created or chmodded.
+fn open_top(topdir: &Path, top: TopTrash) -> io::Result<TrashDir> {
+    let (TopTrash::Shared(root) | TopTrash::Private(root)) = top;
+    match DirBuilder::new().mode(0o700).create(&root) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    Ok(TrashDir::at_topdir(&root, topdir.to_path_buf()))
+}
+
+fn create_private(dir: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
 /// Moves `path` (a file, directory or symlink, never followed) into `trash`
 /// per the freedesktop Trash spec and returns its new location.
 pub fn move_to_trash(path: &Path, trash: &TrashDir) -> Result<PathBuf, TrashError> {
     let original = std::path::absolute(path).map_err(TrashError::Io)?;
-    std::fs::create_dir_all(&trash.files).map_err(TrashError::Io)?;
-    std::fs::create_dir_all(&trash.info).map_err(TrashError::Io)?;
+    create_private(&trash.files).map_err(TrashError::Io)?;
+    create_private(&trash.info).map_err(TrashError::Io)?;
 
     let base = original
         .file_name()
@@ -57,9 +146,13 @@ pub fn move_to_trash(path: &Path, trash: &TrashDir) -> Result<PathBuf, TrashErro
     let (name, info_path) = claim_name(trash, &base).map_err(TrashError::Io)?;
     let target = trash.files.join(&name);
 
+    let recorded = match &trash.topdir {
+        Some(top) => original.strip_prefix(top).unwrap_or(&original),
+        None => &original,
+    };
     let record = format!(
         "[Trash Info]\nPath={}\nDeletionDate={}\n",
-        percent_encode(original.as_os_str().as_bytes()),
+        percent_encode(recorded.as_os_str().as_bytes()),
         local_timestamp()
     );
     let moved =
@@ -116,25 +209,33 @@ fn percent_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Local time as `YYYY-MM-DDThh:mm:ss`.
+/// Local time as `YYYY-MM-DDThh:mm:ss`; UTC if the local zone can't be
+/// resolved, and the epoch if even that fails.
 fn local_timestamp() -> String {
-    // SAFETY: `time` accepts a null pointer; `localtime_r` writes into `tm`,
-    // which is zero-initialised, and reads the valid `now` we pass by pointer.
+    // SAFETY: `time` accepts a null pointer; `localtime_r`/`gmtime_r` write
+    // into `tm`, which is zero-initialised, and read the valid `now` we pass
+    // by pointer. A null return means `tm` was not filled in.
     let tm = unsafe {
         let now = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&now, &mut tm);
-        tm
+        if !libc::localtime_r(&now, &mut tm).is_null() || !libc::gmtime_r(&now, &mut tm).is_null() {
+            Some(tm)
+        } else {
+            None
+        }
     };
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec
-    )
+    match tm {
+        Some(tm) => format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        ),
+        None => "1970-01-01T00:00:00".to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -233,5 +334,105 @@ mod tests {
         ));
         let leftovers = fs::read_dir(root.path().join("info")).unwrap().count();
         assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn find_topdir_with_fake_devices() {
+        let dev = |p: &Path| Some(if p.starts_with("/mnt/disk") { 2 } else { 1 });
+        assert_eq!(
+            find_topdir(Path::new("/mnt/disk/a/b.txt"), &dev),
+            PathBuf::from("/mnt/disk")
+        );
+        assert_eq!(
+            find_topdir(Path::new("/home/u/b.txt"), &dev),
+            PathBuf::from("/")
+        );
+    }
+
+    #[test]
+    fn top_trash_shared_vs_private() {
+        let top = Path::new("/mnt/disk");
+        assert_eq!(
+            top_trash(top, 1000, true),
+            TopTrash::Shared(PathBuf::from("/mnt/disk/.Trash/1000"))
+        );
+        assert_eq!(
+            top_trash(top, 1000, false),
+            TopTrash::Private(PathBuf::from("/mnt/disk/.Trash-1000"))
+        );
+    }
+
+    #[test]
+    fn dot_trash_rejects_symlink_and_non_sticky() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o1777)).unwrap();
+        symlink(&real, tmp.path().join(".Trash")).unwrap();
+        assert!(!dot_trash_ok(tmp.path()));
+        fs::remove_file(tmp.path().join(".Trash")).unwrap();
+
+        fs::create_dir(tmp.path().join(".Trash")).unwrap();
+        fs::set_permissions(tmp.path().join(".Trash"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!dot_trash_ok(tmp.path()));
+        fs::set_permissions(
+            tmp.path().join(".Trash"),
+            fs::Permissions::from_mode(0o1777),
+        )
+        .unwrap();
+        assert!(dot_trash_ok(tmp.path()));
+        let missing = tempfile::tempdir().unwrap();
+        assert!(!dot_trash_ok(missing.path()));
+    }
+
+    #[test]
+    fn topdir_trash_writes_relative_path() {
+        let top = tempfile::tempdir().unwrap();
+        let root = top.path().join(".Trash-1000");
+        let trash = TrashDir::at_topdir(&root, top.path().to_path_buf());
+        fs::create_dir(top.path().join("sub")).unwrap();
+        let f = top.path().join("sub/file.txt");
+        fs::write(&f, "x").unwrap();
+        move_to_trash(&f, &trash).unwrap();
+        let info = info_of(&root, "file.txt");
+        assert!(info.contains("\nPath=sub/file.txt\n"), "{info}");
+    }
+
+    #[test]
+    fn created_trash_dirs_are_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let src = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Trash");
+        let f = src.path().join("a");
+        fs::write(&f, "x").unwrap();
+        move_to_trash(&f, &TrashDir::at(&root)).unwrap();
+        for d in [root.clone(), root.join("files"), root.join("info")] {
+            let mode = fs::metadata(&d).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o700, "{}", d.display());
+        }
+    }
+
+    #[test]
+    fn open_top_creates_private_uid_dir_without_touching_dot_trash() {
+        use std::os::unix::fs::PermissionsExt;
+        let top = tempfile::tempdir().unwrap();
+        let dot = top.path().join(".Trash");
+        fs::create_dir(&dot).unwrap();
+        fs::set_permissions(&dot, fs::Permissions::from_mode(0o1777)).unwrap();
+        let t = open_top(top.path(), top_trash(top.path(), 1000, true)).unwrap();
+        let uid_dir = dot.join("1000");
+        assert_eq!(t.files, uid_dir.join("files"));
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&uid_dir), 0o700);
+        assert_eq!(mode(&dot), 0o1777);
+    }
+
+    #[test]
+    fn open_top_reports_unwritable_topdir() {
+        let top = tempfile::tempdir().unwrap();
+        let gone = top.path().join("missing/nested");
+        assert!(open_top(&gone, top_trash(&gone, 1000, false)).is_err());
     }
 }

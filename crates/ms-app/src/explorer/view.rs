@@ -486,7 +486,7 @@ impl ExplorerView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let trash = TrashDir::home().map_err(TrashError::Io)?;
+                    let trash = TrashDir::for_path(&target).map_err(TrashError::Io)?;
                     move_to_trash(&target, &trash)
                 })
                 .await;

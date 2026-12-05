@@ -587,8 +587,9 @@ impl GitPanel {
                     return repo.discard(&entry, Some(cancel));
                 }
                 let failed = |stderr: String| GitError::Failed { code: None, stderr };
-                let trash = TrashDir::home().map_err(|e| failed(e.to_string()))?;
-                move_to_trash(&repo.top().join(&entry.path), &trash)
+                let target = repo.top().join(&entry.path);
+                let trash = TrashDir::for_path(&target).map_err(|e| failed(e.to_string()))?;
+                move_to_trash(&target, &trash)
                     .map(drop)
                     .map_err(|e| match e {
                         TrashError::CrossDevice => failed(
