@@ -21,6 +21,15 @@ pub struct Row {
     pub ignored: bool,
 }
 
+/// What `ExplorerModel::apply_listed` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applied {
+    Changed,
+    /// The dir and everything below it were dropped.
+    Forgot,
+    Unchanged,
+}
+
 #[derive(Debug)]
 pub struct ExplorerModel {
     root: PathBuf,
@@ -34,8 +43,8 @@ fn is_dir_kind(kind: EntryKind) -> bool {
     matches!(kind, EntryKind::Dir | EntryKind::Symlink { to_dir: true })
 }
 
-#[allow(dead_code, reason = "used by the explorer operations in Task 6")]
 /// Rewrites `path` from under `from` to under `to`, if it is `from` or inside it.
+#[allow(dead_code, reason = "used by the explorer operations in Task 6")]
 fn rebase(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
     path.strip_prefix(from).ok().map(|rest| to.join(rest))
 }
@@ -60,6 +69,37 @@ impl ExplorerModel {
         self.listings.insert(dir.to_path_buf(), entries);
         self.rebuild();
         self.fix_selection(before);
+    }
+
+    /// Applies the outcome of listing `dir`. A vanished root settles as an
+    /// empty listing: it is always wanted, so forgetting it would make the
+    /// view list it again forever. Any other vanished dir is forgotten.
+    pub fn apply_listed(
+        &mut self,
+        dir: &Path,
+        result: std::io::Result<Vec<DirEntryInfo>>,
+    ) -> Applied {
+        match result {
+            Ok(entries) => {
+                self.set_listing(dir, entries);
+                Applied::Changed
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir != self.root => {
+                self.forget(dir);
+                Applied::Forgot
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.set_listing(dir, Vec::new());
+                Applied::Changed
+            }
+            // Unreadable: show it empty rather than ask again forever; a dir
+            // already listed keeps its last listing.
+            Err(_) if self.needs_listing().iter().any(|d| d == dir) => {
+                self.set_listing(dir, Vec::new());
+                Applied::Changed
+            }
+            Err(_) => Applied::Unchanged,
+        }
     }
 
     /// Drops `dir`'s listing, its descendants' listings and every expanded flag
@@ -154,8 +194,8 @@ impl ExplorerModel {
         self.rows.iter().position(|r| r.path == sel)
     }
 
-    #[allow(dead_code, reason = "used by the explorer operations in Task 6")]
     /// The selected dir, else the parent of the selected file, else the root.
+    #[allow(dead_code, reason = "used by the explorer operations in Task 6")]
     pub fn target_dir(&self) -> PathBuf {
         let Some(sel) = self.selected.as_deref() else {
             return self.root.clone();
@@ -169,9 +209,9 @@ impl ExplorerModel {
         }
     }
 
-    #[allow(dead_code, reason = "used by the explorer operations in Task 6")]
     /// Rewrites the `from` prefix to `to` in expanded dirs, listings and the
     /// selection after a rename.
+    #[allow(dead_code, reason = "used by the explorer operations in Task 6")]
     pub fn remap(&mut self, from: &Path, to: &Path) {
         self.expanded = self
             .expanded
@@ -491,5 +531,35 @@ mod tests {
         m.expand(&p("/r/src"));
         m.collapse(&p("/r/src"));
         assert_eq!(m.selected(), Some(p("/r/Cargo.toml").as_path()));
+    }
+
+    fn not_found() -> std::io::Result<Vec<DirEntryInfo>> {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+
+    #[test]
+    fn root_not_found_settles_without_relisting() {
+        let mut m = model();
+        assert_eq!(m.apply_listed(&p("/r"), not_found()), Applied::Changed);
+        assert!(m.rows().is_empty());
+        assert!(m.needs_listing().is_empty());
+    }
+
+    #[test]
+    fn non_root_not_found_forgets_the_dir() {
+        let mut m = model();
+        m.expand(&p("/r/src"));
+        m.set_listing(&p("/r/src"), vec![file("/r/src", "main.rs")]);
+        assert_eq!(m.apply_listed(&p("/r/src"), not_found()), Applied::Forgot);
+        assert_eq!(names(&m), ["src", "Cargo.toml"]);
+        assert!(!m.rows()[0].expanded);
+    }
+
+    #[test]
+    fn other_error_keeps_an_existing_listing() {
+        let mut m = model();
+        let denied = Err(std::io::ErrorKind::PermissionDenied.into());
+        assert_eq!(m.apply_listed(&p("/r"), denied), Applied::Unchanged);
+        assert_eq!(names(&m), ["src", "Cargo.toml"]);
     }
 }
