@@ -125,6 +125,17 @@ pub fn should_quit_when_closed(remaining: &[TabKind]) -> bool {
         .any(|k| matches!(k, TabKind::Terminal | TabKind::Editor))
 }
 
+/// Indices of the diff tabs whose repository top belongs to another tree than
+/// `new_root`: neither containing it, equal to it, nor inside it.
+pub fn stale_diff_tabs(repo_tops: &[PathBuf], new_root: &Path) -> Vec<usize> {
+    repo_tops
+        .iter()
+        .enumerate()
+        .filter(|(_, top)| !new_root.starts_with(top) && !top.starts_with(new_root))
+        .map(|(i, _)| i)
+        .collect()
+}
+
 /// Which panel the left sidebar shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidebarKind {
@@ -394,5 +405,25 @@ mod tests {
             Some(PathBuf::from("/p/lib"))
         );
         assert_eq!(retarget_path(Path::new("/p/srcx/a.rs"), from, to), None);
+    }
+
+    #[test]
+    fn stale_diff_tabs_cases() {
+        let tops = [PathBuf::from("/w/a"), PathBuf::from("/w/b")];
+        // Same root as a repo: nothing is stale for it, the sibling is.
+        assert_eq!(stale_diff_tabs(&tops, Path::new("/w/a")), vec![1]);
+        // New root inside a repo.
+        assert_eq!(
+            stale_diff_tabs(&[PathBuf::from("/w/a")], Path::new("/w/a/src")),
+            Vec::<usize>::new()
+        );
+        // Repo inside the new root.
+        assert_eq!(stale_diff_tabs(&tops, Path::new("/w")), Vec::<usize>::new());
+        // A sibling repo is stale; a name prefix is not an ancestor.
+        assert_eq!(stale_diff_tabs(&tops, Path::new("/x")), vec![0, 1]);
+        assert_eq!(
+            stale_diff_tabs(&[PathBuf::from("/w/ab")], Path::new("/w/a")),
+            vec![0]
+        );
     }
 }

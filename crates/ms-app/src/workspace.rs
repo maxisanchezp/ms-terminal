@@ -42,7 +42,8 @@ use crate::terminal::{TerminalView, TerminalViewEvent};
 use crate::usage::{UsageView, UsageViewEvent};
 use crate::workspace_model::{
     Dir, PaneRect, QuitDecision, SidebarKind, TabKind, neighbour, new_terminal_cwd, next_index,
-    quit_decision, retarget_path, should_quit_when_closed, sidebar_toggle, unsaved_lines, zoomed,
+    quit_decision, retarget_path, should_quit_when_closed, sidebar_toggle, stale_diff_tabs,
+    unsaved_lines, zoomed,
 };
 
 /// What a dock tab holds: a terminal or an editor.
@@ -477,25 +478,54 @@ impl Workspace {
     /// tabs are untouched; new terminals start here, the explorer and the git
     /// panel show it and the file picker lists it.
     pub fn set_root(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let root = match root.canonicalize() {
-            Ok(r) if r.is_dir() => r,
-            Ok(r) => {
-                let message = format!("{} is not a folder", r.display());
-                window.push_notification(Notification::error(message), cx);
-                return;
-            }
-            Err(e) => {
-                let message = format!("Couldn't open {}: {e}", root.display());
-                window.push_notification(Notification::error(message), cx);
-                return;
-            }
-        };
+        // Canonicalizing touches the filesystem (a slow or dead mount can
+        // block), so it runs off the UI thread.
+        cx.spawn_in(window, async move |this, cx| {
+            let checked = cx
+                .background_executor()
+                .spawn(async move {
+                    match root.canonicalize() {
+                        Ok(r) if r.is_dir() => Ok(r),
+                        Ok(r) => Err(format!("{} is not a folder", r.display())),
+                        Err(e) => Err(format!("Couldn't open {}: {e}", root.display())),
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match checked {
+                Ok(root) => this.apply_root(root, window, cx),
+                Err(message) => window.push_notification(Notification::error(message), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// The UI-thread half of `set_root`, for a canonical existing folder.
+    fn apply_root(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.root = root.clone();
         self.invalidate_file_cache();
         self.explorer
             .update(cx, |e, cx| e.set_root(root.clone(), cx));
+        // Diff tabs of a repository outside the new root's tree are noise now.
+        // Closing them keeps a terminal or editor open (set_root is a user
+        // action with those present), so `close_item` cannot reach the quit
+        // path; were none left, quitting would be the right outcome anyway.
+        let (diffs, tops): (Vec<Item>, Vec<PathBuf>) = self
+            .tabs
+            .iter()
+            .filter_map(|t| match &t.item {
+                Item::Diff(v) => Some((t.item.clone(), v.read(cx).repo_top().to_path_buf())),
+                _ => None,
+            })
+            .unzip();
+        let stale: Vec<Item> = stale_diff_tabs(&tops, &root)
+            .into_iter()
+            .map(|i| diffs[i].clone())
+            .collect();
         self.git_panel
             .update(cx, |p, cx| p.set_root(root, window, cx));
+        for item in &stale {
+            self.close_item(item, window, cx);
+        }
         cx.notify();
     }
 
@@ -644,7 +674,7 @@ impl Workspace {
     }
 
     /// Show the diff of `path` (relative to the repository top) on `side`.
-    /// A tab with the same file and side is focused instead of a new one.
+    /// A tab with the same repository, file and side is focused instead of a new one.
     pub fn open_diff(
         &mut self,
         repo: Arc<ms_git::Repo>,
@@ -653,7 +683,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = (path.clone(), side);
+        let key = (repo.top().to_path_buf(), path.clone(), side);
         let existing = self
             .tabs
             .iter()
