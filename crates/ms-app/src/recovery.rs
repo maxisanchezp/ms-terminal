@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use gpui_kit::SharedString;
@@ -56,6 +58,47 @@ pub fn plan_backups(dirty: &[(PathBuf, u64)], written: &HashMap<PathBuf, u64>) -
     }
 }
 
+/// The recovery store plus what keeps the backup job and the quit paths from
+/// racing: the job takes `io` around every single file operation and stops
+/// once `quitting` is set; a quit path sets `quitting` first, then takes `io`
+/// (waiting for at most one in-flight operation) before touching the store.
+#[derive(Debug)]
+pub struct RecoveryGuard {
+    pub store: RecoveryStore,
+    quitting: AtomicBool,
+    io: Mutex<()>,
+}
+
+impl RecoveryGuard {
+    pub fn new(store: RecoveryStore) -> RecoveryGuard {
+        RecoveryGuard {
+            store,
+            quitting: AtomicBool::new(false),
+            io: Mutex::new(()),
+        }
+    }
+
+    /// For a quit path: flag quitting, then wait out any in-flight job
+    /// operation. Hold the guard while using `store`.
+    pub fn begin_quit(&self) -> MutexGuard<'_, ()> {
+        self.quitting.store(true, Ordering::SeqCst);
+        self.lock_io()
+    }
+
+    fn lock_io(&self) -> MutexGuard<'_, ()> {
+        self.io.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// One job file operation: `None` (nothing done) once quitting is set.
+    fn job_op<T>(&self, op: impl FnOnce(&RecoveryStore) -> T) -> Option<T> {
+        let _io = self.lock_io();
+        if self.quitting.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(op(&self.store))
+    }
+}
+
 /// What a cycle's disk work achieved. Only successes change `written`.
 #[derive(Debug, Default)]
 pub struct BackupOutcome {
@@ -67,8 +110,10 @@ pub struct BackupOutcome {
 
 /// Carry out a plan. A failed write is left out of `written` (so the next
 /// cycle retries it); a failed remove stays in `written` and is retried too.
+/// Every file operation runs under the guard's lock; once the app is
+/// quitting the job stops and reports only what already succeeded.
 pub fn run_backup_plan(
-    store: &RecoveryStore,
+    guard: &RecoveryGuard,
     plan: BackupPlan,
     texts: HashMap<PathBuf, SharedString>,
 ) -> BackupOutcome {
@@ -79,22 +124,29 @@ pub fn run_backup_plan(
             continue;
         };
         // An earlier session's copy of this file must survive our first write.
-        let saved = if plan.preserve_first.contains(&path) {
-            store.preserve(&path)
-        } else {
-            Ok(())
+        if plan.preserve_first.contains(&path) {
+            match guard.job_op(|store| store.preserve(&path)) {
+                None => return outcome,
+                Some(Err(e)) => {
+                    outcome.first_error.get_or_insert_with(|| e.to_string());
+                    continue;
+                }
+                Some(Ok(())) => {}
+            }
         }
-        .and_then(|()| store.write(&path, text));
-        match saved {
-            Ok(_) => outcome.written.push((path, hash)),
-            Err(e) => {
+        match guard.job_op(|store| store.write(&path, text)) {
+            None => return outcome,
+            Some(Ok(_)) => outcome.written.push((path, hash)),
+            Some(Err(e)) => {
                 outcome.first_error.get_or_insert_with(|| e.to_string());
             }
         }
     }
     for path in plan.remove {
-        if store.remove(&path).is_ok() {
-            outcome.removed.push(path);
+        match guard.job_op(|store| store.remove(&path)) {
+            None => return outcome,
+            Some(Ok(())) => outcome.removed.push(path),
+            Some(Err(_)) => {}
         }
     }
     outcome
@@ -217,8 +269,8 @@ mod tests {
     #[test]
     fn run_backup_plan_reports_only_successes() {
         let dir = tempfile::tempdir().unwrap();
-        let store = RecoveryStore::new(dir.path().join("recovery"));
-        store.write(&p("/gone"), "old").unwrap();
+        let store = guard_in(dir.path());
+        store.store.write(&p("/gone"), "old").unwrap();
         let plan = BackupPlan {
             write: vec![(p("/a"), 7)],
             remove: vec![p("/gone")],
@@ -229,9 +281,100 @@ mod tests {
         assert_eq!(out.written, vec![(p("/a"), 7)]);
         assert_eq!(out.removed, vec![p("/gone")]);
         assert!(out.first_error.is_none());
-        let listed = store.list().unwrap();
+        let listed = store.store.list().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].original, p("/a"));
+    }
+
+    fn guard_in(dir: &std::path::Path) -> RecoveryGuard {
+        RecoveryGuard::new(RecoveryStore::new(dir.join("recovery")))
+    }
+
+    #[test]
+    fn job_runs_normally_when_not_quitting() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = guard_in(dir.path());
+        let plan = BackupPlan {
+            write: vec![(p("/a"), 1)],
+            ..Default::default()
+        };
+        let texts = HashMap::from([(p("/a"), SharedString::from("t"))]);
+        let out = run_backup_plan(&guard, plan, texts);
+        assert_eq!(out.written, vec![(p("/a"), 1)]);
+        assert_eq!(guard.store.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn job_stops_after_quitting_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = guard_in(dir.path());
+        guard.store.write(&p("/gone"), "keep").unwrap();
+        drop(guard.begin_quit());
+        let plan = BackupPlan {
+            write: vec![(p("/a"), 1)],
+            remove: vec![p("/gone")],
+            ..Default::default()
+        };
+        let texts = HashMap::from([(p("/a"), SharedString::from("t"))]);
+        let out = run_backup_plan(&guard, plan, texts);
+        assert!(out.written.is_empty() && out.removed.is_empty());
+        assert!(out.first_error.is_none());
+        let listed = guard.store.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].original, p("/gone"));
+    }
+
+    #[test]
+    fn signal_waits_for_in_flight_op() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        let dir = tempfile::tempdir().unwrap();
+        let guard = Arc::new(guard_in(dir.path()));
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let g = guard.clone();
+        let op = std::thread::spawn(move || {
+            g.job_op(|_| {
+                held_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+        });
+        held_rx.recv().unwrap();
+        let entered = Arc::new(AtomicBool::new(false));
+        let (g, e) = (guard.clone(), entered.clone());
+        let quitter = std::thread::spawn(move || {
+            let _io = g.begin_quit();
+            e.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!entered.load(Ordering::SeqCst), "must wait for the op");
+        release_tx.send(()).unwrap();
+        quitter.join().unwrap();
+        assert!(entered.load(Ordering::SeqCst));
+        assert_eq!(op.join().unwrap(), Some(()));
+    }
+
+    #[test]
+    fn run_backup_plan_reports_preserve_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = guard_in(dir.path());
+        guard.store.write(&p("/a"), "old").unwrap();
+        // A read-only store dir makes the aside rename fail.
+        let store_dir = guard.store.dir().to_path_buf();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let plan = BackupPlan {
+            write: vec![(p("/a"), 1)],
+            preserve_first: vec![p("/a")],
+            ..Default::default()
+        };
+        let texts = HashMap::from([(p("/a"), SharedString::from("new"))]);
+        let out = run_backup_plan(&guard, plan, texts);
+        std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if out.first_error.is_none() {
+            return; // running as root: permissions do not block the rename
+        }
+        assert!(out.written.is_empty());
     }
 
     #[test]
@@ -240,7 +383,7 @@ mod tests {
         // The store dir is a file: every write fails.
         let blocker = dir.path().join("blocker");
         std::fs::write(&blocker, "x").unwrap();
-        let store = RecoveryStore::new(blocker.join("recovery"));
+        let store = RecoveryGuard::new(RecoveryStore::new(blocker.join("recovery")));
         let plan = BackupPlan {
             write: vec![(p("/a"), 7)],
             ..Default::default()
