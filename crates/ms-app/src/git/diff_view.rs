@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::diff::{Diff, DiffFile, DiffParseOptions, DiffState};
+use gpui_kit::component::diff::{Diff, DiffFile, DiffLinePosition, DiffParseOptions, DiffState};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
@@ -71,6 +71,29 @@ fn fingerprint(result: &Result<(&str, bool), &str>) -> u64 {
 /// replacing it would only reset the user's scroll, selection and expansion.
 fn keeps_view(shown: Option<u64>, new: u64) -> bool {
     shown == Some(new)
+}
+
+/// What to do with a freshly loaded patch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RefreshAction {
+    /// Same patch as shown; leave everything alone.
+    Skip,
+    /// The patch changed while the user is working in the view; hold it back.
+    Defer,
+    /// Replace the view now.
+    Apply,
+}
+
+/// Decide in this order: an identical patch is skipped, an explicit request
+/// applies, a focused view defers, anything else applies.
+pub(crate) fn refresh_action(identical: bool, focused: bool, user_asked: bool) -> RefreshAction {
+    if identical {
+        RefreshAction::Skip
+    } else if user_asked || !focused {
+        RefreshAction::Apply
+    } else {
+        RefreshAction::Defer
+    }
 }
 
 /// Run `git diff` for `path` and parse it.
@@ -138,6 +161,8 @@ pub struct DiffView {
     state: Entity<DiffState>,
     body: Option<Body>,
     shown: Option<u64>,
+    /// A changed patch held back while the user works in the view.
+    pending: Option<Loaded>,
     truncated: bool,
     generation: QueryTracker,
     task: Task<()>,
@@ -173,6 +198,7 @@ impl DiffView {
             state,
             body: None,
             shown: None,
+            pending: None,
             truncated: false,
             generation: QueryTracker::default(),
             task: Task::ready(()),
@@ -210,13 +236,52 @@ impl DiffView {
         });
     }
 
+    /// True when keyboard focus is in this tab. Reads the first window, as
+    /// `apply_loaded` does; no window is threaded into background callbacks.
+    fn focused_now(&self, cx: &mut Context<Self>) -> bool {
+        let Some(window) = cx.windows().first().copied() else {
+            return false;
+        };
+        let root_focus = self.root_focus.clone();
+        window
+            .update(cx, move |_, window, cx| {
+                root_focus.contains_focused(window, cx)
+            })
+            .unwrap_or(false)
+    }
+
     fn apply(&mut self, generation: u64, loaded: Loaded, cx: &mut Context<Self>) {
         if !self.generation.accept(generation) {
             return;
         }
-        if keeps_view(self.shown, loaded.fingerprint) {
-            return;
+        let identical = keeps_view(self.shown, loaded.fingerprint);
+        // The first result always lands; there is no place to keep yet.
+        let user_asked = self.shown.is_none();
+        let focused = !identical && !user_asked && self.focused_now(cx);
+        match refresh_action(identical, focused, user_asked) {
+            RefreshAction::Skip => {
+                // The file went back to what is shown; nothing is newer.
+                if self.pending.take().is_some() {
+                    cx.notify();
+                }
+            }
+            RefreshAction::Defer => {
+                self.pending = Some(loaded);
+                cx.notify();
+            }
+            RefreshAction::Apply => self.apply_loaded(loaded, cx),
         }
+    }
+
+    /// Apply the held-back patch because the user asked for it.
+    fn show_latest(&mut self, cx: &mut Context<Self>) {
+        if let Some(loaded) = self.pending.take() {
+            self.apply_loaded(loaded, cx);
+        }
+    }
+
+    fn apply_loaded(&mut self, loaded: Loaded, cx: &mut Context<Self>) {
+        self.pending = None;
         let Loaded {
             fingerprint,
             body,
@@ -226,8 +291,18 @@ impl DiffView {
         // The diff body is about to go away; focus must not point at it.
         let left_files = matches!(self.body, Some(Body::Files)) && !matches!(body, Body::Files);
         let (diff_focus, root_focus) = (self.state.focus_handle(cx), self.root_focus.clone());
-        self.state
-            .update(cx, |state, cx| state.set_files(files, cx));
+        let selection = self.state.read(cx).selected_lines();
+        self.state.update(cx, |state, cx| {
+            state.set_files(files, cx);
+            if let Some(range) = selection {
+                let start =
+                    DiffLinePosition::new(range.path().clone(), range.side(), range.start());
+                if state.has_line(&start) {
+                    state.set_selected_lines(Some(range), cx);
+                    state.scroll_to_line(start, cx);
+                }
+            }
+        });
         self.body = Some(body);
         self.shown = Some(fingerprint);
         if left_files && let Some(window) = cx.windows().first().copied() {
@@ -311,6 +386,25 @@ impl Render for DiffView {
                 .syntax_highlight(true)
                 .into_any_element(),
         };
+        let changed = self.pending.is_some().then(|| {
+            h_flex()
+                .px_3()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .text_sm()
+                .bg(theme.muted)
+                .text_color(theme.muted_foreground)
+                .border_b_1()
+                .border_color(theme.border)
+                .child("File changed on disk.")
+                .child(
+                    Button::new("diff-show-latest")
+                        .small()
+                        .label("Show latest")
+                        .on_click(cx.listener(|this, _, _, cx| this.show_latest(cx))),
+                )
+        });
         let strip = self.truncated.then(|| {
             div()
                 .px_3()
@@ -334,6 +428,7 @@ impl Render for DiffView {
                     .absolute()
                     .size_full(),
             )
+            .children(changed)
             .children(strip)
             .child(div().flex_1().min_h_0().child(content))
     }
@@ -370,6 +465,20 @@ mod tests {
             fingerprint(&Ok(("diff --git a b", true)))
         ));
         assert!(!keeps_view(Some(a), fingerprint(&Err("diff --git a b"))));
+    }
+
+    #[test]
+    fn refresh_action_table() {
+        use RefreshAction::{Apply, Defer, Skip};
+        for focused in [false, true] {
+            for user_asked in [false, true] {
+                assert_eq!(refresh_action(true, focused, user_asked), Skip);
+            }
+        }
+        assert_eq!(refresh_action(false, false, false), Apply);
+        assert_eq!(refresh_action(false, false, true), Apply);
+        assert_eq!(refresh_action(false, true, false), Defer);
+        assert_eq!(refresh_action(false, true, true), Apply);
     }
 
     #[test]
