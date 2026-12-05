@@ -9,7 +9,7 @@ Deferred from Plan 3's task and whole-branch reviews. None blocked the merge.
 ## Worth doing early in Plan 4
 - **Scrollback search runs on the UI thread** holding the core lock. It takes about 22 ms worst case at 10k lines in a release build and scales with `scrollback_lines` (up to 1M). Move it to a background job over a snapshot.
 - ~~**The save/queue/confirm state machine lacks pure unit tests.** It is covered only through the gpui tests. Extract the decisions into a pure function and table-test them.~~ (done in Plan 4: `save_step` in `editor/sync.rs`)
-- **No crash safety for unsaved edits:** there is no SIGTERM handler and no backup file, so killing the process loses edits.
+- ~~**No crash safety for unsaved edits:** there is no SIGTERM handler and no backup file, so killing the process loses edits.~~ (done in Plan 6)
 - **A failed terminal tab** (spawn error state) still accepts Tab focus without doing anything useful.
 
 ## Editor

@@ -23,20 +23,20 @@ T1: 1 | T2: 6 | T3: ~45 line items (33 bullets, several merged) | T4: ~35 items 
 - P1 "ChildExit vs trailing output": partly addressed, tab closes on the next frame after Exited (workspace.rs:214-221). Residual in T3.
 
 ## T1 (1)
-- No crash safety for unsaved edits (P3, restated P4): no SIGTERM/SIGHUP handler and no backup/recovery file (grep for SIGTERM/backup/swp finds none in ms-app/src). `kill`, logout or WM kill loses every dirty buffer; only the in-app quit/close paths prompt (ms-app/src/workspace.rs:194,1044-1056). Fix: install a signal handler (signal-hook or libc) that routes to the same quit path, and/or periodically write dirty buffers to `$XDG_STATE_HOME/ms-terminal/recovery/` and offer restore. Size M (signal path S; recovery file L). Spec §7.6.5 says no session restore, so do the signal path + backup write only, restore prompt optional.
+- ~~No crash safety for unsaved edits (P3, restated P4): no SIGTERM/SIGHUP handler and no backup/recovery file (grep for SIGTERM/backup/swp finds none in ms-app/src). `kill`, logout or WM kill loses every dirty buffer; only the in-app quit/close paths prompt (ms-app/src/workspace.rs:194,1044-1056). Fix: install a signal handler (signal-hook or libc) that routes to the same quit path, and/or periodically write dirty buffers to `$XDG_STATE_HOME/ms-terminal/recovery/` and offer restore. Size M (signal path S; recovery file L). Spec §7.6.5 says no session restore, so do the signal path + backup write only, restore prompt optional.~~ (done in Plan 6)
 
 ## T2 (6)
-1. Diff view loses scroll/selection whenever the patch changes (P4): ms-app/src/git/diff_view.rs:71 (only identical patches kept). With agents editing files and the 2 s poll this fires constantly. Fix: on changed patch keep scroll offset and clamp; clear selection only. M.
-2. Git commit/stage cannot be cancelled; a hung hook keeps the panel busy forever (P4): ms-app/src/git/panel.rs `busy`/`cancel_op` (set_root calls it at :174) vs non-cancellable ops. Fix: run commit/stage/discard through the same cancellable runner as fetch/pull (ms-git/src/cmd.rs reap :241-257) and show Cancel. M.
-3. Trash fails for workspaces on another filesystem than the home Trash (P4): ms-files/src/trash.rs:71 maps `EXDEV` to `CrossDevice`, UI toasts and refuses. Any project on a second disk cannot delete from the explorer. Fix: use `$topdir/.Trash-$uid` for the file's mount (XDG spec) or copy+delete fallback. M.
-4. Terminal drag-select defects (P2): (a) pending origin is a viewport cell, scroll between press and move shifts the start, view.rs:49,543,588; (b) release outside the window drops the drag without writing PRIMARY, view.rs ~576 (`pressed_button.is_none()` branch); (c) no edge autoscroll while dragging, view.rs mouse_move Select arm ~602. Fix: store origin in absolute line coords; write PRIMARY in the lost-release branch; autoscroll timer while dragging outside bounds. M.
-5. `set_root` (Open Folder) leaves diff tabs of the old repository open (P4): ms-app/src/workspace.rs set_root path (canonicalize at :458) never closes `Item::Diff` tabs; their stage/refresh act on a stale repo. Fix: close diff tabs whose repo root is outside the new root. S.
+1. ~~Diff view loses scroll/selection whenever the patch changes (P4): ms-app/src/git/diff_view.rs:71 (only identical patches kept). With agents editing files and the 2 s poll this fires constantly. Fix: on changed patch keep scroll offset and clamp; clear selection only. M.~~ (done in Plan 6)
+2. ~~Git commit/stage cannot be cancelled; a hung hook keeps the panel busy forever (P4): ms-app/src/git/panel.rs `busy`/`cancel_op` (set_root calls it at :174) vs non-cancellable ops. Fix: run commit/stage/discard through the same cancellable runner as fetch/pull (ms-git/src/cmd.rs reap :241-257) and show Cancel. M.~~ (done in Plan 6)
+3. ~~Trash fails for workspaces on another filesystem than the home Trash (P4): ms-files/src/trash.rs:71 maps `EXDEV` to `CrossDevice`, UI toasts and refuses. Any project on a second disk cannot delete from the explorer. Fix: use `$topdir/.Trash-$uid` for the file's mount (XDG spec) or copy+delete fallback. M.~~ (done in Plan 6)
+4. ~~Terminal drag-select defects (P2): (a) pending origin is a viewport cell, scroll between press and move shifts the start, view.rs:49,543,588; (b) release outside the window drops the drag without writing PRIMARY, view.rs ~576 (`pressed_button.is_none()` branch); (c) no edge autoscroll while dragging, view.rs mouse_move Select arm ~602. Fix: store origin in absolute line coords; write PRIMARY in the lost-release branch; autoscroll timer while dragging outside bounds. M.~~ (done in Plan 6)
+5. ~~`set_root` (Open Folder) leaves diff tabs of the old repository open (P4): ms-app/src/workspace.rs set_root path (canonicalize at :458) never closes `Item::Diff` tabs; their stage/refresh act on a stale repo. Fix: close diff tabs whose repo root is outside the new root. S.~~ (done in Plan 6)
 6. Terminal scrollback search runs on the UI thread under the core lock (P3): view.rs:369-380 -> pty.rs:232 -> core.rs search. 22 ms at default 10k lines, scales to the 1M cap (settings.rs:55,102); every Enter/F3 stalls rendering of the product's main surface. Fix: run search on a background task over a snapshot, apply result on completion. M.
 
 ## T3, grouped by area
 Terminal
 - Residual P1 ChildExit: tab closes next frame, output still in reader pipe may be dropped (view.rs:256-260, workspace.rs:214-221) UNVERIFIED.
-- Middle-drag does not reset `last_report_cell` (P2), view.rs ~552.
+- ~~Middle-drag does not reset `last_report_cell` (P2), view.rs ~552.~~ (done in Plan 6)
 - Hidden tabs resize PTY only on first paint after font zoom (P2); UNVERIFIED not re-read.
 - `snapshot()` clones all cells every frame (P1/P2), ms-term-core/src/core.rs:219.
 - Search: highlight on wrong row with repeated identical lines at full history; zero-width match highlights one cell (P3) (ms-term-core/src/search.rs).
@@ -56,10 +56,10 @@ Search
 Explorer / trash
 - Unwatchable dir fails silently; lists and watches while sidebar hidden; deleted workspace root unwatched (explorer/mod.rs:86-100).
 - Name validation stats the fs on UI thread per keystroke (name_prompt.rs:174).
-- `list_dir` aborts whole listing when an entry vanishes (ms-files/src/dir.rs); `localtime_r` unchecked (trash.rs:121-126); trash dirs 0755 (trash.rs:50-51); raw EINVAL from `renameat2` without RENAME_NOREPLACE; `.trashinfo` Path not normalised.
+- `list_dir` aborts whole listing when an entry vanishes (ms-files/src/dir.rs); ~~`localtime_r` unchecked (trash.rs:121-126); trash dirs 0755 (trash.rs:50-51)~~ (done in Plan 6); raw EINVAL from `renameat2` without RENAME_NOREPLACE; `.trashinfo` Path not normalised.
 Git
-- Reaper returns without SIGKILLing the group when the leader exits in grace (ms-git/src/cmd.rs:249-257).
-- `pull.rebase=interactive` fails; `GIT_MERGE_AUTOEDIT` untested; no-repo panel re-runs `rev-parse` every 2 s (ms-git/src/lib.rs:30-33); `set_root` canonicalizes on UI thread (workspace.rs:458, explorer/view.rs:688); old-repo op keeps running after set_root.
+- ~~Reaper returns without SIGKILLing the group when the leader exits in grace (ms-git/src/cmd.rs:249-257).~~ (done in Plan 6)
+- `pull.rebase=interactive` fails; `GIT_MERGE_AUTOEDIT` untested; no-repo panel re-runs `rev-parse` every 2 s (ms-git/src/lib.rs:30-33); ~~`set_root` canonicalizes on UI thread (workspace.rs:458, explorer/view.rs:688)~~ (done in Plan 6); old-repo op keeps running after set_root.
 Usage
 - Panic in engine refresh leaves `in_flight` true until tab reopened (ms-app/src/usage/view.rs:140,155).
 - 5 s poll continues while tab hidden (view.rs:33,99); Claude history kept in memory 30 days; in-place rewrite tail misread; symlinked .jsonl skipped (ms-usage/src/discover.rs:22); stale Codex records after Reset until next refresh.

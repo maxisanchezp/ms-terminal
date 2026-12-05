@@ -18,9 +18,9 @@ Deferred from Plan 2's task and whole-branch reviews. None blocked acceptance.
 - Future panel contexts (explorer, git, editor) must be added to the router's `OURS`/`KIT_ALLOWED` allowlist, or global shortcuts get treated as overlays.
 
 ## Mouse / selection
-- The pending drag origin is stored as a viewport cell, so scrolling between press and first move shifts the selection start.
-- Releasing outside the window doesn't write PRIMARY. A middle-drag doesn't reset `last_report_cell`.
-- No edge autoscroll while drag-selecting.
+- ~~The pending drag origin is stored as a viewport cell, so scrolling between press and first move shifts the selection start.~~ (done in Plan 6)
+- ~~Releasing outside the window doesn't write PRIMARY. A middle-drag doesn't reset `last_report_cell`.~~ (done in Plan 6)
+- ~~No edge autoscroll while drag-selecting.~~ (done in Plan 6)
 
 ## Config
 - A settings/themes reload while the theme picker is open overwrites the previewed theme (converges on cancel/confirm).

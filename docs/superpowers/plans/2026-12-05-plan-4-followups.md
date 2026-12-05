@@ -23,37 +23,37 @@ Deferred from Plan 4's task and whole-branch reviews. None blocked the merge.
 
 ## Files / trash (ms-files)
 - `list_dir` aborts the whole listing when one entry vanishes mid-read; the caller retries on the next watch event.
-- The trash's `localtime_r` result is not checked.
-- Trash directories are created 0755, not 0700.
+- ~~The trash's `localtime_r` result is not checked.~~ (done in Plan 6)
+- ~~Trash directories are created 0755, not 0700.~~ (done in Plan 6)
 - `renameat2` returning `EINVAL` on a filesystem without `RENAME_NOREPLACE` surfaces the raw error.
 - The `Path=` line of a `.trashinfo` is not lexically normalised.
-- Moving to the Trash from another filesystem than the home Trash is refused (`EXDEV`, toast); there is no copy-and-delete fallback.
+- ~~Moving to the Trash from another filesystem than the home Trash is refused (`EXDEV`, toast); there is no copy-and-delete fallback.~~ (done in Plan 6) Files on other filesystems now go to the topdir trash.
 - Saving into a directory that was trashed fails with an error (the buffer stays dirty). This is the intended no-data-loss behaviour; it is on the acceptance checklist.
 
 ## Git (ms-git and the panel)
 - A parse failure of `git status` output is reported as `GitError::Failed { code: None }`.
 - `pull` with `GIT_MERGE_AUTOEDIT` is untested.
 - `last_commit_message` returns `"\n"` for a commit with an empty message.
-- Commit and stage are not cancellable: a hung hook keeps the panel busy.
+- ~~Commit and stage are not cancellable: a hung hook keeps the panel busy.~~ (done in Plan 6)
 - `pull.rebase=interactive` needs an editor and fails (it can be cancelled).
-- The reaper returns early, without SIGKILLing the process group, when the group leader exits within the grace period.
+- ~~The reaper returns early, without SIGKILLing the process group, when the group leader exits within the grace period.~~ (done in Plan 6)
 - With no repository the panel re-runs `git rev-parse` every 2 s while it is shown.
 - There is no Discard on conflicted rows (defensible, but undecided).
 - `set_root` does not cancel a non-cancellable operation of the old repository; its result is discarded, but it keeps running.
 - The commit-queue branch (a Commit action arriving before the first status loads) is untested.
-- `set_root` canonicalizes the path on the UI thread.
+- ~~`set_root` canonicalizes the path on the UI thread.~~ (done in Plan 6)
 
 ## Diff tab
 - `open_diff` dedupe and refresh-on-reopen are untested (they need a gpui test context).
 - `DiffView` assumes a single window (`cx.windows().first()`).
-- `set_root` leaves diff tabs of the old repository open.
-- A changed patch still resets the view's scroll and selection; only an identical patch keeps them.
+- ~~`set_root` leaves diff tabs of the old repository open.~~ (done in Plan 6)
+- ~~A changed patch still resets the view's scroll and selection; only an identical patch keeps them.~~ (done in Plan 6)
 
 ## Editor
 - `retarget` (rename of an open file) does not clear an already-applied Deleted banner.
 - A save in flight while a file is renamed writes the old path.
 - `rerun_text` has an unused `_last` parameter (its signature was fixed by the plan).
-- Carried from Plan 3 and still open: crash safety for unsaved edits, the failed-terminal tab focus, and the other items in `docs/superpowers/plans/2026-11-27-plan-3-followups.md` that Plan 4 did not touch.
+- Carried from Plan 3 and still open: ~~crash safety for unsaved edits~~ (done in Plan 6), the failed-terminal tab focus, and the other items in `docs/superpowers/plans/2026-11-27-plan-3-followups.md` that Plan 4 did not touch.
 
 ## Router / docs
 - ~~The `input_router.rs` doc line "Dialog, PopupMenu and Command stay overlays" is indented under the GitDiff bullet.~~ (done in Plan 5)
