@@ -3,6 +3,7 @@
 
 mod cmd;
 mod diff;
+mod ops;
 mod status;
 
 use std::ffi::OsStr;
@@ -11,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 pub use cmd::{Git, GitError, needs_terminal};
 pub use diff::{DiffSide, MAX_PATCH_BYTES, Patch};
+pub use ops::{Op, op_args};
 pub use status::{Branch, Change, Entry, Status, StatusParseError, parse_status};
 
 /// A discovered repository, identified by its top-level directory.
@@ -21,8 +23,10 @@ pub struct Repo {
 }
 
 impl Repo {
-    /// Finds the repository containing `root`. `Ok(None)` when `root` is not
-    /// inside a work tree.
+    /// Finds the repository containing `root`. Returns `Ok(None)` only when git
+    /// exits 128 with "not a git repository" or "must be run in a work tree"
+    /// (a bare repository or a `.git` directory); every other failure is an
+    /// `Err`.
     pub fn discover(git: Git, root: &Path) -> Result<Option<Repo>, GitError> {
         let args: [&OsStr; 3] = [
             OsStr::new("--no-optional-locks"),
@@ -44,7 +48,11 @@ impl Repo {
             Err(GitError::Failed {
                 code: Some(128),
                 stderr,
-            }) if stderr.contains("not a git repository") => Ok(None),
+            }) if stderr.contains("not a git repository")
+                || stderr.contains("must be run in a work tree") =>
+            {
+                Ok(None)
+            }
             Err(e) => Err(e),
         }
     }
