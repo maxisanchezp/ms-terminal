@@ -1,6 +1,8 @@
 mod actions;
 mod app_state;
 mod editor;
+#[allow(dead_code, reason = "used by the explorer view in Task 5")]
+mod explorer;
 mod input_router;
 mod keys;
 mod live_config;
