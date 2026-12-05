@@ -154,13 +154,28 @@ impl TerminalCore {
         Point::new(Line(row as i32 - grid.display_offset() as i32), Column(col))
     }
 
+    pub fn display_offset(&self) -> usize {
+        self.term.grid().display_offset()
+    }
+
     pub fn start_selection(&mut self, at: GridPoint, kind: SelectionKind) {
+        let line = self.to_point(at).line.0;
+        self.start_selection_at(line, at.col, kind);
+    }
+
+    /// Start a selection at an absolute grid line (viewport row minus display
+    /// offset; negative lines are scrollback), so it survives scrolling.
+    pub fn start_selection_at(&mut self, line: i32, col: u16, kind: SelectionKind) {
+        let grid = self.term.grid();
+        let col = (col as usize).min(grid.columns().saturating_sub(1));
+        let line = line.clamp(grid.topmost_line().0, grid.bottommost_line().0);
+        let point = Point::new(Line(line), Column(col));
         let (ty, side) = match kind {
             SelectionKind::Simple => (SelectionType::Simple, Side::Left),
             SelectionKind::Word => (SelectionType::Semantic, Side::Right),
             SelectionKind::Line => (SelectionType::Lines, Side::Right),
         };
-        self.term.selection = Some(Selection::new(ty, self.to_point(at), side));
+        self.term.selection = Some(Selection::new(ty, point, side));
     }
 
     pub fn update_selection(&mut self, to: GridPoint) {
@@ -483,6 +498,22 @@ mod tests {
             assert_eq!(s.cols, 2);
             assert_eq!(s.rows, r);
         }
+    }
+    #[test]
+    fn selection_anchor_survives_scroll() {
+        let mut t = core();
+        for i in 0..30 {
+            t.feed(format!("line{i}\r\n").as_bytes());
+        }
+        t.scroll_display(5);
+        assert_eq!(t.display_offset(), 5);
+        let pressed = t.snapshot(&dark()).row_text(0);
+        t.start_selection_at(-5, 0, SelectionKind::Simple);
+        t.scroll_display(-5);
+        t.update_selection(GridPoint { row: 2, col: 5 });
+        let text = t.selection_text().expect("selection");
+        assert!(text.starts_with(&pressed), "{text:?} vs {pressed:?}");
+        assert!(text.contains("line28"), "{text:?}");
     }
     #[test]
     fn scrollback_is_reachable() {
