@@ -1,0 +1,241 @@
+//! Private, crash-safe backups of unsaved editor buffers.
+//!
+//! Each backup is a content file plus a `.origin` sidecar holding the raw
+//! bytes of the original path. Both are written via temp file + rename.
+
+use std::ffi::OsString;
+use std::fs::{DirBuilder, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const ORIGIN_SUFFIX: &str = ".origin";
+const MAX_NAME_BYTES: usize = 100;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone)]
+pub struct RecoveryStore {
+    dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryEntry {
+    pub file: PathBuf,
+    pub original: PathBuf,
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+fn entry_name(original: &Path) -> String {
+    let hash = fnv1a64(original.as_os_str().as_bytes());
+    let mut name: String = original
+        .file_name()
+        .map(|n| {
+            n.as_bytes()
+                .iter()
+                .map(|&b| {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+                        b as char
+                    } else {
+                        '_'
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_else(|| "untitled".to_string());
+    name.truncate(MAX_NAME_BYTES);
+    format!("{hash:016x}-{name}")
+}
+
+fn origin_path(content: &Path) -> PathBuf {
+    let mut os = content.as_os_str().to_owned();
+    os.push(ORIGIN_SUFFIX);
+    PathBuf::from(os)
+}
+
+fn write_private(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = target.parent().unwrap_or(Path::new("."));
+    let name = target.file_name().unwrap_or_default();
+    let mut tmp_name = OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp = dir.join(tmp_name);
+    let result = (|| {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, target)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn ignore_not_found(r: io::Result<()>) -> io::Result<()> {
+    match r {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+impl RecoveryStore {
+    /// Nothing touches the disk until the first write.
+    pub fn new(dir: PathBuf) -> RecoveryStore {
+        RecoveryStore { dir }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn write(&self, original: &Path, text: &str) -> io::Result<PathBuf> {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.dir)?;
+        let content = self.dir.join(entry_name(original));
+        write_private(&content, text.as_bytes())?;
+        write_private(&origin_path(&content), original.as_os_str().as_bytes())?;
+        Ok(content)
+    }
+
+    pub fn remove(&self, original: &Path) -> io::Result<()> {
+        let content = self.dir.join(entry_name(original));
+        ignore_not_found(std::fs::remove_file(origin_path(&content)))?;
+        ignore_not_found(std::fs::remove_file(&content))
+    }
+
+    pub fn list(&self) -> io::Result<Vec<RecoveryEntry>> {
+        let rd = match std::fs::read_dir(&self.dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e),
+        };
+        let mut names = Vec::new();
+        for entry in rd {
+            names.push(entry?.file_name());
+        }
+        names.sort();
+        let mut out = Vec::new();
+        for name in names {
+            let bytes = name.as_bytes();
+            if bytes.starts_with(b".") || bytes.ends_with(ORIGIN_SUFFIX.as_bytes()) {
+                continue;
+            }
+            let file = self.dir.join(&name);
+            match std::fs::read(origin_path(&file)) {
+                Ok(raw) => out.push(RecoveryEntry {
+                    file,
+                    original: PathBuf::from(OsString::from_vec(raw)),
+                }),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn store() -> (tempfile::TempDir, RecoveryStore) {
+        let t = tempfile::tempdir().unwrap();
+        let s = RecoveryStore::new(t.path().join("recovery"));
+        (t, s)
+    }
+
+    #[test]
+    fn entry_name_is_stable_and_sanitized() {
+        let a = entry_name(Path::new("/a/b/file.rs"));
+        assert_eq!(a, entry_name(Path::new("/a/b/file.rs")));
+        assert_ne!(a, entry_name(Path::new("/a/c/file.rs")));
+        assert!(a.ends_with("-file.rs"));
+        assert_eq!(a.len(), 16 + 1 + "file.rs".len());
+        let u = entry_name(Path::new("/a/my fíle.rs"));
+        assert!(u.ends_with("-my_f__le.rs"), "{u}");
+        assert!(entry_name(Path::new("/a/..")).ends_with("-untitled"));
+        let long = "x".repeat(300);
+        assert_eq!(
+            entry_name(Path::new(&format!("/a/{long}"))).len(),
+            16 + 1 + 100
+        );
+    }
+
+    #[test]
+    fn write_then_list_round_trips() {
+        let (_t, s) = store();
+        let orig = Path::new("/work/src/main.rs");
+        let file = s.write(orig, "fn main() {}\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn main() {}\n");
+        let list = s.list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].file, file);
+        assert_eq!(list[0].original, orig);
+    }
+
+    #[test]
+    fn write_overwrites_same_original() {
+        let (_t, s) = store();
+        let orig = Path::new("/work/a.txt");
+        s.write(orig, "one").unwrap();
+        let f = s.write(orig, "two").unwrap();
+        assert_eq!(std::fs::read_to_string(f).unwrap(), "two");
+        assert_eq!(s.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn dir_is_0700_and_files_0600() {
+        let (_t, s) = store();
+        let f = s.write(Path::new("/work/a.txt"), "x").unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(s.dir()), 0o700);
+        assert_eq!(mode(&f), 0o600);
+        let mut origin = f.clone().into_os_string();
+        origin.push(".origin");
+        assert_eq!(mode(Path::new(&origin)), 0o600);
+    }
+
+    #[test]
+    fn remove_is_idempotent() {
+        let (_t, s) = store();
+        let orig = Path::new("/work/a.txt");
+        s.remove(orig).unwrap();
+        s.write(orig, "x").unwrap();
+        s.remove(orig).unwrap();
+        s.remove(orig).unwrap();
+        assert!(s.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_skips_orphans_and_missing_dir() {
+        let (_t, s) = store();
+        assert!(s.list().unwrap().is_empty());
+        s.write(Path::new("/work/a.txt"), "x").unwrap();
+        let d = s.dir();
+        std::fs::write(d.join("0000000000000000-orphan"), "x").unwrap();
+        std::fs::write(d.join("0000000000000001-lonely.origin"), "/x").unwrap();
+        std::fs::write(d.join(".tmp-leftover.1.0.tmp"), "x").unwrap();
+        let list = s.list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].original, Path::new("/work/a.txt"));
+    }
+}
