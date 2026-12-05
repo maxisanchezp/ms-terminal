@@ -5,6 +5,7 @@
 //! has a generation; a result of an older run never overwrites a newer one.
 
 use std::cell::Cell;
+use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -51,9 +52,25 @@ enum Body {
 
 /// The result of one background run.
 struct Loaded {
+    /// Identity of the patch (or error) this result was built from.
+    fingerprint: u64,
     body: Body,
     files: Vec<DiffFile>,
     truncated: bool,
+}
+
+/// A hash of what a run produced: the patch text and truncation flag, or the
+/// error message. Equal fingerprints mean an identical view.
+fn fingerprint(result: &Result<(&str, bool), &str>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    result.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// True when a refresh produced the same patch the view already shows, so
+/// replacing it would only reset the user's scroll, selection and expansion.
+fn keeps_view(shown: Option<u64>, new: u64) -> bool {
+    shown == Some(new)
 }
 
 /// Run `git diff` for `path` and parse it.
@@ -61,16 +78,20 @@ fn load(repo: &Repo, path: &Path, side: DiffSide) -> Loaded {
     let patch = match repo.diff(path, side) {
         Ok(patch) => patch,
         Err(e) => {
+            let message = e.to_string();
             return Loaded {
-                body: Body::Error(e.to_string()),
+                fingerprint: fingerprint(&Err(&message)),
+                body: Body::Error(message),
                 files: Vec::new(),
                 truncated: false,
             };
         }
     };
     let truncated = patch.truncated;
+    let fingerprint = fingerprint(&Ok((patch.text.as_str(), truncated)));
     if patch.text.trim().is_empty() {
         return Loaded {
+            fingerprint,
             body: Body::Empty,
             files: Vec::new(),
             truncated,
@@ -83,21 +104,25 @@ fn load(repo: &Repo, path: &Path, side: DiffSide) -> Loaded {
     };
     match parsed {
         Err(e) => Loaded {
+            fingerprint,
             body: Body::Error(format!("Cannot read the diff: {e}")),
             files: Vec::new(),
             truncated,
         },
         Ok(files) if files.is_empty() => Loaded {
+            fingerprint,
             body: Body::Empty,
             files,
             truncated,
         },
         Ok(files) if files.iter().all(DiffFile::is_binary) => Loaded {
+            fingerprint,
             body: Body::Binary,
             files,
             truncated,
         },
         Ok(files) => Loaded {
+            fingerprint,
             body: Body::Files,
             files,
             truncated,
@@ -112,6 +137,7 @@ pub struct DiffView {
     side: DiffSide,
     state: Entity<DiffState>,
     body: Option<Body>,
+    shown: Option<u64>,
     truncated: bool,
     generation: QueryTracker,
     task: Task<()>,
@@ -146,6 +172,7 @@ impl DiffView {
             side,
             state,
             body: None,
+            shown: None,
             truncated: false,
             generation: QueryTracker::default(),
             task: Task::ready(()),
@@ -187,7 +214,11 @@ impl DiffView {
         if !self.generation.accept(generation) {
             return;
         }
+        if keeps_view(self.shown, loaded.fingerprint) {
+            return;
+        }
         let Loaded {
+            fingerprint,
             body,
             files,
             truncated,
@@ -198,6 +229,7 @@ impl DiffView {
         self.state
             .update(cx, |state, cx| state.set_files(files, cx));
         self.body = Some(body);
+        self.shown = Some(fingerprint);
         if left_files && let Some(window) = cx.windows().first().copied() {
             let _ = window.update(cx, move |_, window, cx| {
                 if diff_focus.contains_focused(window, cx) {
@@ -315,6 +347,24 @@ mod tests {
     use ms_git::DiffSide;
 
     use super::*;
+
+    #[test]
+    fn identical_patch_keeps_view() {
+        let a = fingerprint(&Ok(("diff --git a b", false)));
+        let again = fingerprint(&Ok(("diff --git a b", false)));
+        assert!(keeps_view(Some(a), again));
+        let err = fingerprint(&Err("boom"));
+        assert!(keeps_view(Some(err), fingerprint(&Err("boom"))));
+    }
+
+    #[test]
+    fn changed_patch_replaces_view() {
+        let a = fingerprint(&Ok(("diff --git a b", false)));
+        assert!(!keeps_view(None, a));
+        assert!(!keeps_view(Some(a), fingerprint(&Ok(("diff --git a c", false)))));
+        assert!(!keeps_view(Some(a), fingerprint(&Ok(("diff --git a b", true)))));
+        assert!(!keeps_view(Some(a), fingerprint(&Err("diff --git a b"))));
+    }
 
     #[test]
     fn diff_tab_title_by_side() {
