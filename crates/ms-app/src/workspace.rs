@@ -30,7 +30,7 @@ use crate::app_state::{AppState, ensure_config_file};
 use crate::editor::prompt::{self, Kind, Prompt};
 use crate::editor::{EditorView, EditorViewEvent, SaveResult};
 use crate::explorer::view::ExplorerView;
-use crate::git::{DiffView, DiffViewEvent};
+use crate::git::{DiffView, DiffViewEvent, GitAction, GitPanel};
 use crate::palette::{self, Mode};
 use crate::picker::{self, PickerInit};
 use crate::project_search::{ProjectSearchEvent, ProjectSearchView};
@@ -148,6 +148,9 @@ pub struct Workspace {
     file_cache: Option<(Arc<FileList>, Instant)>,
     /// The left panel; not a dock item, so it never enters `tabs`.
     sidebar: Entity<Sidebar>,
+    /// The git panel inside the sidebar. It exists while the sidebar is hidden,
+    /// so palette git commands work then.
+    git_panel: Entity<GitPanel>,
     /// Which panel the sidebar shows; `None` while it is hidden (always on launch).
     sidebar_shown: Option<SidebarKind>,
     /// The tab that had focus when the sidebar took it, to give it back.
@@ -160,8 +163,9 @@ impl Workspace {
         let dock = cx
             .new(|cx| DockArea::new("main", Some(1), window, cx).with_renderer(DockSkin::new(cx)));
         let workspace = cx.weak_entity();
-        let explorer = cx.new(|cx| ExplorerView::new(root.clone(), workspace, window, cx));
-        let sidebar = cx.new(|cx| Sidebar::new(explorer, cx));
+        let explorer = cx.new(|cx| ExplorerView::new(root.clone(), workspace.clone(), window, cx));
+        let git_panel = cx.new(|cx| GitPanel::new(root.clone(), workspace, window, cx));
+        let sidebar = cx.new(|cx| Sidebar::new(explorer, git_panel.clone(), cx));
         let mut this = Self {
             dock,
             root,
@@ -169,6 +173,7 @@ impl Workspace {
             quit_saving: false,
             file_cache: None,
             sidebar,
+            git_panel,
             sidebar_shown: None,
             sidebar_return: None,
         };
@@ -228,8 +233,11 @@ impl Workspace {
             window,
             |this, editor, event: &EditorViewEvent, window, cx| match event {
                 // The tab title carries the dirty marker.
-                EditorViewEvent::DirtyChanged | EditorViewEvent::Saved => {
-                    this.dock.update(cx, |_, cx| cx.notify())
+                EditorViewEvent::DirtyChanged => this.dock.update(cx, |_, cx| cx.notify()),
+                // A save changes the git status too.
+                EditorViewEvent::Saved => {
+                    this.dock.update(cx, |_, cx| cx.notify());
+                    this.git_panel.update(cx, |p, cx| p.refresh(window, cx));
                 }
                 // The tab's close button or middle click.
                 EditorViewEvent::CloseRequested => {
@@ -361,15 +369,14 @@ impl Workspace {
         let inside = self.sidebar.read(cx).has_focus_within(window, cx);
         let next = sidebar_toggle(self.sidebar_shown, pressed);
         self.sidebar_shown = next;
+        self.sidebar
+            .update(cx, |s, cx| s.set_shown(next, window, cx));
         match next {
-            Some(kind) => {
+            Some(_) => {
                 if !inside {
                     self.sidebar_return = self.focused(window, cx).map(|item| item.id());
                 }
-                self.sidebar.update(cx, |s, cx| {
-                    s.set_kind(kind, cx);
-                    s.focus(window, cx);
-                });
+                self.sidebar.update(cx, |s, cx| s.focus(window, cx));
             }
             None if inside => {
                 let back = self
@@ -389,6 +396,12 @@ impl Workspace {
             None => {}
         }
         cx.notify();
+    }
+
+    /// A git command from the palette or a shortcut; the panel runs it even
+    /// while the sidebar is hidden.
+    fn git_action(&mut self, action: GitAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.git_panel.update(cx, |p, cx| p.run(action, window, cx));
     }
 
     /// cwd for a new terminal: the focused one's last OSC 7 directory, else the root.
@@ -507,7 +520,6 @@ impl Workspace {
 
     /// Show the diff of `path` (relative to the repository top) on `side`.
     /// A tab with the same file and side is focused instead of a new one.
-    #[allow(dead_code, reason = "called by the git panel in Task 10")]
     pub fn open_diff(
         &mut self,
         repo: Arc<ms_git::Repo>,
@@ -556,7 +568,6 @@ impl Workspace {
     }
 
     /// Run every open diff again (after the git status changed).
-    #[allow(dead_code, reason = "called by the git panel in Task 10")]
     pub fn refresh_diffs(&mut self, cx: &mut Context<Self>) {
         for tab in &self.tabs {
             if let Item::Diff(v) = &tab.item {
@@ -1092,6 +1103,23 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &act::ToggleGitPanel, w, cx| {
                 this.toggle_sidebar(SidebarKind::Git, w, cx)
             }))
+            .on_action(cx.listener(|this, _: &crate::actions::git::Commit, w, cx| {
+                this.git_action(GitAction::Commit, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::actions::git::Fetch, w, cx| {
+                this.git_action(GitAction::Fetch, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::actions::git::Pull, w, cx| {
+                this.git_action(GitAction::Pull, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::actions::git::Push, w, cx| {
+                this.git_action(GitAction::Push, w, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &crate::actions::git::Refresh, w, cx| {
+                    this.git_action(GitAction::Refresh, w, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &act::NewTerminal, w, cx| this.new_terminal(w, cx)))
             .on_action(cx.listener(|this, _: &act::CloseTab, w, cx| this.close_tab(w, cx)))
             .on_action(cx.listener(|this, _: &act::Quit, w, cx| this.quit_requested(w, cx)))

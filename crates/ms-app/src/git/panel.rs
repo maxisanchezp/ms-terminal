@@ -1,0 +1,916 @@
+//! The git panel: branch line, remote buttons, commit box and the Staged and
+//! Changes lists.
+//!
+//! Every git call runs on the background executor; the panel only holds the
+//! last result. Discovery is lazy (first show or first git action), only one
+//! status run is in flight at a time (a trigger during a run queues exactly
+//! one more) and only one operation runs at a time.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
+use gpui_kit::*;
+use ms_files::{TrashDir, TrashError, move_to_trash};
+use ms_git::{DiffSide, Entry, Git, GitError, Repo, Status};
+
+use super::model::{Sections, branch_line, can_commit, row_badge, sections};
+use crate::editor::prompt::{self, Kind, Prompt};
+use crate::picker::QueryTracker;
+use crate::workspace::Workspace;
+
+/// How often the status is read while the panel is shown.
+const POLL: Duration = Duration::from_secs(2);
+const ROW_HEIGHT: f32 = 26.0;
+const HEADER_HEIGHT: f32 = 30.0;
+
+/// A git command the palette (or the commit shortcut) can run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitAction {
+    Commit,
+    Fetch,
+    Pull,
+    Push,
+    Refresh,
+}
+
+enum RepoState {
+    /// Not looked for yet.
+    Unknown,
+    NoRepo,
+    NoGit,
+    Failed(String),
+    Ready(Arc<Repo>),
+}
+
+/// The operation running now.
+struct Busy {
+    name: &'static str,
+    /// Set for fetch, pull and push.
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+/// The failed operation shown in the strip; its stderr is in `error_text`.
+struct OpError {
+    op: &'static str,
+    needs_terminal: bool,
+}
+
+pub struct GitPanel {
+    workspace: WeakEntity<Workspace>,
+    root: PathBuf,
+    repo: RepoState,
+    discovering: bool,
+    discovery: QueryTracker,
+    discover_task: Task<()>,
+    status: Option<Status>,
+    sections: Sections,
+    /// The last status run failed with this.
+    status_error: Option<String>,
+    status_running: bool,
+    status_queued: bool,
+    status_task: Task<()>,
+    /// An action waiting for discovery and the first status.
+    pending: Option<GitAction>,
+    busy: Option<Busy>,
+    op_task: Task<()>,
+    error: Option<OpError>,
+    /// Read-only, so the stderr can be selected and scrolled.
+    error_text: Entity<TextareaState>,
+    message: Entity<TextareaState>,
+    amend: bool,
+    shown: bool,
+    poll: Option<Task<()>>,
+    focus: FocusHandle,
+    scroll: UniformListScrollHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl GitPanel {
+    pub fn new(
+        root: PathBuf,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let message = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(3, 10)
+                .placeholder("Commit message (Ctrl+Enter to commit)")
+        });
+        let error_text = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 12));
+        // The Commit button follows the message.
+        let on_message = cx.subscribe(&message, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        Self {
+            workspace,
+            root,
+            repo: RepoState::Unknown,
+            discovering: false,
+            discovery: QueryTracker::default(),
+            discover_task: Task::ready(()),
+            status: None,
+            sections: Sections::default(),
+            status_error: None,
+            status_running: false,
+            status_queued: false,
+            status_task: Task::ready(()),
+            pending: None,
+            busy: None,
+            op_task: Task::ready(()),
+            error: None,
+            error_text,
+            message,
+            amend: false,
+            shown: false,
+            poll: None,
+            focus: cx.focus_handle(),
+            scroll: UniformListScrollHandle::new(),
+            _subscriptions: vec![on_message],
+        }
+    }
+
+    /// Look at another folder: forget the repository and the status.
+    #[allow(dead_code, reason = "used by Open Folder (Task 11)")]
+    pub fn set_root(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.root = root;
+        self.repo = RepoState::Unknown;
+        // Invalidates any discovery in flight; dropping the tasks cancels the rest.
+        self.discovery.begin();
+        self.discovering = false;
+        self.discover_task = Task::ready(());
+        self.status = None;
+        self.sections = Sections::default();
+        self.status_error = None;
+        self.status_running = false;
+        self.status_queued = false;
+        self.status_task = Task::ready(());
+        self.pending = None;
+        self.error = None;
+        if self.shown {
+            self.discover(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+    }
+
+    /// The sidebar shows (or hides) this panel. The poll only runs while shown.
+    pub fn set_shown(&mut self, shown: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shown == shown {
+            return;
+        }
+        self.shown = shown;
+        if !shown {
+            self.poll = None;
+            return;
+        }
+        self.refresh(window, cx);
+        self.poll = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL).await;
+                if this
+                    .update_in(cx, |this, window, cx| this.refresh(window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Run a command from the palette, a shortcut or the workspace. It works
+    /// with the sidebar hidden: the repository is found first if needed.
+    pub fn run(&mut self, action: GitAction, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.repo, RepoState::Ready(_)) {
+            self.dispatch(action, window, cx);
+        } else {
+            self.pending = Some(action);
+            self.discover(window, cx);
+        }
+    }
+
+    fn dispatch(&mut self, action: GitAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            GitAction::Refresh => self.refresh(window, cx),
+            GitAction::Commit => self.commit(window, cx),
+            GitAction::Fetch => self.start_op(
+                "Fetch",
+                true,
+                |repo, cancel| repo.fetch(cancel),
+                |_, _, _| {},
+                window,
+                cx,
+            ),
+            GitAction::Pull => self.start_op(
+                "Pull",
+                true,
+                |repo, cancel| repo.pull(cancel),
+                |_, _, _| {},
+                window,
+                cx,
+            ),
+            GitAction::Push => self.start_op(
+                "Push",
+                true,
+                |repo, cancel| repo.push(cancel),
+                |_, _, _| {},
+                window,
+                cx,
+            ),
+        }
+    }
+
+    // ---- discovery and status ------------------------------------------
+
+    fn discover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.discovering {
+            return;
+        }
+        self.discovering = true;
+        let generation = self.discovery.begin();
+        let root = self.root.clone();
+        self.discover_task = cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { Repo::discover(Git::system(), &root) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.discovered(generation, result, window, cx)
+            });
+        });
+    }
+
+    fn discovered(
+        &mut self,
+        generation: u64,
+        result: Result<Option<Repo>, GitError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.discovery.accept(generation) {
+            return;
+        }
+        self.discovering = false;
+        match result {
+            Ok(Some(repo)) => {
+                self.repo = RepoState::Ready(Arc::new(repo));
+                self.refresh(window, cx);
+            }
+            Ok(None) => self.repo = RepoState::NoRepo,
+            Err(GitError::NotInstalled) => self.repo = RepoState::NoGit,
+            Err(e) => self.repo = RepoState::Failed(e.to_string()),
+        }
+        if !matches!(self.repo, RepoState::Ready(_)) {
+            self.pending = None;
+        }
+        cx.notify();
+    }
+
+    /// Read the status again (and run every open diff again afterwards). With
+    /// no repository yet this finds it, but only while the panel is shown.
+    pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let RepoState::Ready(repo) = &self.repo else {
+            if self.shown {
+                self.discover(window, cx);
+            }
+            return;
+        };
+        if self.status_running {
+            self.status_queued = true;
+            return;
+        }
+        self.status_running = true;
+        let repo = repo.clone();
+        self.status_task = cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { repo.status() })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| this.status_done(result, window, cx));
+        });
+    }
+
+    fn status_done(
+        &mut self,
+        result: Result<Status, GitError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.status_running = false;
+        match result {
+            Ok(status) => {
+                self.sections = sections(&status);
+                self.status = Some(status);
+                self.status_error = None;
+                let _ = self.workspace.update(cx, |ws, cx| ws.refresh_diffs(cx));
+                if let Some(action) = self.pending.take()
+                    && action != GitAction::Refresh
+                {
+                    self.dispatch(action, window, cx);
+                }
+            }
+            Err(GitError::NotInstalled) => {
+                self.repo = RepoState::NoGit;
+                self.pending = None;
+            }
+            Err(e) => {
+                self.status_error = Some(e.to_string());
+                self.pending = None;
+            }
+        }
+        if std::mem::take(&mut self.status_queued) {
+            self.refresh(window, cx);
+        }
+        cx.notify();
+    }
+
+    // ---- operations ------------------------------------------------------
+
+    /// Run `run` on the background executor as the one current operation.
+    /// `after` runs on success; the status is read again either way.
+    fn start_op(
+        &mut self,
+        name: &'static str,
+        cancellable: bool,
+        run: impl FnOnce(&Repo, &AtomicBool) -> Result<(), GitError> + Send + 'static,
+        after: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let RepoState::Ready(repo) = &self.repo else {
+            return;
+        };
+        if self.busy.is_some() {
+            return;
+        }
+        let repo = repo.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.busy = Some(Busy {
+            name,
+            cancel: cancellable.then(|| cancel.clone()),
+        });
+        self.error = None;
+        self.op_task = cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { run(&repo, &cancel) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = None;
+                match result {
+                    Ok(()) => after(this, window, cx),
+                    Err(GitError::Cancelled) => {}
+                    Err(e) => this.fail(name, &e, window, cx),
+                }
+                this.refresh(window, cx);
+                cx.notify();
+            });
+        });
+        cx.notify();
+    }
+
+    /// Show the failed operation in the strip. With the panel hidden a toast
+    /// says so as well, since nobody sees the strip.
+    fn fail(
+        &mut self,
+        op: &'static str,
+        error: &GitError,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (text, needs_terminal) = match error {
+            GitError::NeedsTerminal { stderr } => (stderr.trim_end().to_owned(), true),
+            GitError::Failed { stderr, .. } => (stderr.trim_end().to_owned(), false),
+            other => (other.to_string(), false),
+        };
+        self.error_text
+            .update(cx, |state, cx| state.set_value(text, window, cx));
+        self.error = Some(OpError { op, needs_terminal });
+        if !self.shown {
+            window.push_notification(Notification::error(format!("git {op} failed")), cx);
+        }
+        cx.notify();
+    }
+
+    fn cancel_op(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.busy.as_ref().and_then(|b| b.cancel.as_ref()) {
+            cancel.store(true, Ordering::SeqCst);
+            cx.notify();
+        }
+    }
+
+    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Never logged.
+        let message = self.message.read(cx).value().to_string();
+        let amend = self.amend;
+        if self.busy.is_some() || !can_commit(self.sections.staged.len(), &message, amend) {
+            return;
+        }
+        self.start_op(
+            "Commit",
+            false,
+            move |repo, _| repo.commit(&message, amend),
+            |this, window, cx| {
+                this.message
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                this.amend = false;
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn set_amend(&mut self, checked: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.amend = checked;
+        cx.notify();
+        let RepoState::Ready(repo) = &self.repo else {
+            return;
+        };
+        if !checked || !self.message.read(cx).value().is_empty() {
+            return;
+        }
+        let repo = repo.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { repo.last_commit_message() })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                // Only into a box that is still empty and still amending.
+                Ok(Some(text)) if this.amend && this.message.read(cx).value().is_empty() => {
+                    let text = text.trim_end().to_owned();
+                    this.message
+                        .update(cx, |state, cx| state.set_value(text, window, cx));
+                }
+                Ok(_) => {}
+                Err(e) => this.fail("Amend", &e, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn paths_of(entry: &Entry) -> Vec<PathBuf> {
+        let mut paths = vec![entry.path.clone()];
+        paths.extend(entry.orig_path.clone());
+        paths
+    }
+
+    fn stage(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = Self::paths_of(entry);
+        self.start_op(
+            "Stage",
+            false,
+            move |repo, _| repo.stage(&paths),
+            |_, _, _| {},
+            window,
+            cx,
+        );
+    }
+
+    fn unstage(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = Self::paths_of(entry);
+        let unborn = self.status.as_ref().is_some_and(|s| s.branch.unborn);
+        self.start_op(
+            "Unstage",
+            false,
+            move |repo, _| repo.unstage(&paths, unborn),
+            |_, _, _| {},
+            window,
+            cx,
+        );
+    }
+
+    /// Ask, then throw the change away (an untracked file goes to the Trash).
+    fn discard(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
+        let RepoState::Ready(repo) = &self.repo else {
+            return;
+        };
+        if self.busy.is_some() {
+            return;
+        }
+        let absolute = repo.top().join(&entry.path);
+        let unsaved = self
+            .workspace
+            .upgrade()
+            .is_some_and(|ws| ws.read(cx).has_unsaved_under(&absolute, cx));
+        let mut lines = Vec::new();
+        if entry.untracked {
+            lines.push("The file will be moved to Trash.".to_owned());
+        }
+        if unsaved {
+            lines.push("It has unsaved changes in an open tab.".to_owned());
+        }
+        let question = Prompt {
+            title: format!(
+                "Discard changes to \u{201c}{}\u{201d}?",
+                entry.path.to_string_lossy()
+            ),
+            lines,
+            buttons: vec![("Discard", Kind::Danger), ("Cancel", Kind::Plain)],
+            initial_focus: 1,
+        };
+        let view = cx.weak_entity();
+        prompt::open(question, window, cx, move |choice, window, cx| {
+            if choice == Some(0) {
+                let _ = view.update(cx, |this, cx| this.do_discard(entry, window, cx));
+            }
+        });
+    }
+
+    fn do_discard(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_op(
+            "Discard",
+            false,
+            move |repo, _| {
+                if !entry.untracked {
+                    return repo.discard(&entry);
+                }
+                let failed = |stderr: String| GitError::Failed { code: None, stderr };
+                let trash = TrashDir::home().map_err(|e| failed(e.to_string()))?;
+                move_to_trash(&repo.top().join(&entry.path), &trash)
+                    .map(drop)
+                    .map_err(|e| match e {
+                        TrashError::CrossDevice => failed(
+                            "This file is on another filesystem. Delete it from a terminal."
+                                .to_owned(),
+                        ),
+                        TrashError::Io(e) => failed(e.to_string()),
+                    })
+            },
+            |_, _, _| {},
+            window,
+            cx,
+        );
+    }
+
+    /// A click on a row: its diff (staged side for staged rows), or the file
+    /// itself when it is conflicted.
+    fn open_entry(
+        &mut self,
+        staged_row: bool,
+        entry: &Entry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let RepoState::Ready(repo) = &self.repo else {
+            return;
+        };
+        let repo = repo.clone();
+        let path = entry.path.clone();
+        let (conflicted, untracked) = (entry.conflicted, entry.untracked);
+        let _ = self.workspace.update(cx, |ws, cx| {
+            if conflicted {
+                ws.open_file(&repo.top().join(&path), None, window, cx);
+                return;
+            }
+            let side = if staged_row {
+                DiffSide::Staged
+            } else if untracked {
+                DiffSide::Untracked
+            } else {
+                DiffSide::Unstaged
+            };
+            ws.open_diff(repo, path, side, window, cx);
+        });
+    }
+
+    // ---- rendering -------------------------------------------------------
+
+    fn row_count(&self) -> usize {
+        self.sections.staged.len() + self.sections.changes.len() + 2
+    }
+
+    fn render_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let staged_len = self.sections.staged.len();
+        let theme = cx.theme();
+        let header = |label: &str, count: usize| {
+            h_flex()
+                .id(("git-header", ix))
+                .h(px(ROW_HEIGHT))
+                .px_3()
+                .items_center()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .child(format!("{label} ({count})"))
+                .into_any_element()
+        };
+        let (staged_row, entry) = if ix == 0 {
+            return header("Staged", staged_len);
+        } else if ix <= staged_len {
+            (true, self.sections.staged[ix - 1].clone())
+        } else if ix == staged_len + 1 {
+            return header("Changes", self.sections.changes.len());
+        } else {
+            (false, self.sections.changes[ix - staged_len - 2].clone())
+        };
+
+        let badge = row_badge(&entry, staged_row);
+        let badge_colour = match badge {
+            'A' => theme.success,
+            'M' | 'R' | 'C' | 'T' => theme.warning,
+            'D' | 'U' => theme.danger,
+            _ => theme.muted_foreground,
+        };
+        let idle = self.busy.is_none();
+        let name = entry.path.to_string_lossy().into_owned();
+
+        let toggle = {
+            let target = entry.clone();
+            if staged_row {
+                Button::new(("git-unstage", ix))
+                    .icon(IconName::Minus)
+                    .ghost()
+                    .xsmall()
+                    .tooltip("Unstage")
+                    .disabled(!idle)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.unstage(&target, window, cx)),
+                    )
+            } else {
+                Button::new(("git-stage", ix))
+                    .icon(IconName::Plus)
+                    .ghost()
+                    .xsmall()
+                    .tooltip("Stage")
+                    .disabled(!idle)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.stage(&target, window, cx)),
+                    )
+            }
+        };
+        let discard =
+            (!staged_row && !entry.conflicted).then(|| {
+                let target = entry.clone();
+                Button::new(("git-discard", ix))
+                    .icon(IconName::Undo)
+                    .ghost()
+                    .xsmall()
+                    .tooltip("Discard changes")
+                    .disabled(!idle)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.discard(target.clone(), window, cx)
+                    }))
+            });
+
+        let target = entry;
+        h_flex()
+            .id(("git-row", ix))
+            .h(px(ROW_HEIGHT))
+            .px_3()
+            .gap_2()
+            .items_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.list_hover))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_entry(staged_row, &target, window, cx)
+            }))
+            .child(
+                div()
+                    .w(px(12.))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(badge_colour)
+                    .child(badge.to_string()),
+            )
+            .child(div().flex_1().min_w_0().truncate().text_sm().child(name))
+            .child(
+                // A click on a button is not a click on the row.
+                h_flex()
+                    .id(("git-row-actions", ix))
+                    .flex_shrink_0()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .children(discard)
+                    .child(toggle),
+            )
+            .into_any_element()
+    }
+
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let idle = matches!(self.repo, RepoState::Ready(_)) && self.busy.is_none();
+        let remote = |id: &'static str, label: &'static str, action: GitAction| {
+            Button::new(id)
+                .label(label)
+                .ghost()
+                .xsmall()
+                .disabled(!idle)
+                .on_click(cx.listener(move |this, _, window, cx| this.run(action, window, cx)))
+        };
+        let branch = self
+            .status
+            .as_ref()
+            .map(|s| branch_line(&s.branch))
+            .unwrap_or_default();
+        let busy = self.busy.as_ref().map(|busy| {
+            let cancel = busy.cancel.as_ref().map(|_| {
+                Button::new("git-cancel")
+                    .label("Cancel")
+                    .ghost()
+                    .xsmall()
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_op(cx)))
+            });
+            h_flex()
+                .h(px(ROW_HEIGHT))
+                .px_3()
+                .gap_2()
+                .items_center()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(Spinner::new().icon(IconName::LoaderCircle).xsmall())
+                .child(div().flex_1().child(busy.name))
+                .children(cancel)
+        });
+        v_flex()
+            .flex_shrink_0()
+            .child(
+                h_flex()
+                    .h(px(HEADER_HEIGHT))
+                    .px_3()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .child(branch),
+                    )
+                    .child(remote("git-fetch", "Fetch", GitAction::Fetch))
+                    .child(remote("git-pull", "Pull", GitAction::Pull))
+                    .child(remote("git-push", "Push", GitAction::Push)),
+            )
+            .children(busy)
+    }
+
+    fn render_error(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let error = self.error.as_ref()?;
+        let theme = cx.theme();
+        let hint = error.needs_terminal.then(|| {
+            div().text_xs().child(format!(
+                "This needs a terminal (credentials, passphrase or signing prompt). \
+                 Run `git {}` in a terminal tab.",
+                error.op.to_lowercase()
+            ))
+        });
+        Some(
+            v_flex()
+                .flex_shrink_0()
+                .gap_1()
+                .p_2()
+                .bg(theme.danger.opacity(0.15))
+                .border_b_1()
+                .border_color(theme.danger)
+                .text_color(theme.danger)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("{} failed", error.op)),
+                        )
+                        .child(
+                            Button::new("git-error-dismiss")
+                                .icon(IconName::Close)
+                                .ghost()
+                                .xsmall()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.error = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(Textarea::new(&self.error_text).readonly(true).small())
+                .children(hint),
+        )
+    }
+
+    fn render_commit_box(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let message = self.message.read(cx).value();
+        let enabled = self.busy.is_none()
+            && can_commit(self.sections.staged.len(), message.as_ref(), self.amend);
+        v_flex()
+            .flex_shrink_0()
+            .gap_2()
+            .p_3()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(Textarea::new(&self.message).small())
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div().flex_1().child(
+                            Checkbox::new("git-amend")
+                                .label("Amend last commit")
+                                .checked(self.amend)
+                                .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                                    this.set_amend(*checked, window, cx)
+                                })),
+                        ),
+                    )
+                    .child(
+                        Button::new("git-commit")
+                            .label("Commit")
+                            .primary()
+                            .small()
+                            .disabled(!enabled)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.run(GitAction::Commit, window, cx)
+                            })),
+                    ),
+            )
+    }
+
+    fn render_message(cx: &App, lines: &[&str]) -> Div {
+        v_flex()
+            .p_3()
+            .gap_1()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .children(lines.iter().map(|l| div().child(l.to_string())))
+    }
+}
+
+impl Render for GitPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (background, danger) = (cx.theme().background, cx.theme().danger);
+        let body = match &self.repo {
+            RepoState::Unknown => Self::render_message(cx, &["Loading..."]).into_any_element(),
+            RepoState::NoRepo => Self::render_message(
+                cx,
+                &["Not a git repository", "Run `git init` in a terminal tab"],
+            )
+            .into_any_element(),
+            RepoState::NoGit => {
+                Self::render_message(cx, &["git is not installed"]).into_any_element()
+            }
+            RepoState::Failed(text) => Self::render_message(cx, &[text]).into_any_element(),
+            RepoState::Ready(_) => {
+                let status_error = self.status_error.as_ref().map(|text| {
+                    div()
+                        .px_3()
+                        .py_1()
+                        .text_xs()
+                        .text_color(danger)
+                        .child(text.clone())
+                });
+                let list = if self.status.is_none() {
+                    Self::render_message(cx, &["Loading..."]).into_any_element()
+                } else {
+                    uniform_list(
+                        "git-rows",
+                        self.row_count(),
+                        cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                            range.map(|ix| this.render_row(ix, cx)).collect::<Vec<_>>()
+                        }),
+                    )
+                    .track_scroll(&self.scroll)
+                    .flex_1()
+                    .min_h_0()
+                    .into_any_element()
+                };
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_commit_box(cx))
+                    .children(status_error)
+                    .child(list)
+                    .into_any_element()
+            }
+        };
+        v_flex()
+            .id("git-panel")
+            .key_context("GitPanel")
+            .track_focus(&self.focus)
+            .size_full()
+            .bg(background)
+            .children(self.render_error(cx))
+            .child(self.render_header(cx))
+            .child(body)
+    }
+}

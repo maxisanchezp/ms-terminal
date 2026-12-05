@@ -192,9 +192,19 @@ impl DiffView {
             files,
             truncated,
         } = loaded;
+        // The diff body is about to go away; focus must not point at it.
+        let left_files = matches!(self.body, Some(Body::Files)) && !matches!(body, Body::Files);
+        let (diff_focus, root_focus) = (self.state.focus_handle(cx), self.root_focus.clone());
         self.state
             .update(cx, |state, cx| state.set_files(files, cx));
         self.body = Some(body);
+        if left_files && let Some(window) = cx.windows().first().copied() {
+            let _ = window.update(cx, move |_, window, cx| {
+                if diff_focus.contains_focused(window, cx) {
+                    window.focus(&root_focus, cx);
+                }
+            });
+        }
         self.truncated = truncated;
         cx.notify();
     }
