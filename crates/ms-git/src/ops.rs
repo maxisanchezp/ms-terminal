@@ -79,32 +79,37 @@ impl Repo {
     }
 
     /// Stages `paths`, including deletions.
-    pub fn stage(&self, paths: &[PathBuf]) -> Result<(), GitError> {
+    pub fn stage(&self, paths: &[PathBuf], cancel: Option<&AtomicBool>) -> Result<(), GitError> {
         if paths.is_empty() {
             return Ok(());
         }
-        self.exec(&Op::Stage(paths), None, None).map(drop)
+        self.exec(&Op::Stage(paths), None, cancel).map(drop)
     }
 
     /// Unstages `paths`; set `unborn` when HEAD has no commit yet.
-    pub fn unstage(&self, paths: &[PathBuf], unborn: bool) -> Result<(), GitError> {
+    pub fn unstage(
+        &self,
+        paths: &[PathBuf],
+        unborn: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), GitError> {
         if paths.is_empty() {
             return Ok(());
         }
-        self.exec(&Op::Unstage { paths, unborn }, None, None)
+        self.exec(&Op::Unstage { paths, unborn }, None, cancel)
             .map(drop)
     }
 
     /// Discards the working-tree changes of a tracked entry. Untracked entries
     /// are refused: the caller moves them to the trash.
-    pub fn discard(&self, entry: &Entry) -> Result<(), GitError> {
+    pub fn discard(&self, entry: &Entry, cancel: Option<&AtomicBool>) -> Result<(), GitError> {
         if entry.untracked {
             return Err(GitError::Failed {
                 code: None,
                 stderr: "untracked files are trashed by the caller".to_owned(),
             });
         }
-        self.exec(&Op::Discard(&entry.path), None, None).map(drop)
+        self.exec(&Op::Discard(&entry.path), None, cancel).map(drop)
     }
 
     /// The full message of HEAD (ending in one newline), or `None` on an unborn branch.
@@ -126,8 +131,13 @@ impl Repo {
     }
 
     /// Commits the index with `message` (read from stdin, so any text is safe).
-    pub fn commit(&self, message: &str, amend: bool) -> Result<(), GitError> {
-        self.exec(&Op::Commit { amend }, Some(message.as_bytes()), None)
+    pub fn commit(
+        &self,
+        message: &str,
+        amend: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), GitError> {
+        self.exec(&Op::Commit { amend }, Some(message.as_bytes()), cancel)
             .map(drop)
     }
 

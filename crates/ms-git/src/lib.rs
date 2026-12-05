@@ -10,7 +10,7 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-pub use cmd::{Git, GitError, needs_terminal};
+pub use cmd::{Git, GitError, needs_editor, needs_terminal};
 pub use diff::{DiffSide, MAX_PATCH_BYTES, Patch};
 pub use ops::{Op, op_args};
 pub use status::{Branch, Change, Entry, Status, StatusParseError, parse_status};

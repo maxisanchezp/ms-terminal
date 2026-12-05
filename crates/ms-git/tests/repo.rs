@@ -171,11 +171,11 @@ fn stage_then_unstage_round_trips() {
     fs::write(dir.path().join("a.txt"), "two\n").unwrap();
     fs::write(dir.path().join("-weird name"), "x").unwrap();
     let paths = [PathBuf::from("a.txt"), PathBuf::from("-weird name")];
-    repo.stage(&paths).unwrap();
+    repo.stage(&paths, None).unwrap();
     let s = repo.status().unwrap();
     assert!(s.entries.iter().all(|e| e.staged.is_some()), "{s:?}");
     assert_eq!(s.entries.len(), 2);
-    repo.unstage(&paths, false).unwrap();
+    repo.unstage(&paths, false, None).unwrap();
     let s = repo.status().unwrap();
     assert!(s.entries.iter().all(|e| e.staged.is_none()), "{s:?}");
 }
@@ -185,11 +185,11 @@ fn unstage_works_on_unborn_head() {
     let (dir, repo) = repo();
     fs::write(dir.path().join("f.txt"), "x").unwrap();
     let paths = [PathBuf::from("f.txt")];
-    repo.stage(&paths).unwrap();
+    repo.stage(&paths, None).unwrap();
     let s = repo.status().unwrap();
     assert!(s.branch.unborn);
     assert_eq!(s.entries[0].staged, Some(Change::Added));
-    repo.unstage(&paths, true).unwrap();
+    repo.unstage(&paths, true, None).unwrap();
     let s = repo.status().unwrap();
     assert!(s.entries[0].untracked, "{s:?}");
 }
@@ -199,7 +199,7 @@ fn stage_records_deletion() {
     let (dir, repo) = repo();
     commit_file(dir.path(), "a.txt", "one\n");
     fs::remove_file(dir.path().join("a.txt")).unwrap();
-    repo.stage(&[PathBuf::from("a.txt")]).unwrap();
+    repo.stage(&[PathBuf::from("a.txt")], None).unwrap();
     let s = repo.status().unwrap();
     assert_eq!(s.entries[0].staged, Some(Change::Deleted));
 }
@@ -213,12 +213,12 @@ fn discard_restores_tracked_and_refuses_untracked() {
     let s = repo.status().unwrap();
     let tracked = s.entries.iter().find(|e| !e.untracked).unwrap();
     let untracked = s.entries.iter().find(|e| e.untracked).unwrap();
-    repo.discard(tracked).unwrap();
+    repo.discard(tracked, None).unwrap();
     assert_eq!(
         fs::read_to_string(dir.path().join("a.txt")).unwrap(),
         "one\n"
     );
-    match repo.discard(untracked) {
+    match repo.discard(untracked, None) {
         Err(GitError::Failed { stderr, .. }) => assert!(stderr.contains("trashed")),
         other => panic!("{other:?}"),
     }
@@ -230,13 +230,13 @@ fn commit_multiline_message_and_amend() {
     let (dir, repo) = repo();
     assert_eq!(repo.last_commit_message().unwrap(), None);
     fs::write(dir.path().join("a.txt"), "x").unwrap();
-    repo.stage(&[PathBuf::from("a.txt")]).unwrap();
-    repo.commit("t\n\nbody", false).unwrap();
+    repo.stage(&[PathBuf::from("a.txt")], None).unwrap();
+    repo.commit("t\n\nbody", false, None).unwrap();
     assert_eq!(
         repo.last_commit_message().unwrap().as_deref(),
         Some("t\n\nbody\n")
     );
-    repo.commit("t2", true).unwrap();
+    repo.commit("t2", true, None).unwrap();
     assert_eq!(log_count(dir.path()), 1);
     assert_eq!(repo.last_commit_message().unwrap().as_deref(), Some("t2\n"));
 }
@@ -245,7 +245,7 @@ fn commit_multiline_message_and_amend() {
 fn commit_failure_surfaces_stderr() {
     let (dir, repo) = repo();
     commit_file(dir.path(), "a.txt", "x");
-    match repo.commit("nothing", false) {
+    match repo.commit("nothing", false, None) {
         Err(GitError::Failed { stderr, .. }) => {
             assert!(stderr.contains("nothing"), "{stderr}")
         }
@@ -313,7 +313,7 @@ fn two_modified_files(dir: &Path) {
 fn stage_treats_glob_names_literally() {
     let (dir, repo) = repo();
     two_modified_files(dir.path());
-    repo.stage(&[PathBuf::from("*")]).unwrap();
+    repo.stage(&[PathBuf::from("*")], None).unwrap();
     let s = repo.status().unwrap();
     let star = s.entries.iter().find(|e| e.path == Path::new("*")).unwrap();
     let a = s
@@ -331,7 +331,7 @@ fn discard_treats_glob_names_literally() {
     two_modified_files(dir.path());
     let s = repo.status().unwrap();
     let star = s.entries.iter().find(|e| e.path == Path::new("*")).unwrap();
-    repo.discard(star).unwrap();
+    repo.discard(star, None).unwrap();
     assert_eq!(fs::read_to_string(dir.path().join("*")).unwrap(), "s1\n");
     assert_eq!(
         fs::read_to_string(dir.path().join("a.txt")).unwrap(),
@@ -355,8 +355,8 @@ fn diff_treats_glob_names_literally() {
 fn empty_path_lists_do_nothing() {
     let (dir, repo) = repo();
     two_modified_files(dir.path());
-    repo.stage(&[]).unwrap();
-    repo.unstage(&[], false).unwrap();
+    repo.stage(&[], None).unwrap();
+    repo.unstage(&[], false, None).unwrap();
     let s = repo.status().unwrap();
     assert!(s.entries.iter().all(|e| e.staged.is_none()), "{s:?}");
 }

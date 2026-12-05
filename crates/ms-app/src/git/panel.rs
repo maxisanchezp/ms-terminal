@@ -21,7 +21,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use ms_files::{TrashDir, TrashError, move_to_trash};
-use ms_git::{DiffSide, Entry, Git, GitError, Repo, Status};
+use ms_git::{DiffSide, Entry, Git, GitError, Repo, Status, needs_editor};
 
 use super::model::{
     Sections, branch_line, can_commit, commit_blocker, has_diff, row_badge, sections,
@@ -75,6 +75,7 @@ fn unavailable_notice(state: &RepoState) -> Option<String> {
 struct OpError {
     op: &'static str,
     needs_terminal: bool,
+    needs_editor: bool,
 }
 
 pub struct GitPanel {
@@ -431,7 +432,12 @@ impl GitPanel {
         };
         self.error_text
             .update(cx, |state, cx| state.set_value(text, window, cx));
-        self.error = Some(OpError { op, needs_terminal });
+        let needs_editor = matches!(error, GitError::Failed { stderr, .. } if needs_editor(stderr));
+        self.error = Some(OpError {
+            op,
+            needs_terminal,
+            needs_editor,
+        });
         if !self.shown {
             window.push_notification(Notification::error(format!("git {op} failed")), cx);
         }
@@ -463,8 +469,8 @@ impl GitPanel {
         }
         self.start_op(
             "Commit",
-            false,
-            move |repo, _| repo.commit(&message, amend),
+            true,
+            move |repo, cancel| repo.commit(&message, amend, Some(cancel)),
             |this, window, cx| {
                 this.message
                     .update(cx, |state, cx| state.set_value("", window, cx));
@@ -514,8 +520,8 @@ impl GitPanel {
         let paths = Self::paths_of(entry);
         self.start_op(
             "Stage",
-            false,
-            move |repo, _| repo.stage(&paths),
+            true,
+            move |repo, cancel| repo.stage(&paths, Some(cancel)),
             |_, _, _| {},
             window,
             cx,
@@ -527,8 +533,8 @@ impl GitPanel {
         let unborn = self.status.as_ref().is_some_and(|s| s.branch.unborn);
         self.start_op(
             "Unstage",
-            false,
-            move |repo, _| repo.unstage(&paths, unborn),
+            true,
+            move |repo, cancel| repo.unstage(&paths, unborn, Some(cancel)),
             |_, _, _| {},
             window,
             cx,
@@ -575,10 +581,10 @@ impl GitPanel {
     fn do_discard(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
         self.start_op(
             "Discard",
-            false,
-            move |repo, _| {
+            true,
+            move |repo, cancel| {
                 if !entry.untracked {
-                    return repo.discard(&entry);
+                    return repo.discard(&entry, Some(cancel));
                 }
                 let failed = |stderr: String| GitError::Failed { code: None, stderr };
                 let trash = TrashDir::home().map_err(|e| failed(e.to_string()))?;
@@ -815,6 +821,12 @@ impl GitPanel {
                 error.op.to_lowercase()
             ))
         });
+        let editor_hint = error.needs_editor.then(|| {
+            div().text_xs().child(
+                "This needs an editor (for example pull.rebase=interactive). \
+                 Run it in a terminal tab.",
+            )
+        });
         Some(
             v_flex()
                 .flex_shrink_0()
@@ -846,7 +858,8 @@ impl GitPanel {
                         ),
                 )
                 .child(Textarea::new(&self.error_text).readonly(true).small())
-                .children(hint),
+                .children(hint)
+                .children(editor_hint),
         )
     }
 
