@@ -81,6 +81,25 @@ pub(super) fn save_step(
     use SaveAction as A;
     use SaveEvent as E;
     use SaveState as S;
+    // Impossible pairs: a write result (`WriteOk`, `WriteFailed`,
+    // `NeedsConfirm`) only comes from a write in flight, so never in `Idle` or
+    // `Confirming`; an overwrite answer (`ConflictConfirmed`,
+    // `ConflictCancelled`) only answers the question shown in `Confirming`,
+    // so never in `Idle` or `Writing`. The wildcard arms below still handle
+    // them, so release builds behave as before.
+    debug_assert!(
+        !matches!(
+            (state, event),
+            (
+                S::Idle | S::Confirming,
+                E::WriteOk | E::WriteFailed | E::NeedsConfirm
+            ) | (
+                S::Idle | S::Writing,
+                E::ConflictConfirmed | E::ConflictCancelled
+            )
+        ),
+        "impossible save event {event:?} in state {state:?}"
+    );
     match (state, event) {
         (S::Idle, E::Request) => (S::Writing, A::BeginWrite { overwrite: false }, queued),
         (S::Writing, E::Request) => (S::Writing, A::None, true),
@@ -378,6 +397,7 @@ impl EditorView {
     }
 
     /// Start the write that `save_step` has already moved to `Writing`.
+    ///
     /// `overwrite`: the user already agreed to replace a newer disk version.
     fn begin_save(&mut self, overwrite: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Body::Text { state, meta } = &self.body else {

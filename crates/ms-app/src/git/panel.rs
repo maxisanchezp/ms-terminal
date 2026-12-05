@@ -23,7 +23,9 @@ use gpui_kit::*;
 use ms_files::{TrashDir, TrashError, move_to_trash};
 use ms_git::{DiffSide, Entry, Git, GitError, Repo, Status};
 
-use super::model::{Sections, branch_line, can_commit, commit_blocker, has_diff, row_badge, sections};
+use super::model::{
+    Sections, branch_line, can_commit, commit_blocker, has_diff, row_badge, sections,
+};
 use crate::editor::prompt::{self, Kind, Prompt};
 use crate::picker::QueryTracker;
 use crate::workspace::Workspace;
