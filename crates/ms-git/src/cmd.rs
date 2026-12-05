@@ -64,6 +64,9 @@ pub struct Git {
     env: Vec<(OsString, OsString)>,
 }
 
+/// Most bytes of stdout used as an error message when stderr is empty.
+const MAX_ERROR_TEXT: usize = 8 * 1024;
+
 const POLL: Duration = Duration::from_millis(5);
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 
@@ -115,7 +118,9 @@ impl Git {
         for (k, v) in &self.env {
             cmd.env(k, v);
         }
+        // Paths are always literal file names, never globs or pathspec magic.
         cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_LITERAL_PATHSPECS", "1")
             .stdin(if stdin.is_some() {
                 Stdio::piped()
             } else {
@@ -207,7 +212,8 @@ impl Git {
             let mut stderr = String::from_utf8_lossy(&stderr).into_owned();
             if stderr.trim().is_empty() {
                 // Some refusals (e.g. "nothing to commit") are printed on stdout.
-                stderr = String::from_utf8_lossy(&stdout).into_owned();
+                let tail = &stdout[stdout.len().saturating_sub(MAX_ERROR_TEXT)..];
+                stderr = String::from_utf8_lossy(tail).into_owned();
             }
             return Err(if needs_terminal(&stderr) {
                 GitError::NeedsTerminal { stderr }
@@ -279,6 +285,22 @@ mod tests {
         path
     }
 
+    /// `run` that retries a few times on ETXTBSY (a freshly written script can
+    /// be briefly held open by a concurrent fork in another test).
+    fn run_script(g: &Git, dir: &Path, cancel: Option<&AtomicBool>) -> Result<Output, GitError> {
+        let mut tries = 0;
+        loop {
+            let res = g.run(dir, &[OsStr::new("status")], None, cancel);
+            match &res {
+                Err(GitError::Io(e)) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 5 => {
+                    tries += 1;
+                    thread::sleep(Duration::from_millis(20));
+                }
+                _ => return res,
+            }
+        }
+    }
+
     #[test]
     fn cancel_kills_running_command() {
         let dir = TempDir::new().unwrap();
@@ -292,7 +314,7 @@ mod tests {
             })
         };
         let started = Instant::now();
-        let res = g.run(dir.path(), &[OsStr::new("status")], None, Some(&cancel));
+        let res = run_script(&g, dir.path(), Some(&cancel));
         setter.join().unwrap();
         assert!(matches!(res, Err(GitError::Cancelled)), "{res:?}");
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -303,7 +325,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let body = "echo \"fatal: could not read Username for 'https://x': terminal prompts disabled\" >&2\nexit 128";
         let g = Git::system().with_program(script(&dir, "prompt.sh", body));
-        let res = g.run(dir.path(), &[OsStr::new("fetch")], None, None);
+        let res = run_script(&g, dir.path(), None);
         assert!(
             matches!(res, Err(GitError::NeedsTerminal { .. })),
             "{res:?}"
