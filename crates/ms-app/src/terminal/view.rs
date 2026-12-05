@@ -616,6 +616,8 @@ impl TerminalView {
                 });
                 if moved {
                     self.drag = Some(Drag::Select);
+                    self.drag_pointer = Some((e.position, bounds));
+                    self.update_autoscroll(cx);
                     cx.notify();
                 }
             }
@@ -683,14 +685,22 @@ impl TerminalView {
             return false;
         }
         // `cell_at` clamps to the grid, so this is the edge row under the pointer.
+        let mut scrolled = true;
         if let Some(at) = self.cell_at(pos, bounds) {
-            handle.with_core(|c| {
+            scrolled = handle.with_core(|c| {
+                let before = c.display_offset();
                 c.scroll_display(lines);
                 c.update_selection(at);
+                c.display_offset() != before
             });
         }
         cx.notify();
-        true
+        if !scrolled {
+            // At the top of the history or the bottom: nothing left to do
+            // until the pointer moves again.
+            self.autoscroll = None;
+        }
+        scrolled
     }
 
     pub(super) fn mouse_up(
