@@ -82,6 +82,7 @@ impl CommandRegistry {
             ("explorer::Trash", "Move to Trash"),
             ("explorer::Expand", "Expand Folder"),
             ("explorer::Collapse", "Collapse Folder"),
+            ("explorer::ToggleHiddenFiles", "Toggle Hidden Files"),
             ("git::Commit", "Git: Commit"),
             ("git::Fetch", "Git: Fetch"),
             ("git::Pull", "Git: Pull"),

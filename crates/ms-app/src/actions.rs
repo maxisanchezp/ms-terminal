@@ -27,7 +27,7 @@ define_actions! {
         FontLarger, FontSmaller, FontReset, Quit,
         OpenFolder,
     ],
-    explorer: [NewFile, NewFolder, Rename, Trash, Expand, Collapse],
+    explorer: [NewFile, NewFolder, Rename, Trash, Expand, Collapse, ToggleHiddenFiles],
     git: [Commit, Fetch, Pull, Push, Refresh],
     usage: [Open],
     editor: [Find, Save, Redo, ToggleSoftWrap, SelectNextOccurrence],
