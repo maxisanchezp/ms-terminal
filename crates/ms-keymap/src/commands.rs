@@ -38,6 +38,10 @@ impl CommandRegistry {
             ("command_palette::Toggle", "Command Palette"),
             ("workspace::SearchAllFiles", "Search in All Files"),
             ("file_finder::Toggle", "Open File"),
+            (
+                "workspace::FocusSidebar",
+                "Switch Focus Between Sidebar and Content",
+            ),
             ("workspace::ToggleExplorer", "Toggle File Explorer"),
             ("workspace::ToggleGitPanel", "Toggle Git Panel"),
             ("editor::Find", "Find in File"),
@@ -49,6 +53,10 @@ impl CommandRegistry {
             ("terminal::Copy", "Copy"),
             ("terminal::Paste", "Paste"),
             ("workspace::OpenKeymap", "Open Keymap File"),
+            ("workspace::ToggleAutoSave", "Toggle AutoSave"),
+            ("workspace::ShowPreferences", "Open Settings"),
+            ("workspace::EditTheme", "Edit Current Theme"),
+            ("workspace::DuplicateTheme", "Duplicate Current Theme"),
             ("workspace::OpenSettings", "Open Settings File"),
             ("workspace::NewTerminal", "New Terminal"),
             ("workspace::CloseTab", "Close Tab"),
@@ -65,6 +73,7 @@ impl CommandRegistry {
             ("workspace::FontReset", "Reset Font Size"),
             ("workspace::Quit", "Quit"),
             ("theme::Select", "Select Theme"),
+            ("terminal::RenameTab", "Rename Terminal Tab"),
             ("terminal::Clear", "Clear Scrollback"),
             ("workspace::OpenFolder", "Open Folder"),
             ("explorer::NewFile", "New File"),
@@ -73,6 +82,7 @@ impl CommandRegistry {
             ("explorer::Trash", "Move to Trash"),
             ("explorer::Expand", "Expand Folder"),
             ("explorer::Collapse", "Collapse Folder"),
+            ("explorer::ToggleHiddenFiles", "Toggle Hidden Files"),
             ("git::Commit", "Git: Commit"),
             ("git::Fetch", "Git: Fetch"),
             ("git::Pull", "Git: Pull"),
@@ -149,7 +159,7 @@ mod tests {
                 .contains(&ctrl_p)
         );
         assert!(
-            !km.keystrokes_for("file_finder::Toggle", &["Workspace", "Terminal"])
+            km.keystrokes_for("file_finder::Toggle", &["Workspace", "Terminal"])
                 .contains(&ctrl_p)
         );
     }

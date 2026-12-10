@@ -18,14 +18,15 @@ use crate::metrics::FamilyCache;
 /// The active settings, keymap, themes and theme. Read by the router, the
 /// palette and the terminals; updated by the config reload loop.
 pub struct AppState {
+    /// Saves share this lock from path lookup to completion. Explorer renames
+    /// hold it exclusively until all open editors have adopted the new path.
+    pub editor_paths: std::rc::Rc<smol::lock::RwLock<()>>,
     pub settings: LastGood<Settings>,
     pub keymap: LastGood<Keymap>,
     pub themes: ThemeSet,
     pub registry: CommandRegistry,
     /// The theme in effect (may be a palette preview, not yet confirmed).
     pub theme: ThemeDef,
-    /// `terminal_font_size` from the settings file, for `FontReset`.
-    pub startup_font_size: f32,
     /// What `settings.json` last parsed to; reloads are compared against it so
     /// an in-memory change (font zoom) survives an unrelated file edit.
     file_settings: Settings,
@@ -78,7 +79,7 @@ impl AppState {
             .get_or_default(&settings.theme)
             .clone();
         let mut state = Self {
-            startup_font_size: settings.terminal_font_size,
+            editor_paths: Default::default(),
             file_settings: settings.clone(),
             theme_files: HashMap::new(),
             family_cache: RefCell::default(),
@@ -107,8 +108,9 @@ impl AppState {
             if next.terminal_font_size == previous_file.terminal_font_size {
                 // The file did not touch the size: keep the zoomed one.
                 next.terminal_font_size = self.settings.get().terminal_font_size;
-            } else {
-                self.startup_font_size = next.terminal_font_size;
+            }
+            if next.buffer_font_size == previous_file.buffer_font_size {
+                next.buffer_font_size = self.settings.get().buffer_font_size;
             }
             next
         });
@@ -147,6 +149,14 @@ impl AppState {
             }
         }
         Reload { changed, notes }
+    }
+
+    pub fn theme_source(&self) -> Option<&str> {
+        self.theme_files
+            .iter()
+            .filter(|(_, theme)| theme.name == self.theme.name)
+            .map(|(file, _)| file.as_str())
+            .max()
     }
 
     /// Rebuild the theme set from `themes/` and re-select the active theme by
@@ -205,18 +215,70 @@ impl AppState {
         self.settings.apply(Ok::<_, String>(next));
     }
 
-    /// Change the terminal font size in memory (zoom).
-    pub fn set_terminal_font_size(&mut self, size: f32) {
+    /// Apply a step or reset against the configured size of the focused pane.
+    pub fn zoom(&mut self, pane: FontPane, delta: Option<f32>) {
         let mut next = self.settings.get().clone();
-        next.terminal_font_size = size;
+        let (size, configured) = match pane {
+            FontPane::Terminal => (
+                &mut next.terminal_font_size,
+                self.file_settings.terminal_font_size,
+            ),
+            FontPane::Editor => (
+                &mut next.buffer_font_size,
+                self.file_settings.buffer_font_size,
+            ),
+        };
+        *size = delta.map_or(configured, |delta| {
+            crate::workspace_model::zoomed(*size, delta)
+        });
         self.settings.apply(Ok::<_, String>(next));
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum FontPane {
+    Editor,
+    Terminal,
 }
 
 /// Set only `"theme"` in `dir/settings.json`, keeping every other key and the
 /// key order. Creates the file if missing; refuses to touch invalid JSON.
 /// Saved with `ms_files::atomic_write` (temp file, fsync, rename).
 pub fn write_setting_theme(dir: &Path, name: &str) -> Result<(), ConfigError> {
+    edit_settings_file(dir, |map| {
+        map.insert("theme".into(), name.into());
+        Ok(())
+    })
+}
+
+pub fn write_auto_save(dir: &Path, enabled: bool) -> Result<(), ConfigError> {
+    write_preference(dir, Some("editor"), "auto_save", enabled.into())
+}
+
+pub fn write_preference(
+    dir: &Path,
+    section: Option<&str>,
+    key: &str,
+    value: serde_json::Value,
+) -> Result<(), ConfigError> {
+    edit_settings_file(dir, |map| {
+        let target = match section {
+            Some(section) => map
+                .entry(section)
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+                .ok_or_else(|| ConfigError::Invalid(format!("{section} must be an object")))?,
+            None => map,
+        };
+        target.insert(key.into(), value);
+        Ok(())
+    })
+}
+
+fn edit_settings_file(
+    dir: &Path,
+    edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<(), ConfigError>,
+) -> Result<(), ConfigError> {
     let path = dir.join(SETTINGS_FILE);
     let io = |e: std::io::Error| ConfigError::Io(format!("{}: {e}", path.display()));
     let mut value = match read_config_file(dir, SETTINGS_FILE)? {
@@ -230,11 +292,62 @@ pub fn write_setting_theme(dir: &Path, name: &str) -> Result<(), ConfigError> {
             "settings.json must be a JSON object".into(),
         ));
     };
-    map.insert("theme".into(), name.into());
+    edit(map)?;
     let text =
         serde_json::to_string_pretty(&value).map_err(|e| ConfigError::Json(e.to_string()))?;
     std::fs::create_dir_all(dir).map_err(io)?;
     ms_files::atomic_write(&path, (text + "\n").as_bytes()).map_err(io)
+}
+
+/// Return the editable source, making a uniquely named user copy on request
+/// or when the current theme is bundled in the binary.
+pub fn editable_theme(
+    dir: &Path,
+    state: &AppState,
+    duplicate: bool,
+) -> Result<(PathBuf, Option<String>), String> {
+    use std::io::Write;
+    let themes = dir.join(THEMES_DIR);
+    let raw = if let Some(source) = state.theme_source() {
+        let path = themes.join(source);
+        if !duplicate {
+            return Ok((path, None));
+        }
+        std::fs::read_to_string(path).map_err(|e| e.to_string())?
+    } else {
+        ms_theme::bundled_theme_json(&state.theme.name)
+            .ok_or("Cannot find the current theme")?
+            .to_owned()
+    };
+    ms_theme::parse_theme(&raw).map_err(|e| e.to_string())?;
+    let mut json: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&themes).map_err(|e| e.to_string())?;
+    let names = state.themes.names();
+    for n in 1u32.. {
+        let name = if n == 1 {
+            "custom-theme".to_owned()
+        } else {
+            format!("custom-theme-{n}")
+        };
+        if names.contains(&name) {
+            continue;
+        }
+        let path = themes.join(format!("{name}.json"));
+        json["name"] = name.clone().into();
+        let content = serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?;
+        match std::fs::File::create_new(&path) {
+            Ok(mut file) => {
+                if let Err(e) = writeln!(file, "{content}") {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e.to_string());
+                }
+                return Ok((path, Some(name)));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("No available theme filename".into())
 }
 
 /// Make sure `dir/name` exists, creating the directory and the file (with
@@ -264,6 +377,42 @@ mod tests {
 
     fn resolve<'a>(state: &'a AppState, key: &str) -> Option<&'a str> {
         state.keymap.get().resolve(&ks(key), &["Workspace"])
+    }
+
+    #[test]
+    fn theme_copy_is_editable_and_preserves_previous_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, _) = AppState::load(Some(dir.path()));
+        let (path, name) = editable_theme(dir.path(), &state, false).unwrap();
+        let name = name.unwrap();
+        write_setting_theme(dir.path(), &name).unwrap();
+        state.reload_themes(dir.path());
+        state.reload_settings(dir.path());
+        assert_eq!(state.theme.name, name);
+        assert_eq!(
+            editable_theme(dir.path(), &state, false).unwrap(),
+            (path.clone(), None)
+        );
+        let before = fs::read(&path).unwrap();
+        let (copy, _) = editable_theme(dir.path(), &state, true).unwrap();
+        assert_ne!(copy, path);
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+
+    #[test]
+    fn auto_save_toggle_persists_and_preserves_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(SETTINGS_FILE);
+        std::fs::write(&file, r#"{"editor":{"tab_size":8},"custom":"keep"}"#).unwrap();
+        for enabled in [true, false] {
+            write_auto_save(dir.path(), enabled).unwrap();
+            let (state, _) = AppState::load(Some(dir.path()));
+            assert_eq!(state.settings.get().editor.auto_save, enabled);
+            assert_eq!(state.settings.get().editor.tab_size, 8);
+            let json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(json["custom"], "keep");
+        }
     }
 
     #[test]
@@ -354,19 +503,19 @@ mod tests {
     fn zoom_survives_an_unrelated_settings_write() {
         let d = tempfile::tempdir().unwrap();
         let (mut state, _) = AppState::load(Some(d.path()));
-        state.set_terminal_font_size(20.0);
+        state.zoom(FontPane::Terminal, Some(6.0));
         write_setting_theme(d.path(), "ms-midnight").unwrap();
         state.reload_settings(d.path());
         assert_eq!(state.settings.get().terminal_font_size, 20.0);
         assert_eq!(state.settings.get().theme, "ms-midnight");
-        assert_eq!(state.startup_font_size, 14.0);
+        assert_eq!(state.file_settings.terminal_font_size, 14.0);
     }
 
     #[test]
     fn file_font_change_overrides_zoom_and_updates_startup_size() {
         let d = tempfile::tempdir().unwrap();
         let (mut state, _) = AppState::load(Some(d.path()));
-        state.set_terminal_font_size(20.0);
+        state.zoom(FontPane::Terminal, Some(6.0));
         fs::write(
             d.path().join("settings.json"),
             r#"{"terminal_font_size":18}"#,
@@ -374,7 +523,27 @@ mod tests {
         .unwrap();
         state.reload_settings(d.path());
         assert_eq!(state.settings.get().terminal_font_size, 18.0);
-        assert_eq!(state.startup_font_size, 18.0);
+        assert_eq!(state.file_settings.terminal_font_size, 18.0);
+    }
+
+    #[test]
+    fn editor_zoom_and_reset_are_independent_from_terminal_zoom() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut state, _) = AppState::load(Some(d.path()));
+        state.zoom(FontPane::Terminal, Some(-2.0));
+        state.zoom(FontPane::Editor, Some(4.0));
+        state.reload_settings(d.path());
+        assert_eq!(state.settings.get().buffer_font_size, 18.0);
+        assert_eq!(state.settings.get().terminal_font_size, 12.0);
+        fs::write(d.path().join("settings.json"), r#"{"buffer_font_size":16}"#).unwrap();
+        state.reload_settings(d.path());
+        state.zoom(FontPane::Editor, Some(1.0));
+        state.zoom(FontPane::Editor, None);
+        assert_eq!(state.settings.get().buffer_font_size, 16.0);
+        assert_eq!(state.settings.get().terminal_font_size, 12.0);
+        state.zoom(FontPane::Terminal, None);
+        assert_eq!(state.settings.get().terminal_font_size, 14.0);
+        assert_eq!(state.settings.get().buffer_font_size, 16.0);
     }
 
     #[test]
@@ -482,7 +651,7 @@ mod tests {
         let r = state.reload_settings(d.path());
         assert!(r.changed && r.notes.is_empty());
         assert_eq!(state.theme.name, "ms-midnight");
-        assert_eq!(state.startup_font_size, 20.0);
+        assert_eq!(state.file_settings.terminal_font_size, 20.0);
 
         fs::write(d.path().join("settings.json"), "{").unwrap();
         let r = state.reload_settings(d.path());

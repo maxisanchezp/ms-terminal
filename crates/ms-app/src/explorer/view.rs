@@ -31,7 +31,7 @@ use crate::name_prompt::{self, NamePrompt};
 use crate::workspace::Workspace;
 
 const ROW_HEIGHT: f32 = 22.0;
-const HEADER_HEIGHT: f32 = 26.0;
+const HEADER_HEIGHT: f32 = 38.0;
 /// Horizontal indent per tree level.
 const INDENT: f32 = 12.0;
 
@@ -69,6 +69,34 @@ struct Rows {
     view: WeakEntity<ExplorerView>,
 }
 
+fn entry_icon(path: &Path, directory: bool, expanded: bool) -> gpui_kit::assets::IconName {
+    use gpui_kit::assets::IconName as Glyph;
+    if directory {
+        return if expanded {
+            Glyph::FolderOpen
+        } else {
+            Glyph::Folder
+        };
+    }
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "rs" | "go" | "c" | "cpp" | "h" | "py" | "js" | "ts" | "tsx" | "jsx" | "html" | "css"
+        | "lua" => Glyph::FileCode,
+        "json" | "toml" | "yaml" | "yml" | "ini" | "conf" => Glyph::FileSliders,
+        "md" | "txt" | "rst" => Glyph::FileText,
+        "sh" | "bash" | "zsh" | "fish" => Glyph::SquareTerminal,
+        "jpg" | "jpeg" | "png" | "svg" | "webp" | "gif" => Glyph::Image,
+        "zip" | "gz" | "tar" | "xz" => Glyph::Archive,
+        "lock" => Glyph::LockKeyhole,
+        _ => Glyph::File,
+    }
+}
+
 impl ListDelegate for Rows {
     type Item = ListItem;
 
@@ -94,11 +122,7 @@ impl ListDelegate for Rows {
         } else {
             IconName::ChevronRight
         });
-        let icon = match (row.is_dir, row.expanded) {
-            (true, true) => IconName::FolderOpen,
-            (true, false) => IconName::Folder,
-            (false, _) => IconName::File,
-        };
+        let icon = entry_icon(&row.path, row.is_dir, row.expanded);
         let path = row.path.clone();
         let view = self.view.clone();
         Some(
@@ -107,7 +131,8 @@ impl ListDelegate for Rows {
                     .id(("explorer-row-body", ix.row))
                     .w_full()
                     .h(px(ROW_HEIGHT))
-                    .pl(px(INDENT * row.depth as f32))
+                    .pl(px(4. + INDENT * row.depth as f32))
+                    .pr_2()
                     .gap_1()
                     .items_center()
                     .overflow_hidden()
@@ -116,7 +141,18 @@ impl ListDelegate for Rows {
                     .child(div().flex_shrink_0().w(px(14.)).children(
                         chevron.map(|c| Icon::new(c).xsmall().text_color(theme.muted_foreground)),
                     ))
-                    .child(Icon::new(icon).xsmall().text_color(colour).flex_shrink_0())
+                    .child(
+                        Icon::new(icon)
+                            .small()
+                            .text_color(if row.ignored {
+                                theme.muted_foreground
+                            } else if row.is_dir {
+                                theme.primary
+                            } else {
+                                theme.foreground
+                            })
+                            .flex_shrink_0(),
+                    )
                     .child(div().min_w_0().truncate().text_sm().child(row.name.clone()))
                     .context_menu(move |menu, _, _| {
                         let entry = |label: &'static str,
@@ -232,7 +268,7 @@ impl ExplorerView {
 
     /// Show another folder: forget everything about the old one.
     pub fn set_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        self.model = ExplorerModel::new(root);
+        self.model.change_root(root);
         self.generations.clear();
         self.listing_tasks.clear();
         self.watches.clear();
@@ -299,8 +335,10 @@ impl ExplorerView {
         let init = NamePrompt {
             title: title.into(),
             initial: String::new(),
-            parent,
-            select_stem: false,
+            target: name_prompt::NameTarget::Entry {
+                parent,
+                select_stem: false,
+            },
         };
         name_prompt::open(init, window, cx, move |name, window, cx| {
             let _ = view.update(cx, |this, cx| {
@@ -372,8 +410,10 @@ impl ExplorerView {
         let init = NamePrompt {
             title: "Rename".into(),
             initial: row.name.to_string(),
-            parent,
-            select_stem: !row.is_dir,
+            target: name_prompt::NameTarget::Entry {
+                parent,
+                select_stem: !row.is_dir,
+            },
         };
         name_prompt::open(init, window, cx, move |name, window, cx| {
             let _ = view.update(cx, |this, cx| {
@@ -395,7 +435,12 @@ impl ExplorerView {
             return;
         }
         let (old, new) = (from.clone(), to.clone());
+        let paths = cx
+            .global::<crate::app_state::AppState>()
+            .editor_paths
+            .clone();
         cx.spawn_in(window, async move |this, cx| {
+            let _renaming = paths.write().await;
             // Editors hold canonical paths, so they are matched on those.
             let result = cx
                 .background_executor()
@@ -704,6 +749,11 @@ impl Render for ExplorerView {
         div()
             .key_context("Explorer")
             .track_focus(&self.root_focus)
+            .on_action(cx.listener(|this, _: &act::ToggleHiddenFiles, window, cx| {
+                this.model.toggle_hidden();
+                this.sync_list(window, cx);
+                cx.notify();
+            }))
             .on_action(cx.listener(Self::expand))
             .on_action(cx.listener(Self::collapse))
             .on_action(cx.listener(Self::new_file))
@@ -722,10 +772,17 @@ impl Render for ExplorerView {
                     .items_center()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .text_xs()
+                    .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.muted_foreground)
-                    .child(title),
+                    .text_color(theme.sidebar_foreground)
+                    .gap_2()
+                    .bg(theme.sidebar)
+                    .child(
+                        Icon::new(IconName::FolderOpen)
+                            .small()
+                            .text_color(theme.primary),
+                    )
+                    .child(div().min_w_0().truncate().child(title)),
             )
             .child(
                 div()

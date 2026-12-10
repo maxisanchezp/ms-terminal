@@ -4,17 +4,19 @@
 //! bytes of the original path. Both are written via temp file + rename.
 
 use std::ffi::OsString;
-use std::fs::{DirBuilder, OpenOptions};
+use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ops::rename_no_replace;
 
 const ORIGIN_SUFFIX: &str = ".origin";
+const FAILURE_LOG: &str = "backup-errors.txt";
 const MAX_NAME_BYTES: usize = 100;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -22,6 +24,21 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone)]
 pub struct RecoveryStore {
     dir: PathBuf,
+    _session: Option<Arc<Session>>,
+}
+
+#[derive(Debug)]
+struct Session {
+    dir: PathBuf,
+    // The kernel releases the directory lock even on abrupt process exit.
+    _lock: File,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Only empty sessions can be removed. Keep every leftover backup.
+        let _ = std::fs::remove_dir(&self.dir);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,12 +91,12 @@ fn write_private(target: &Path, bytes: &[u8]) -> io::Result<()> {
         TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let tmp = dir.join(tmp_name);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
     let result = (|| {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         std::fs::rename(&tmp, target)
@@ -100,7 +117,93 @@ fn ignore_not_found(r: io::Result<()>) -> io::Result<()> {
 impl RecoveryStore {
     /// Nothing touches the disk until the first write.
     pub fn new(dir: PathBuf) -> RecoveryStore {
-        RecoveryStore { dir }
+        RecoveryStore {
+            dir,
+            _session: None,
+        }
+    }
+
+    /// Allocate a private directory for one running instance.
+    pub fn session(root: &Path) -> io::Result<Self> {
+        DirBuilder::new().recursive(true).mode(0o700).create(root)?;
+        loop {
+            let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = root.join(format!("session-{}-{sequence}", std::process::id()));
+            match DirBuilder::new().mode(0o700).create(&dir) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                result => result?,
+            }
+            let lock = File::open(&dir)?;
+            lock.lock()?;
+            return Ok(Self {
+                _session: Some(Arc::new(Session {
+                    dir: dir.clone(),
+                    _lock: lock,
+                })),
+                dir,
+            });
+        }
+    }
+
+    /// List legacy flat backups and backups whose session lock is free.
+    pub fn leftovers(root: &Path) -> io::Result<Vec<RecoveryEntry>> {
+        let mut entries = Vec::new();
+        Self::visit_leftovers(root, |store| {
+            entries.extend(store.list()?);
+            Ok(())
+        })?;
+        entries.sort_by(|a, b| a.file.cmp(&b.file));
+        Ok(entries)
+    }
+
+    /// Visit the legacy directory and each inactive session under a shared lock.
+    pub fn visit_leftovers(
+        root: &Path,
+        mut visit: impl FnMut(&Self) -> io::Result<()>,
+    ) -> io::Result<()> {
+        visit(&Self::new(root.to_owned()))?;
+        let children = match std::fs::read_dir(root) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        };
+        for child in children {
+            let child = child?;
+            if !child.file_name().as_bytes().starts_with(b"session-") {
+                continue;
+            }
+            let dir = child.path();
+            let lock = match OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&dir)
+            {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                result => result?,
+            };
+            match lock.try_lock_shared() {
+                Ok(()) => visit(&Self::new(dir))?,
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Record failed signal backups beside any copies that were successfully saved.
+    pub fn record_failures(&self, errors: &[String]) -> io::Result<()> {
+        write_private(&self.dir.join(FAILURE_LOG), errors.join("\n").as_bytes())
+    }
+
+    pub fn failure_log(&self) -> Option<PathBuf> {
+        let path = self.dir.join(FAILURE_LOG);
+        path.is_file().then_some(path)
     }
 
     pub fn dir(&self) -> &Path {
@@ -187,7 +290,7 @@ impl RecoveryStore {
         let mut out = Vec::new();
         for name in names {
             let bytes = name.as_bytes();
-            if bytes.starts_with(b".") || bytes.ends_with(ORIGIN_SUFFIX.as_bytes()) {
+            if bytes.starts_with(b".") {
                 continue;
             }
             let file = self.dir.join(&name);
@@ -208,6 +311,47 @@ impl RecoveryStore {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn simultaneous_sessions_keep_independent_backups() {
+        let (tmp, _) = store();
+        let root = tmp.path();
+        let path = Path::new("/project/shared.origin");
+        let first = RecoveryStore::session(root).unwrap();
+        let second = RecoveryStore::session(root).unwrap();
+        first.write(path, "first").unwrap();
+        second.write(path, "second").unwrap();
+        assert!(RecoveryStore::leftovers(root).unwrap().is_empty());
+        drop(first);
+        second.remove(path).unwrap();
+        let entries = RecoveryStore::leftovers(root).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(std::fs::read_to_string(&entries[0].file).unwrap(), "first");
+    }
+
+    #[test]
+    fn leftovers_include_legacy_entries_and_keep_raw_path_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("recovery");
+        assert!(RecoveryStore::leftovers(&root).unwrap().is_empty());
+        let path = PathBuf::from(OsString::from_vec(b"/project/a\xff".to_vec()));
+        let legacy = RecoveryStore::new(root.clone())
+            .write(&path, "legacy")
+            .unwrap();
+        let current = RecoveryStore::session(&root).unwrap();
+        assert_ne!(current.write(&path, "current").unwrap(), legacy);
+        assert_eq!(
+            RecoveryStore::leftovers(&root).unwrap(),
+            [RecoveryEntry {
+                file: legacy,
+                original: path.clone()
+            }]
+        );
+        let session_dir = current.dir().to_owned();
+        current.remove(&path).unwrap();
+        drop(current);
+        assert!(!session_dir.exists());
+    }
 
     fn store() -> (tempfile::TempDir, RecoveryStore) {
         let t = tempfile::tempdir().unwrap();
@@ -396,18 +540,41 @@ mod tests {
     }
 
     #[test]
-    fn preserve_origin_failure_never_hides_the_copy() {
-        use std::os::unix::fs::PermissionsExt;
+    fn preserve_permission_failure_keeps_the_copy() {
         let (_t, s) = store();
         let orig = Path::new("/work/a.txt");
         let content = s.write(orig, "old").unwrap();
-        // A read-only dir fails every rename; nothing may move or vanish.
-        std::fs::set_permissions(s.dir(), std::fs::Permissions::from_mode(0o500)).unwrap();
-        let r = s.preserve(orig);
-        std::fs::set_permissions(s.dir(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        if r.is_err() {
-            assert_eq!(std::fs::read_to_string(&content).unwrap(), "old");
-            assert_eq!(s.list().unwrap().len(), 1);
-        }
+        let err = s
+            .preserve_with(orig, &|_, _| Err(io::ErrorKind::PermissionDenied.into()))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read_to_string(content).unwrap(), "old");
+        assert_eq!(s.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn failed_shutdown_backup_is_reported_even_without_a_content_file() {
+        let root = tempfile::tempdir().unwrap();
+        let session = RecoveryStore::session(root.path()).unwrap();
+        session
+            .record_failures(&["/project/file: disk full".into()])
+            .unwrap();
+        let logs = || {
+            let mut logs = Vec::new();
+            RecoveryStore::visit_leftovers(root.path(), |store| {
+                logs.extend(store.failure_log());
+                Ok(())
+            })
+            .unwrap();
+            logs
+        };
+        assert!(logs().is_empty());
+        drop(session);
+        let logs = logs();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&logs[0]).unwrap(),
+            "/project/file: disk full"
+        );
     }
 }

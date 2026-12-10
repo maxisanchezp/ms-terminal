@@ -6,4 +6,4 @@ mod text;
 
 pub use files::{FileList, MAX_FILES, list_files};
 pub use rank::{rank_paths, rank_paths_cancellable};
-pub use text::{Hit, MAX_HITS, SearchQuery, SearchSummary, search};
+pub use text::{Hit, MAX_HITS, MatchFingerprint, SearchQuery, SearchSummary, search};

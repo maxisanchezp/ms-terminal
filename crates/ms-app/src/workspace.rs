@@ -20,15 +20,16 @@ use gpui_kit::base::Placement;
 use gpui_kit::base::dock::{DockPlacement, InsertTarget, NodeId, PaneRef, PanelId};
 use gpui_kit::component::dock::{DockArea, DockLayout, DockSkin, PanelHandle};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-use gpui_kit::component::{ActiveTheme as _, TitleBar, WindowExt as _};
+use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
+use gpui_kit::component::{Sizable as _, button::ButtonVariants as _};
+use gpui_kit::component::{TitleBar, WindowExt as _, h_flex};
 use gpui_kit::*;
-use ms_config::{KEYMAP_FILE, SETTINGS_FILE, config_dir, state_dir};
+use ms_config::{KEYMAP_FILE, SETTINGS_FILE, config_dir};
 use ms_files::RecoveryStore;
 use ms_search::FileList;
 
 use crate::actions::workspace as act;
-use crate::app_state::{AppState, ensure_config_file};
+use crate::app_state::{AppState, FontPane, ensure_config_file};
 use crate::editor::prompt::{self, Kind, Prompt};
 use crate::editor::{EditorView, EditorViewEvent, SaveResult};
 use crate::explorer::view::ExplorerView;
@@ -36,16 +37,14 @@ use crate::git::{DiffView, DiffViewEvent, GitAction, GitPanel};
 use crate::palette::{self, Mode};
 use crate::picker::{self, PickerInit};
 use crate::project_search::{ProjectSearchEvent, ProjectSearchView};
-use crate::recovery::{
-    BackupOutcome, BackupPlan, RecoveryGuard, plan_backups, run_backup_plan, text_hash,
-};
+use crate::recovery::{RecoveryGuard, run_backup_cycle};
 use crate::sidebar::Sidebar;
 use crate::terminal::{TerminalView, TerminalViewEvent};
 use crate::usage::{UsageView, UsageViewEvent};
 use crate::workspace_model::{
     Dir, PaneRect, QuitDecision, SidebarKind, TabKind, neighbour, new_terminal_cwd, next_index,
-    quit_decision, retarget_path, should_quit_when_closed, sidebar_toggle, stale_diff_tabs,
-    unsaved_lines, zoomed,
+    quit_decision, retarget_path, should_quit_when_closed, sidebar_toggle, stale_diff_repo,
+    unsaved_lines,
 };
 
 /// What a dock tab holds: a terminal or an editor.
@@ -155,14 +154,20 @@ pub struct Workspace {
     dock: Entity<DockArea>,
     /// The process's cwd at launch; the cwd of terminals with no known one.
     root: PathBuf,
+    root_request: picker::QueryTracker,
     tabs: Vec<Tab>,
     /// "Save All" of a quit is running; further quit requests are ignored.
     quit_saving: bool,
     /// The last complete file listing for the open-file picker, and when it
     /// was built. Never a cancelled (partial) listing.
     file_cache: Option<(Arc<FileList>, Instant)>,
-    /// The left panel; not a dock item, so it never enters `tabs`.
+    /// The sidebar lives outside the dock and never enters `tabs`.
     sidebar: Entity<Sidebar>,
+    sidebar_width: Pixels,
+    preferences: Option<AnyWindowHandle>,
+    sidebar_terminal: Option<EntityId>,
+    sidebar_directory: PathBuf,
+    sidebar_directory_task: Task<()>,
     /// The explorer inside the sidebar.
     explorer: Entity<ExplorerView>,
     /// The git panel inside the sidebar. It exists while the sidebar is hidden,
@@ -174,8 +179,6 @@ pub struct Workspace {
     sidebar_return: Option<PanelId>,
     /// Where unsaved buffers are backed up; `None` without a state dir.
     recovery: Option<Arc<RecoveryGuard>>,
-    /// Backups this session wrote, with the hash of the text in each.
-    written: HashMap<PathBuf, u64>,
     /// A failed backup was already reported this session.
     backup_warned: bool,
     /// The periodic backup loop; dropped with the workspace.
@@ -186,35 +189,45 @@ pub struct Workspace {
 const BACKUP_INTERVAL: Duration = Duration::from_secs(5);
 
 impl Workspace {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        recovery: Option<RecoveryStore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-        let dock = cx
-            .new(|cx| DockArea::new("main", Some(1), window, cx).with_renderer(DockSkin::new(cx)));
+        let dock = cx.new(|cx| {
+            DockArea::new("main", Some(1), window, cx)
+                .with_renderer(Rc::new(crate::dock_tabs::WorkspaceDock(DockSkin::new(cx))))
+        });
         let workspace = cx.weak_entity();
         let explorer = cx.new(|cx| ExplorerView::new(root.clone(), workspace.clone(), window, cx));
         let git_panel = cx.new(|cx| GitPanel::new(root.clone(), workspace, window, cx));
         let sidebar = cx.new(|cx| Sidebar::new(explorer.clone(), git_panel.clone(), cx));
         let mut this = Self {
             dock,
+            sidebar_directory: root.clone(),
+            sidebar_directory_task: Task::ready(()),
+            sidebar_terminal: None,
             root,
+            root_request: Default::default(),
             tabs: Vec::new(),
             quit_saving: false,
             file_cache: None,
             sidebar,
+            sidebar_width: px(260.),
+            preferences: None,
             explorer,
             git_panel,
             sidebar_shown: None,
             sidebar_return: None,
-            recovery: state_dir()
-                .map(|d| Arc::new(RecoveryGuard::new(RecoveryStore::new(d.join("recovery"))))),
-            written: HashMap::new(),
+            recovery: recovery.map(|store| Arc::new(RecoveryGuard::new(store))),
             backup_warned: false,
             _backup_cycle: None,
         };
         this._backup_cycle = this
             .recovery
-            .is_some()
-            .then(|| this.start_backup_cycle(window, cx));
+            .clone()
+            .map(|guard| Self::start_backup_cycle(guard, window, cx));
         // Closing the window goes through the same unsaved-work check as Ctrl+Q.
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -222,6 +235,7 @@ impl Workspace {
                 .unwrap_or(true)
         });
         let first = this.open_terminal(this.root.clone(), window, cx);
+        this.sidebar_terminal = first.terminal().map(|term| term.entity_id());
         let layout =
             DockLayout::h_split().child(DockLayout::tabs().panel_view(first.panel(), cx), None);
         this.dock
@@ -246,6 +260,16 @@ impl Workspace {
                         }
                     });
                 }
+                TerminalViewEvent::Focused if this.sidebar_terminal != Some(term.entity_id()) => {
+                    this.sidebar_terminal = Some(term.entity_id());
+                    this.follow_terminal_directory(term, window, cx);
+                }
+                TerminalViewEvent::DirectoryChanged
+                    if this.sidebar_terminal == Some(term.entity_id()) =>
+                {
+                    this.follow_terminal_directory(term, window, cx);
+                }
+                TerminalViewEvent::Focused | TerminalViewEvent::DirectoryChanged => {}
                 TerminalViewEvent::TitleChanged => this.dock.update(cx, |_, cx| cx.notify()),
             },
         );
@@ -417,23 +441,39 @@ impl Workspace {
                 self.sidebar.update(cx, |s, cx| s.focus(window, cx));
             }
             None if inside => {
-                let back = self
-                    .sidebar_return
-                    .take()
-                    .and_then(|id| self.item_for(id))
-                    .or_else(|| {
-                        self.groups(cx)
-                            .into_iter()
-                            .find_map(|g| g.active_item().cloned())
-                    })
-                    .or_else(|| self.tabs.first().map(|t| t.item.clone()));
-                if let Some(item) = back {
-                    self.focus_item(&item, window, cx);
-                }
+                self.focus_content(window, cx);
             }
             None => {}
         }
         cx.notify();
+    }
+
+    fn focus_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let back = self
+            .sidebar_return
+            .take()
+            .and_then(|id| self.item_for(id))
+            .or_else(|| {
+                self.groups(cx)
+                    .into_iter()
+                    .find_map(|g| g.active_item().cloned())
+            })
+            .or_else(|| self.tabs.first().map(|t| t.item.clone()));
+        if let Some(item) = back {
+            self.focus_item(&item, window, cx);
+        }
+    }
+
+    fn switch_sidebar_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_shown.is_none() {
+            self.toggle_sidebar(self.sidebar.read(cx).kind(), window, cx);
+        } else if self.sidebar.read(cx).has_focus_within(window, cx) {
+            self.focus_content(window, cx);
+        } else {
+            self.sidebar_return = self.focused(window, cx).map(|item| item.id());
+            self.sidebar
+                .update(cx, |sidebar, cx| sidebar.focus(window, cx));
+        }
     }
 
     /// A git command from the palette or a shortcut; the panel runs it even
@@ -442,7 +482,7 @@ impl Workspace {
         self.git_panel.update(cx, |p, cx| p.run(action, window, cx));
     }
 
-    /// cwd for a new terminal: the focused one's last OSC 7 directory, else the root.
+    /// cwd for a new terminal: the focused one's last known directory, else the root.
     fn new_terminal_cwd(&self, focused: Option<&Item>, cx: &App) -> PathBuf {
         let inherited = focused
             .and_then(Item::terminal)
@@ -481,6 +521,7 @@ impl Workspace {
     /// tabs are untouched; new terminals start here, the explorer and the git
     /// panel show it and the file picker lists it.
     pub fn set_root(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let request = self.root_request.begin();
         // Canonicalizing touches the filesystem (a slow or dead mount can
         // block), so it runs off the UI thread.
         cx.spawn_in(window, async move |this, cx| {
@@ -494,35 +535,85 @@ impl Workspace {
                     }
                 })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| match checked {
-                Ok(root) => this.apply_root(root, window, cx),
-                Err(message) => window.push_notification(Notification::error(message), cx),
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !this.root_request.accept(request) {
+                    return;
+                }
+                match checked {
+                    Ok(root) => this.apply_root(root, window, cx),
+                    Err(message) => window.push_notification(Notification::error(message), cx),
+                }
             });
         })
         .detach();
     }
 
+    fn follow_terminal_directory(
+        &mut self,
+        term: &Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dir) = term.read(cx).last_cwd().cloned() else {
+            return;
+        };
+        if self.sidebar_directory == dir {
+            return;
+        }
+        self.set_search_directory(dir.clone(), window, cx);
+        self.sidebar_directory_task = cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let root = dir.canonicalize().ok().filter(|p| p.is_dir())?;
+                    let repo = ms_git::Repo::discover(ms_git::Git::system(), &root);
+                    Some((root, repo))
+                })
+                .await;
+            if let Some((root, repo)) = result {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.explorer
+                        .update(cx, |e, cx| e.set_root(root.clone(), cx));
+                    this.git_panel.update(cx, |panel, cx| {
+                        panel.follow_directory(root, repo, window, cx)
+                    });
+                });
+            }
+        });
+    }
+
+    fn set_search_directory(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_file_cache();
+        self.sidebar_directory = dir;
+        for tab in &self.tabs {
+            if let Item::Search(view) = &tab.item {
+                view.update(cx, |search, cx| {
+                    search.set_root(&self.sidebar_directory, window, cx)
+                });
+            }
+        }
+    }
+
     /// The UI-thread half of `set_root`, for a canonical existing folder.
     fn apply_root(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_directory_task = Task::ready(());
+        self.set_search_directory(root.clone(), window, cx);
         self.root = root.clone();
-        self.invalidate_file_cache();
         self.explorer
             .update(cx, |e, cx| e.set_root(root.clone(), cx));
         // Diff tabs of a repository outside the new root's tree are noise now.
         // Closing them keeps a terminal or editor open (set_root is a user
         // action with those present), so `close_item` cannot reach the quit
         // path; were none left, quitting would be the right outcome anyway.
-        let (diffs, tops): (Vec<Item>, Vec<PathBuf>) = self
+        let stale: Vec<Item> = self
             .tabs
             .iter()
-            .filter_map(|t| match &t.item {
-                Item::Diff(v) => Some((t.item.clone(), v.read(cx).repo_top().to_path_buf())),
+            .filter_map(|tab| match &tab.item {
+                Item::Diff(diff) if stale_diff_repo(diff.read(cx).repo_top(), &root) => {
+                    Some(tab.item.clone())
+                }
                 _ => None,
             })
-            .unzip();
-        let stale: Vec<Item> = stale_diff_tabs(&tops, &root)
-            .into_iter()
-            .map(|i| diffs[i].clone())
             .collect();
         self.git_panel
             .update(cx, |p, cx| p.set_root(root, window, cx));
@@ -577,7 +668,7 @@ impl Workspace {
         path: &Path,
         line: u32,
         col: u32,
-        matched: &str,
+        matched: ms_search::MatchFingerprint,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -603,7 +694,7 @@ impl Workspace {
             Some(found) => found,
             None => {
                 let target = self.tabs_target(focused.as_ref(), cx);
-                let root = self.root.clone();
+                let root = self.sidebar_directory.clone();
                 let view = cx.new(|cx| ProjectSearchView::new(root, window, cx));
                 let events = cx.subscribe_in(
                     &view,
@@ -614,7 +705,7 @@ impl Workspace {
                             line,
                             col,
                             matched,
-                        } => this.open_hit(path, *line, *col, matched, window, cx),
+                        } => this.open_hit(path, *line, *col, *matched, window, cx),
                         ProjectSearchEvent::CloseRequested => {
                             this.request_close(&Item::Search(search.clone()), window, cx)
                         }
@@ -774,7 +865,7 @@ impl Workspace {
             }
         };
         if let (Some(line), Item::Editor(editor)) = (line, &item) {
-            editor.update(cx, |e, cx| e.goto_line(line, window, cx));
+            editor.update(cx, |e, cx| e.goto_line(line, cx));
         }
         item
     }
@@ -797,14 +888,16 @@ impl Workspace {
             self.file_cache = None;
         }
         let cached = self.file_cache.as_ref().map(|(files, _)| files.clone());
+        let root = self.sidebar_directory.clone();
+        let picker_root = root.clone();
         let weak = cx.weak_entity();
         let open_file: picker::OpenFile = Rc::new(move |path, window, cx| {
             let _ = weak.update(cx, |ws, cx| {
-                ws.open_file_from(&path, None, origin.clone(), window, cx)
+                ws.open_file_from(&picker_root.join(path), None, origin.clone(), window, cx)
             });
         });
         let init = PickerInit {
-            root: self.root.clone(),
+            root,
             cached,
             workspace: cx.weak_entity(),
             open_file,
@@ -857,8 +950,10 @@ impl Workspace {
     }
 
     /// Remember a complete file listing for the picker.
-    pub(crate) fn store_file_cache(&mut self, files: Arc<FileList>) {
-        self.file_cache = Some((files, Instant::now()));
+    pub(crate) fn store_file_cache(&mut self, root: &Path, files: Arc<FileList>) {
+        if root == self.sidebar_directory {
+            self.file_cache = Some((files, Instant::now()));
+        }
     }
 
     fn split(&mut self, placement: Placement, window: &mut Window, cx: &mut Context<Self>) {
@@ -1006,6 +1101,39 @@ impl Workspace {
         }
     }
 
+    /// Hand a navigation dialog's focus back to a dirty editor before prompting.
+    fn prepare_unsaved_prompt(
+        &mut self,
+        dirty: &[Entity<EditorView>],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !window.has_active_dialog(cx) {
+            return true;
+        }
+        if prompt::is_open(cx) {
+            return false;
+        }
+        if picker::is_open(cx) {
+            picker::close(window, cx, None);
+        } else if palette::is_open(cx) {
+            palette::close(window, cx);
+        } else {
+            return false;
+        }
+
+        // Kit restores the navigation dialog's original focus synchronously.
+        // When it came from elsewhere, give Cancel a dirty editor to return to.
+        if !dirty
+            .iter()
+            .any(|e| Item::Editor(e.clone()).has_focus(window, cx))
+            && let Some(editor) = dirty.first()
+        {
+            self.focus_item(&Item::Editor(editor.clone()), window, cx);
+        }
+        true
+    }
+
     /// Close a tab the user asked to close. A dirty editor asks first:
     /// Save / Don't Save / Cancel. Everything else closes at once.
     fn request_close(&mut self, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
@@ -1015,6 +1143,9 @@ impl Workspace {
         };
         if !editor.read(cx).has_unsaved_work(cx) {
             self.close_item(item, window, cx);
+            return;
+        }
+        if !self.prepare_unsaved_prompt(std::slice::from_ref(editor), window, cx) {
             return;
         }
         let name = editor.read(cx).display_name();
@@ -1099,7 +1230,9 @@ impl Workspace {
             }
             QuitDecision::Ignore => false,
             QuitDecision::Prompt => {
-                self.ask_unsaved_on_quit(&dirty, window, cx);
+                if self.prepare_unsaved_prompt(&dirty, window, cx) {
+                    self.ask_unsaved_on_quit(&dirty, window, cx);
+                }
                 false
             }
         }
@@ -1194,44 +1327,45 @@ impl Workspace {
 
     /// Back up every unsaved buffer every `BACKUP_INTERVAL`: text is read on
     /// the UI thread, files are written on the background executor.
-    fn start_backup_cycle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+    fn start_backup_cycle(
+        guard: Arc<RecoveryGuard>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
         cx.spawn_in(window, async move |this, cx| {
+            let mut written = HashMap::new();
             loop {
                 cx.background_executor().timer(BACKUP_INTERVAL).await;
-                let job = match this.update(cx, |this, cx| this.backup_job(cx)) {
-                    Ok(Some(job)) => job,
-                    Ok(None) => continue,
-                    Err(_) => return,
+                let Ok(texts) = this.update(cx, |this, cx| this.dirty_texts(cx)) else {
+                    return;
                 };
-                let (guard, plan, texts) = job;
-                let outcome = cx
+                if texts.is_empty() && written.is_empty() {
+                    continue;
+                }
+                let store = guard.clone();
+                let (next, error) = cx
                     .background_executor()
-                    .spawn(async move { run_backup_plan(&guard, plan, texts) })
+                    .spawn(async move {
+                        let error = run_backup_cycle(&store, &texts, &mut written);
+                        (written, error)
+                    })
                     .await;
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.finish_backup(outcome, window, cx)
-                });
+                written = next;
+                if let Some(error) = error {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if !this.backup_warned {
+                            this.backup_warned = true;
+                            window.push_notification(
+                                Notification::warning(format!(
+                                    "Couldn't update a recovery copy of unsaved edits: {error}"
+                                )),
+                                cx,
+                            );
+                        }
+                    });
+                }
             }
         })
-    }
-
-    /// The work of one cycle, or `None` when there is nothing to do.
-    fn backup_job(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> Option<(
-        Arc<RecoveryGuard>,
-        BackupPlan,
-        HashMap<PathBuf, SharedString>,
-    )> {
-        let guard = self.recovery.clone()?;
-        let texts = self.dirty_texts(cx);
-        let dirty: Vec<(PathBuf, u64)> = texts
-            .iter()
-            .map(|(path, text)| (path.clone(), text_hash(text)))
-            .collect();
-        let plan = plan_backups(&dirty, &self.written);
-        (!plan.write.is_empty() || !plan.remove.is_empty()).then_some((guard, plan, texts))
     }
 
     /// `(path, text)` of every dirty buffer. Notices have no text.
@@ -1245,42 +1379,16 @@ impl Workspace {
             .collect()
     }
 
-    /// Record what the cycle did; report the first write failure.
-    fn finish_backup(
-        &mut self,
-        outcome: BackupOutcome,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        for (path, hash) in outcome.written {
-            self.written.insert(path, hash);
-        }
-        for path in outcome.removed {
-            self.written.remove(&path);
-        }
-        if let Some(error) = outcome.first_error
-            && !self.backup_warned
-        {
-            self.backup_warned = true;
-            window.push_notification(
-                Notification::warning(format!(
-                    "Couldn't save a recovery copy of unsaved edits: {error}"
-                )),
-                cx,
-            );
-        }
-    }
-
-    /// Delete the backups this session wrote (a normal quit: nothing is lost).
+    /// Enumerate the private session after any in-flight write has finished.
     fn remove_backups(&mut self) {
         if let Some(guard) = &self.recovery {
-            // Quitting is set first so a late job write cannot undo this.
             let _io = guard.begin_quit();
-            for path in self.written.keys() {
-                let _ = guard.store.remove(path);
+            if let Ok(entries) = guard.store.list() {
+                for entry in entries {
+                    let _ = guard.store.remove(&entry.original);
+                }
             }
         }
-        self.written.clear();
     }
 
     /// SIGTERM/SIGHUP/SIGINT: write every unsaved buffer now and quit, without
@@ -1291,36 +1399,62 @@ impl Workspace {
             // Stop the backup job and wait for its in-flight file operation.
             let _io = guard.begin_quit();
             let store = &guard.store;
+            let mut errors = Vec::new();
             for (path, text) in self.dirty_texts(cx) {
-                // Keep an earlier session's copy; ours may be a fresh edit.
-                let first = !self.written.contains_key(&path);
-                let saved = if first { store.preserve(&path) } else { Ok(()) }
-                    .and_then(|()| store.write(&path, &text));
-                if let Err(e) = saved {
-                    eprintln!("ms-terminal: recovery copy of {}: {e}", path.display());
+                if let Err(e) = store.write(&path, &text) {
+                    let message = format!("Recovery copy of {}: {e}", path.display());
+                    eprintln!("ms-terminal: {message}");
+                    errors.push(message);
                 }
+            }
+            if !errors.is_empty()
+                && let Err(e) = store.record_failures(&errors)
+            {
+                eprintln!("ms-terminal: could not record recovery failures: {e}");
             }
         }
         cx.quit();
     }
 
-    /// Change the terminal font size (memory only) and make every terminal re-measure.
-    fn set_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
-        if cx.global::<AppState>().settings.get().terminal_font_size == size {
-            return;
-        }
-        cx.global_mut::<AppState>().set_terminal_font_size(size);
-        for term in self.tabs.iter().filter_map(|t| t.item.terminal()) {
-            term.update(cx, |_, cx| cx.notify());
+    fn zoom(&mut self, delta: Option<f32>, window: &Window, cx: &mut Context<Self>) {
+        let pane = match self.focused(window, cx) {
+            Some(Item::Editor(_)) => FontPane::Editor,
+            Some(Item::Terminal(_)) => FontPane::Terminal,
+            _ => return,
+        };
+        cx.global_mut::<AppState>().zoom(pane, delta);
+        for tab in &self.tabs {
+            match (&tab.item, pane) {
+                (Item::Editor(view), FontPane::Editor) => view.update(cx, |_, cx| cx.notify()),
+                (Item::Terminal(view), FontPane::Terminal) => view.update(cx, |_, cx| cx.notify()),
+                _ => {}
+            }
         }
     }
 
-    fn zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
-        let size = zoomed(
-            cx.global::<AppState>().settings.get().terminal_font_size,
-            delta,
-        );
-        self.set_font_size(size, cx);
+    fn edit_theme(&mut self, duplicate: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let result = (|| {
+            let dir = config_dir().ok_or("No config directory is available")?;
+            let (path, new_name) =
+                crate::app_state::editable_theme(&dir, cx.global::<AppState>(), duplicate)?;
+            self.open_file(&path, None, window, cx);
+            if let Some(name) = new_name {
+                crate::app_state::write_setting_theme(&dir, &name).map_err(|e| e.to_string())?;
+                cx.defer(move |cx| {
+                    for change in [
+                        ms_config::ConfigChange::Themes,
+                        ms_config::ConfigChange::Settings,
+                    ] {
+                        let notes = crate::live_config::apply(change, &dir, cx);
+                        crate::live_config::push_notes(notes, cx);
+                    }
+                });
+            }
+            Ok::<_, String>(())
+        })();
+        if let Err(e) = result {
+            window.push_notification(Notification::error(e), cx);
+        }
     }
 
     /// `OpenSettings` / `OpenKeymap`: create the file if missing, then open it
@@ -1350,13 +1484,42 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let right = cx.global::<AppState>().settings.get().sidebar_position
+            == ms_config::SidebarPosition::Right;
+        let sidebar = resizable_panel()
+            .size(self.sidebar_width)
+            .size_range(px(180.)..px(560.))
+            .visible(self.sidebar_shown.is_some())
+            .child(self.sidebar.clone());
+        let content = resizable_panel().child(self.dock.clone());
+        // The resizer tracks sizes by slot. Give each ordering its own layout
+        // identity and carry the sidebar's last dragged width to its new slot.
+        let panels = h_resizable(("workspace", usize::from(right)))
+            .children(if right {
+                [content, sidebar]
+            } else {
+                [sidebar, content]
+            })
+            .on_resize(
+                cx.listener(move |this, state: &Entity<ResizableState>, _, cx| {
+                    if let Some(width) = state.read(cx).sizes().get(usize::from(right))
+                        && *width > px(0.)
+                    {
+                        this.sidebar_width = *width;
+                    }
+                }),
+            );
+        let sidebar_label = if self.sidebar_shown.is_some() {
+            "Hide sidebar"
+        } else {
+            "Show sidebar"
+        };
         let weak = cx.weak_entity();
         div()
             .key_context("Workspace")
             .size_full()
             .flex()
             .flex_col()
-            .bg(cx.theme().background)
             .on_action(
                 cx.listener(|_, _: &crate::actions::command_palette::Toggle, w, cx| {
                     if w.has_active_dialog(cx) {
@@ -1371,11 +1534,33 @@ impl Render for Workspace {
                     this.open_file_picker(w, cx)
                 }),
             )
+            .on_action(cx.listener(
+                |this, _: &crate::actions::terminal::RenameTab, window, cx| {
+                    if let Some(Item::Terminal(terminal)) = this.focused(window, cx) {
+                        terminal.update(cx, |t, cx| t.rename_tab(window, cx));
+                    }
+                },
+            ))
             .on_action(cx.listener(|_, _: &crate::actions::theme::Select, w, cx| {
                 palette::open(Mode::Themes, w, cx)
             }))
             .on_action(
                 cx.listener(|this, _: &act::SearchAllFiles, w, cx| this.search_all_files(w, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &act::FocusSidebar, w, cx| this.switch_sidebar_focus(w, cx)),
+            )
+            .on_action(cx.listener(|this, _: &act::ShowPreferences, w, cx| {
+                if let Err(e) = crate::preferences::open(&mut this.preferences, w, cx) {
+                    w.push_notification(
+                        Notification::error(format!("Could not open Settings: {e}")),
+                        cx,
+                    );
+                }
+            }))
+            .on_action(cx.listener(|this, _: &act::EditTheme, w, cx| this.edit_theme(false, w, cx)))
+            .on_action(
+                cx.listener(|this, _: &act::DuplicateTheme, w, cx| this.edit_theme(true, w, cx)),
             )
             .on_action(cx.listener(|this, _: &act::ToggleExplorer, w, cx| {
                 this.toggle_sidebar(SidebarKind::Explorer, w, cx)
@@ -1431,11 +1616,34 @@ impl Render for Workspace {
                     this.focus_pane(Dir::Down, w, cx)
                 }),
             )
-            .on_action(cx.listener(|this, _: &act::FontLarger, _, cx| this.zoom(1.0, cx)))
-            .on_action(cx.listener(|this, _: &act::FontSmaller, _, cx| this.zoom(-1.0, cx)))
-            .on_action(cx.listener(|this, _: &act::FontReset, _, cx| {
-                let startup = cx.global::<AppState>().startup_font_size;
-                this.set_font_size(startup, cx)
+            .on_action(cx.listener(|this, _: &act::FontLarger, w, cx| this.zoom(Some(1.0), w, cx)))
+            .on_action(
+                cx.listener(|this, _: &act::FontSmaller, w, cx| this.zoom(Some(-1.0), w, cx)),
+            )
+            .on_action(cx.listener(|this, _: &act::FontReset, w, cx| this.zoom(None, w, cx)))
+            .on_action(cx.listener(|_, _: &act::ToggleAutoSave, window, cx| {
+                let enabled = !cx.global::<AppState>().settings.get().editor.auto_save;
+                let result = config_dir()
+                    .ok_or_else(|| "No config directory is available".to_string())
+                    .and_then(|dir| {
+                        crate::app_state::write_auto_save(&dir, enabled).map_err(|e| e.to_string())
+                    });
+                let notice = match result {
+                    Ok(()) => {
+                        let state = cx.global_mut::<AppState>();
+                        let mut next = state.settings.get().clone();
+                        next.editor.auto_save = enabled;
+                        state.settings.apply(Ok::<_, String>(next));
+                        cx.defer(crate::editor::apply_settings_to_all);
+                        Notification::info(if enabled {
+                            "AutoSave enabled"
+                        } else {
+                            "AutoSave disabled"
+                        })
+                    }
+                    Err(message) => Notification::error(message),
+                };
+                window.push_notification(notice, cx);
             }))
             .on_action(cx.listener(|this, _: &act::OpenSettings, w, cx| {
                 this.open_config_file(SETTINGS_FILE, "{}", w, cx)
@@ -1450,20 +1658,42 @@ impl Render for Workspace {
                     .on_close_window(move |_, window, cx| {
                         let _ = weak.update(cx, |this, cx| this.quit_requested(window, cx));
                     })
-                    .child("ms-terminal"),
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                gpui_kit::component::button::Button::new("toggle-sidebar")
+                                    .icon(if right {
+                                        gpui_kit::component::IconName::PanelRight
+                                    } else {
+                                        gpui_kit::component::IconName::PanelLeft
+                                    })
+                                    .accessibility_label(sidebar_label)
+                                    .tooltip(sidebar_label)
+                                    .ghost()
+                                    .small()
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.toggle_sidebar(this.sidebar.read(cx).kind(), w, cx)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("MS Terminal"),
+                            )
+                            .child(
+                                gpui_kit::component::button::Button::new("find-workspace-file")
+                                    .icon(gpui_kit::component::IconName::Search)
+                                    .label("Go to file")
+                                    .small()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_file_picker(window, cx)
+                                    })),
+                            ),
+                    ),
             )
-            .child(
-                div().flex_1().min_h_0().child(
-                    h_resizable("workspace")
-                        .child(
-                            resizable_panel()
-                                .size(px(260.))
-                                .size_range(px(180.)..px(560.))
-                                .visible(self.sidebar_shown.is_some())
-                                .child(self.sidebar.clone()),
-                        )
-                        .child(resizable_panel().child(self.dock.clone())),
-                ),
-            )
+            .child(div().flex_1().min_h_0().child(panels))
     }
 }

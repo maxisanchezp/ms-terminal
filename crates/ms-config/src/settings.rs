@@ -29,6 +29,7 @@ pub struct UsageSettings {
 #[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
 #[serde(default)]
 pub struct EditorSettings {
+    pub auto_save: bool,
     pub soft_wrap: bool,
     pub tab_size: u8,
     pub line_numbers: bool,
@@ -37,6 +38,7 @@ pub struct EditorSettings {
 impl Default for EditorSettings {
     fn default() -> Self {
         Self {
+            auto_save: false,
             soft_wrap: false,
             tab_size: 4,
             line_numbers: true,
@@ -44,10 +46,19 @@ impl Default for EditorSettings {
     }
 }
 
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarPosition {
+    #[default]
+    Left,
+    Right,
+}
+
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Settings {
     pub theme: String,
+    pub sidebar_position: SidebarPosition,
     pub buffer_font_family: String,
     pub buffer_font_size: f32,
     pub terminal_font_family: String,
@@ -62,6 +73,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: "ms-dark".into(),
+            sidebar_position: SidebarPosition::Left,
             buffer_font_family: "monospace".into(),
             buffer_font_size: 14.0,
             terminal_font_family: "monospace".into(),
@@ -122,6 +134,21 @@ mod tests {
         assert_eq!(s.theme, "ms-light");
         assert_eq!(s.terminal_font_size, 14.0);
         assert!(!s.usage.claude_limits_opt_in);
+    }
+
+    #[test]
+    fn sidebar_position_defaults_to_left_and_accepts_right() {
+        assert_eq!(
+            parse_settings("{}").unwrap().sidebar_position,
+            SidebarPosition::Left
+        );
+        assert_eq!(
+            parse_settings(r#"{"sidebar_position":"right"}"#)
+                .unwrap()
+                .sidebar_position,
+            SidebarPosition::Right
+        );
+        assert!(parse_settings(r#"{"sidebar_position":"bottom"}"#).is_err());
     }
 
     #[test]
@@ -190,11 +217,19 @@ mod tests {
     #[test]
     fn editor_settings_defaults_and_validation() {
         let d = Settings::default().editor;
+        assert!(!d.auto_save);
         assert!(!d.soft_wrap);
         assert_eq!(d.tab_size, 4);
         assert!(d.line_numbers);
 
         let s = parse_settings(r#"{"editor":{"soft_wrap":true}}"#).unwrap();
+        assert!(!s.editor.auto_save);
+        assert!(
+            parse_settings(r#"{"editor":{"auto_save":true}}"#)
+                .unwrap()
+                .editor
+                .auto_save
+        );
         assert!(s.editor.soft_wrap);
         assert_eq!(s.editor.tab_size, 4);
         assert!(s.editor.line_numbers);

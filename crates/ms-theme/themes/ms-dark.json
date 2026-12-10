@@ -1,13 +1,13 @@
 {
   "name": "ms-dark",
   "ui": {
-    "background": "#282c34",
-    "panel": "#21252b",
-    "border": "#3e4451",
-    "foreground": "#abb2bf",
-    "muted_foreground": "#7f848e",
-    "selection": "#3e4451",
-    "accent": "#61afef"
+    "background": "#20262b",
+    "panel": "#181e22",
+    "border": "#374146",
+    "foreground": "#e1e9e8",
+    "muted_foreground": "#a1afaf",
+    "selection": "#294744",
+    "accent": "#83cfbd"
   },
   "terminal": {
     "foreground": "#abb2bf",

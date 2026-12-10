@@ -41,13 +41,13 @@ const HEADER_HEIGHT: f32 = 26.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProjectSearchEvent {
-    /// Open a hit. `path` is relative to the workspace root; `line` and
-    /// `col` are 1-based; `matched` is the text the search matched.
+    /// Open a hit. `path` is resolved against the searched folder; `line` and
+    /// `col` are 1-based; `matched` identifies the complete match.
     Open {
         path: PathBuf,
         line: u32,
         col: u32,
-        matched: String,
+        matched: ms_search::MatchFingerprint,
     },
     /// The user asked to close the tab. It never needs a prompt.
     CloseRequested,
@@ -279,6 +279,20 @@ impl ProjectSearchView {
         }
     }
 
+    pub fn set_root(
+        &mut self,
+        root: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.root != root {
+            self.root = root.to_owned();
+            if let Some(text) = self.last_query.clone() {
+                self.run(text, window, cx);
+            }
+        }
+    }
+
     /// Stop the search in flight, if any.
     pub fn cancel(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
@@ -434,14 +448,10 @@ impl ProjectSearchView {
             return;
         };
         let event = ProjectSearchEvent::Open {
-            path: hit.path.clone(),
+            path: self.root.join(&hit.path),
             line: hit.line,
             col: hit.col,
-            matched: hit
-                .line_text
-                .get(hit.match_range.clone())
-                .unwrap_or_default()
-                .to_string(),
+            matched: hit.matched,
         };
         cx.emit(event);
     }
@@ -525,9 +535,9 @@ impl Render for ProjectSearchView {
         let case = self.case;
         let toolbar = h_flex()
             .w_full()
-            .gap_1()
-            .px_2()
-            .py_1p5()
+            .gap_2()
+            .px_3()
+            .py_2()
             .items_center()
             .border_b_1()
             .border_color(border)

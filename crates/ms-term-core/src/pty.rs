@@ -186,6 +186,15 @@ impl TerminalHandle {
         }
     }
 
+    /// Current working directory of the local shell when procfs is available.
+    pub fn shell_cwd(&self) -> Option<PathBuf> {
+        if self.reaped.load(Ordering::Acquire) {
+            return None;
+        }
+        let path = std::fs::read_link(format!("/proc/{}/cwd", self.pid)).ok()?;
+        (!self.reaped.load(Ordering::Acquire)).then_some(path)
+    }
+
     pub fn resize(&self, size: GridSize) {
         let size = GridSize::new(size.cols, size.rows, size.cell_width, size.cell_height);
         lock(&self.core).resize(size.cols, size.rows);

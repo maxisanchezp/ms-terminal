@@ -4,4 +4,4 @@ mod fuzzy;
 mod view;
 
 pub(crate) use view::restore_focus;
-pub use view::{Mode, close, open};
+pub use view::{Mode, close, is_open, open};

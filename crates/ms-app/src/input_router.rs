@@ -68,21 +68,18 @@ pub enum DialogToggle {
 /// Decide `action` (an app toggle) while dialogs may be open.
 pub fn dialog_toggle(
     action: &str,
-    dialog_active: bool,
+    overlay_open: bool,
     picker_open: bool,
-    prompt_open: bool,
+    palette_open: bool,
 ) -> DialogToggle {
     const PALETTE: &str = "command_palette::Toggle";
     const PICKER: &str = "file_finder::Toggle";
-    if !dialog_active || (action != PALETTE && action != PICKER) {
+    if !overlay_open || (action != PALETTE && action != PICKER) {
         return DialogToggle::Normal;
-    }
-    if prompt_open {
-        return DialogToggle::Swallow;
     }
     match (action, picker_open) {
         (PALETTE, true) => DialogToggle::PickerToPalette,
-        (PALETTE, false) => DialogToggle::ClosePalette,
+        (PALETTE, false) if palette_open => DialogToggle::ClosePalette,
         (_, true) => DialogToggle::ClosePicker,
         (_, false) => DialogToggle::Swallow,
     }
@@ -195,10 +192,12 @@ pub fn route(
     composing: bool,
 ) -> Route {
     if overlay_active(contexts) {
-        // The only keys we still honour over an overlay: the palette and
-        // file-finder toggles, so the shortcut that opens either also closes
-        // it. Ctrl+P is bound for `Editor` only, so look there too.
+        // Quit uses the workspace binding even when a dialog owns focus.
+        // Picker and palette toggles can also be bound in the editor context.
         let ms = to_ms_keystroke(k);
+        if keymap.resolve(&ms, &["Workspace"]) == Some("workspace::Quit") {
+            return Route::Dispatch("workspace::Quit".into());
+        }
         let toggle = |stack: &[&str]| {
             keymap
                 .resolve(&ms, stack)
@@ -216,15 +215,7 @@ pub fn route(
         stack.insert(0, "Workspace");
     }
     let ms = to_ms_keystroke(k);
-    let mut action = keymap.resolve(&ms, &stack);
-    if action.is_none() && ours.last() == Some(&"TerminalSearch") {
-        // The `Terminal` block unbinds keys that belong to the program
-        // (Ctrl+P, Ctrl+Q). The bar is not the program: let the global
-        // bindings apply.
-        let outer: Vec<&str> = stack.iter().copied().filter(|c| *c != "Terminal").collect();
-        action = keymap.resolve(&ms, &outer);
-    }
-    if let Some(action) = action {
+    if let Some(action) = keymap.resolve(&ms, &stack) {
         return Route::Dispatch(action.to_string());
     }
     if ours.last() != Some(&"Terminal") {
@@ -323,6 +314,29 @@ impl InputRouter {
 }
 
 fn on_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
+    // The settings window uses native controls. Only the application-wide quit
+    // binding belongs to the workspace while those controls have focus.
+    if cx
+        .try_global::<crate::MainWindow>()
+        .is_some_and(|main| main.0 != window.window_handle())
+    {
+        let key = to_ms_keystroke(&event.keystroke);
+        if crate::preferences::capture_key(&key, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if cx
+            .global::<AppState>()
+            .keymap
+            .get()
+            .resolve(&key, &["Workspace"])
+            == Some("workspace::Quit")
+        {
+            window.dispatch_action(Box::new(crate::actions::workspace::Quit), cx);
+            cx.stop_propagation();
+        }
+        return;
+    }
     let terminal = TerminalRegistry::focused(window, cx);
     let (mode, composing) = terminal.as_ref().map_or((TermMode::empty(), false), |t| {
         let view = t.read(cx);
@@ -350,12 +364,12 @@ fn on_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
         Route::Dispatch(name) => {
             // The dialog is not under the Workspace element, so an action
             // dispatched from its focus would never reach Workspace's handler.
-            let dialog_active = window.has_active_dialog(cx);
+            let overlay_open = window.has_active_dialog(cx) || overlay_active(&event.context_stack);
             let toggle = dialog_toggle(
                 &name,
-                dialog_active,
+                overlay_open,
                 crate::picker::is_open(cx),
-                crate::editor::prompt::is_open(cx),
+                crate::palette::is_open(cx),
             );
             match toggle {
                 DialogToggle::Normal => {}
@@ -460,11 +474,11 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_p_in_terminal_resolves_to_none() {
+    fn ctrl_p_in_terminal_resolves_to_file_picker() {
         let ks = crate::keys::to_ms_keystroke(&gk("c", "p", None));
         assert_eq!(
             Keymap::defaults().resolve(&ks, &["Workspace", "Terminal"]),
-            None
+            Some("file_finder::Toggle")
         );
     }
 
@@ -494,6 +508,17 @@ mod tests {
     }
 
     #[test]
+    fn quit_reaches_the_workspace_from_both_navigation_dialogs() {
+        for widget in ["List", "Command"] {
+            let contexts = ctx(&["Root", "Dialog", widget, "Input"]);
+            assert_eq!(
+                go(gk("c", "q", None), &contexts),
+                Route::Dispatch("workspace::Quit".into())
+            );
+        }
+    }
+
+    #[test]
     fn overlay_still_ignores_other_bound_keys() {
         let c = ctx(&["Root", "Dialog", "List", "Input mode=editor"]);
         assert_eq!(go(gk("c", "s", None), &c), Route::Ignore);
@@ -511,7 +536,7 @@ mod tests {
     fn palette_toggle_closes_palette_or_swaps_out_the_picker() {
         let a = "command_palette::Toggle";
         assert_eq!(
-            dialog_toggle(a, true, false, false),
+            dialog_toggle(a, true, false, true),
             DialogToggle::ClosePalette
         );
         assert_eq!(
@@ -532,9 +557,9 @@ mod tests {
     }
 
     #[test]
-    fn an_unsaved_work_prompt_swallows_every_toggle() {
+    fn unrelated_dialogs_swallow_every_toggle() {
         for a in ["command_palette::Toggle", "file_finder::Toggle"] {
-            assert_eq!(dialog_toggle(a, true, false, true), DialogToggle::Swallow);
+            assert_eq!(dialog_toggle(a, true, false, false), DialogToggle::Swallow);
         }
     }
 
@@ -573,10 +598,10 @@ mod tests {
         assert_eq!(go(gk("", "tab", None), &c), write(b"\t"));
         assert_eq!(go(gk("s", "tab", None), &c), write(b"\x1b[Z"));
         assert_eq!(go(gk("c", "c", None), &c), write(&[0x03]));
-        assert_eq!(go(gk("c", "p", None), &c), write(&[0x10]));
         assert_eq!(go(gk("c", "n", None), &c), write(&[0x0e]));
         assert_eq!(go(gk("c", "f", None), &c), write(&[0x06]));
         assert_eq!(go(gk("", "enter", None), &c), write(b"\r"));
+        assert_eq!(go(gk("c", "enter", None), &c), write(b"\n"));
         assert_eq!(go(gk("", "up", None), &c), write(b"\x1b[A"));
         assert_eq!(go(gk("a", "b", Some("b")), &c), write(b"\x1bb"));
         assert_eq!(go(gk("a", "f", Some("f")), &c), write(b"\x1bf"));
@@ -1001,8 +1026,11 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_p_in_a_terminal_with_no_dialog_goes_to_the_program() {
-        assert_eq!(go(gk("c", "p", None), &in_terminal()), write(&[0x10]));
+    fn ctrl_p_in_a_terminal_with_no_dialog_opens_file_picker() {
+        assert_eq!(
+            go(gk("c", "p", None), &in_terminal()),
+            Route::Dispatch("file_finder::Toggle".into())
+        );
     }
 
     #[test]

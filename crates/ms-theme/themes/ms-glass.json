@@ -1,0 +1,41 @@
+{
+  "name": "ms-glass",
+  "glass": true,
+  "ui": {
+    "background": "#142331",
+    "panel": "#273c4c",
+    "border": "#40596d",
+    "foreground": "#e3eff6",
+    "muted_foreground": "#adc4d3",
+    "selection": "#40596d",
+    "accent": "#92dce8"
+  },
+  "terminal": {
+    "foreground": "#e3eff6",
+    "background": "#142331",
+    "cursor": "#92dce8",
+    "selection": "#39586b",
+    "ansi": [
+      "#1b1e2b", "#ff5370", "#c3e88d", "#ffcb6b",
+      "#92dce8", "#c7b4ef", "#89ddff", "#e3eff6",
+      "#657d90", "#ff757f", "#d4f0a5", "#ffd98e",
+      "#a2c0ff", "#d7b0f5", "#a8e9ff", "#ffffff"
+    ]
+  },
+  "syntax": {
+    "keyword": "#c7b4ef",
+    "string": "#c3e88d",
+    "comment": "#adc4d3",
+    "function": "#92dce8",
+    "type": "#ffcb6b",
+    "number": "#f78c6c",
+    "constant": "#f78c6c",
+    "variable": "#f07178",
+    "operator": "#89ddff",
+    "punctuation": "#e3eff6",
+    "property": "#f07178",
+    "tag": "#f07178",
+    "attribute": "#ffcb6b",
+    "comment_italic": true
+  }
+}

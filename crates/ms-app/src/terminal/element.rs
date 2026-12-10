@@ -9,7 +9,7 @@ use ms_term_core::{GridSize, Palette, Rgb8, ScreenSnapshot, TerminalHandle};
 
 use super::runs::{SearchColors, StyleRun, row_runs, run_end_col, run_segments};
 use super::view::TerminalView;
-use crate::metrics::{CellMetrics, grid_for};
+use crate::metrics::{CellMetrics, centered_grid};
 
 fn hsla(c: Rgb8) -> Hsla {
     rgb((u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b)).into()
@@ -40,6 +40,7 @@ pub struct TerminalElement {
 }
 
 pub struct Prepaint {
+    grid_bounds: Bounds<Pixels>,
     hitbox: Hitbox,
     snapshot: ScreenSnapshot,
     rows: Vec<Vec<StyleRun>>,
@@ -163,7 +164,7 @@ impl Element for TerminalElement {
         window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
-        let (cols, rows) = grid_for(bounds.size, &self.cell);
+        let (grid_bounds, cols, rows) = centered_grid(bounds, &self.cell);
         let size = GridSize::new(
             cols,
             rows,
@@ -185,6 +186,7 @@ impl Element for TerminalElement {
         let ts = window.text_system();
         let id = ts.resolve_font(&font(self.family.clone()));
         Prepaint {
+            grid_bounds,
             hitbox,
             snapshot,
             rows,
@@ -197,18 +199,24 @@ impl Element for TerminalElement {
         &mut self,
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
+        _bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
+        let bounds = prepaint.grid_bounds;
         window.handle_input(
             &self.focus,
             ElementInputHandler::new(bounds, self.view.clone()),
             cx,
         );
-        self.painted_bounds.set(bounds);
+        if self.painted_bounds.replace(bounds) != bounds {
+            let view = self.view.downgrade();
+            cx.defer(move |cx| {
+                let _ = view.update(cx, |view, cx| view.update_autoscroll(cx));
+            });
+        }
         self.register_mouse(&prepaint.hitbox, bounds, window);
         let (cw, ch) = (self.cell.width, self.cell.height);
         let default_bg = self.palette.background;

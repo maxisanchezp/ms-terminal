@@ -4,6 +4,7 @@
       "ctrl-shift-p": "command_palette::Toggle",
       "ctrl-shift-f": "workspace::SearchAllFiles",
       "ctrl-p": "file_finder::Toggle",
+      "f6": "workspace::FocusSidebar",
       "ctrl-shift-e": "workspace::ToggleExplorer",
       "ctrl-shift-g": "workspace::ToggleGitPanel",
       "ctrl-shift-t": "workspace::NewTerminal",
@@ -37,7 +38,6 @@
   {
     "context": "Terminal",
     "bindings": {
-      "ctrl-p": null,
       "ctrl-q": null,
       "ctrl-shift-c": "terminal::Copy",
       "ctrl-shift-v": "terminal::Paste"
@@ -51,7 +51,8 @@
       "f2": "explorer::Rename",
       "delete": "explorer::Trash",
       "right": "explorer::Expand",
-      "left": "explorer::Collapse"
+      "left": "explorer::Collapse",
+      "ctrl-h": "explorer::ToggleHiddenFiles"
     }
   },
   {

@@ -1,47 +1,60 @@
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-use std::path::Path;
+use std::fs::{self, File, Permissions};
+use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
-/// Atomically replace `path` with `bytes`: temp file next to the resolved
-/// target, fsync, copy permissions, rename. Writes through symlinks.
-pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    // Write through a symlink (dotfile managers) instead of replacing it.
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = target.with_file_name(format!(".{name}.ms-tmp-{}", std::process::id()));
-    let result = write_and_rename(&tmp, &target, bytes);
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+/// Write through symlinks, including a chain whose final file does not exist.
+fn save_target(path: &Path) -> io::Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Ok(target) => return Ok(target),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
-    result
+    let mut target = std::path::absolute(path)?;
+    for _ in 0..40 {
+        match fs::read_link(&target) {
+            Ok(link) => {
+                target.pop();
+                target.push(link);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(target),
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => return fs::canonicalize(target),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::from_raw_os_error(libc::ELOOP))
 }
 
-/// Create the temp file already carrying the target's mode, so its content is
-/// never readable more widely than the target's (a 0600 file must not sit at
-/// 0644 between creation and a later chmod).
-fn create_temp(tmp: &Path, mode: Option<u32>) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    if let Some(mode) = mode {
-        options.mode(mode & 0o7777);
+/// Replace a file atomically and sync the containing directory after the rename.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let target = save_target(path)?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent directory"))?;
+    let dir = File::open(parent)?;
+    let permissions = match fs::metadata(&target) {
+        Ok(meta) => Some(meta.permissions()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let mut tmp = create_temp(parent, permissions.clone())?;
+    if let Some(mode) = permissions {
+        tmp.as_file().set_permissions(mode)?;
     }
-    options.open(tmp)
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(target)?;
+    dir.sync_all()
 }
 
-fn write_and_rename(tmp: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let meta = std::fs::metadata(target).ok();
-    let mut file = create_temp(tmp, meta.as_ref().map(|m| m.permissions().mode()))?;
-    if let Some(meta) = &meta {
-        // The umask may have removed bits at creation; the target's mode wins.
-        file.set_permissions(meta.permissions())?;
-    }
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(tmp, target)
+fn create_temp(
+    parent: &Path,
+    permissions: Option<Permissions>,
+) -> io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(".ms-tmp-")
+        .permissions(permissions.unwrap_or_else(|| Permissions::from_mode(0o666)))
+        .tempfile_in(parent)
 }
 
 #[cfg(test)]
@@ -77,13 +90,40 @@ mod tests {
     fn temp_file_is_created_with_the_target_mode() {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
-        let tmp = d.path().join("t");
-        let file = create_temp(&tmp, Some(0o600)).unwrap();
+        let file = create_temp(d.path(), Some(Permissions::from_mode(0o600))).unwrap();
         // Checked on the file as created, before any chmod.
-        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-        let tmp2 = d.path().join("t2");
-        let file = create_temp(&tmp2, Some(0o400)).unwrap();
-        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o400);
+        assert_eq!(
+            file.as_file().metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let file = create_temp(d.path(), Some(Permissions::from_mode(0o400))).unwrap();
+        assert_eq!(
+            file.as_file().metadata().unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+    }
+
+    #[test]
+    fn dangling_relative_links_keep_the_chain_and_create_the_target() {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir(d.path().join("sub")).unwrap();
+        std::os::unix::fs::symlink("sub/link", d.path().join("first")).unwrap();
+        std::os::unix::fs::symlink("../new", d.path().join("sub/link")).unwrap();
+        atomic_write(&d.path().join("first"), b"saved").unwrap();
+        assert_eq!(fs::read(d.path().join("new")).unwrap(), b"saved");
+        assert!(d.path().join("first").is_symlink());
+        assert!(d.path().join("sub/link").is_symlink());
+    }
+
+    #[test]
+    fn stale_temp_is_never_removed_by_another_save() {
+        let d = tempfile::tempdir().unwrap();
+        let stale = d
+            .path()
+            .join(format!(".file.ms-tmp-{}", std::process::id()));
+        fs::write(&stale, "keep").unwrap();
+        atomic_write(&d.path().join("file"), b"saved").unwrap();
+        assert_eq!(fs::read_to_string(stale).unwrap(), "keep");
     }
 
     #[test]

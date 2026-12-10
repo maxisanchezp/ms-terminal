@@ -1,0 +1,52 @@
+{
+  "name": "ms-paper",
+  "ui": {
+    "background": "#faf8f4",
+    "panel": "#f1eee7",
+    "border": "#d5d0c6",
+    "foreground": "#282c30",
+    "muted_foreground": "#62676b",
+    "selection": "#dae6e4",
+    "accent": "#20695f"
+  },
+  "terminal": {
+    "foreground": "#2b3034",
+    "background": "#faf8f4",
+    "cursor": "#20695f",
+    "selection": "#d0e1df",
+    "ansi": [
+      "#282c30",
+      "#a63740",
+      "#386637",
+      "#805819",
+      "#275f97",
+      "#784788",
+      "#176966",
+      "#d5d1c8",
+      "#646970",
+      "#c34850",
+      "#498248",
+      "#956618",
+      "#4279b1",
+      "#9058a1",
+      "#21827f",
+      "#ffffff"
+    ]
+  },
+  "syntax": {
+    "keyword": "#794381",
+    "string": "#386637",
+    "comment": "#686c70",
+    "function": "#275f97",
+    "type": "#805819",
+    "number": "#9c5127",
+    "constant": "#9c5127",
+    "variable": "#9c3845",
+    "operator": "#176966",
+    "punctuation": "#55585b",
+    "property": "#9c3845",
+    "tag": "#9c3845",
+    "attribute": "#805819",
+    "comment_italic": true
+  }
+}
