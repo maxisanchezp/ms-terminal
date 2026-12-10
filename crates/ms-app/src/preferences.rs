@@ -249,6 +249,17 @@ impl Render for Preferences {
                     "Edit theme colors",
                     IconName::Settings2,
                 ))
+                .child(choice(
+                    "Sidebar position",
+                    None,
+                    "sidebar_position",
+                    match s.sidebar_position {
+                        ms_config::SidebarPosition::Left => "left",
+                        ms_config::SidebarPosition::Right => "right",
+                    }
+                    .to_owned(),
+                    &["left", "right"],
+                ))
                 .into_any_element(),
             Page::Editor => v_flex()
                 .gap_2()

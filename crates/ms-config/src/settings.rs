@@ -46,10 +46,19 @@ impl Default for EditorSettings {
     }
 }
 
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarPosition {
+    #[default]
+    Left,
+    Right,
+}
+
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Settings {
     pub theme: String,
+    pub sidebar_position: SidebarPosition,
     pub buffer_font_family: String,
     pub buffer_font_size: f32,
     pub terminal_font_family: String,
@@ -64,6 +73,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: "ms-dark".into(),
+            sidebar_position: SidebarPosition::Left,
             buffer_font_family: "monospace".into(),
             buffer_font_size: 14.0,
             terminal_font_family: "monospace".into(),
@@ -124,6 +134,21 @@ mod tests {
         assert_eq!(s.theme, "ms-light");
         assert_eq!(s.terminal_font_size, 14.0);
         assert!(!s.usage.claude_limits_opt_in);
+    }
+
+    #[test]
+    fn sidebar_position_defaults_to_left_and_accepts_right() {
+        assert_eq!(
+            parse_settings("{}").unwrap().sidebar_position,
+            SidebarPosition::Left
+        );
+        assert_eq!(
+            parse_settings(r#"{"sidebar_position":"right"}"#)
+                .unwrap()
+                .sidebar_position,
+            SidebarPosition::Right
+        );
+        assert!(parse_settings(r#"{"sidebar_position":"bottom"}"#).is_err());
     }
 
     #[test]
