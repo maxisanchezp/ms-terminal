@@ -1,6 +1,6 @@
 //! Terminal cell metrics and grid sizing.
 
-use gpui_kit::{App, Pixels, SharedString, Size, Window, font, px};
+use gpui_kit::{App, Bounds, Pixels, SharedString, Size, Window, font, point, px, size};
 
 use crate::app_state::AppState;
 
@@ -183,10 +183,29 @@ pub fn grid_for(bounds: Size<Pixels>, cell: &CellMetrics) -> (u16, u16) {
     )
 }
 
+/// Fit whole cells inside the pane, leaving equal gutters on opposite sides.
+pub fn centered_grid(pane: Bounds<Pixels>, cell: &CellMetrics) -> (Bounds<Pixels>, u16, u16) {
+    let available = size(pane.size.width - px(24.), pane.size.height - px(16.));
+    let (cols, rows) = grid_for(available, cell);
+    let extent = size(cell.width * f32::from(cols), cell.height * f32::from(rows));
+    let offset = point(
+        ((pane.size.width - extent.width) / 2.).max(px(0.)),
+        ((pane.size.height - extent.height) / 2.).max(px(0.)),
+    );
+    (Bounds::new(pane.origin + offset, extent), cols, rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::size;
+    #[test]
+    fn pane_centers_whole_cells_with_space_on_all_sides() {
+        let pane = Bounds::new(point(px(100.), px(30.)), size(px(937.), px(387.)));
+        let (grid, cols, rows) = centered_grid(pane, &cell());
+        assert_eq!((cols, rows), (101, 20));
+        assert_eq!(grid.size, size(px(909.), px(360.)));
+        assert_eq!(grid.origin, point(px(114.), px(43.5)));
+    }
 
     fn cell() -> CellMetrics {
         CellMetrics {

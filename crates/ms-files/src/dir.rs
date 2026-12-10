@@ -23,17 +23,23 @@ pub struct DirEntryInfo {
 
 /// Lists the children of `dir`: directories first (symlinks to directories
 /// count as directories), then case-insensitive name, ties by raw bytes.
-/// `.git` and our own `.<name>.ms-tmp-<pid>` save temp files are hidden.
+/// `.git` and our own save temp files are hidden.
 pub fn list_dir(dir: &Path) -> io::Result<Vec<DirEntryInfo>> {
     let mut entries = Vec::new();
     for item in std::fs::read_dir(dir)? {
-        let item = item?;
+        let item = match item {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
         let name = item.file_name();
         if is_hidden_by_us(&name) {
             continue;
         }
         let path = item.path();
-        let file_type = item.file_type()?;
+        let file_type = match item.file_type() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
         let kind = if file_type.is_symlink() {
             let to_dir = std::fs::metadata(&path).is_ok_and(|m| m.is_dir());
             EntryKind::Symlink { to_dir }

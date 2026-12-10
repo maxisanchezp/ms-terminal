@@ -1,7 +1,11 @@
 //! The left sidebar: one panel at a time, the explorer or the git panel.
 //! Not a dock item: the workspace shows or hides it beside the dock.
 
-use gpui_kit::component::ActiveTheme as _;
+use crate::actions::{usage, workspace as act};
+use gpui_kit::assets::IconName as Glyph;
+use gpui_kit::component::Icon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Selectable as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use crate::explorer::view::ExplorerView;
@@ -49,6 +53,10 @@ impl Sidebar {
             .update(cx, |git, cx| git.set_shown(git_shown, window, cx));
     }
 
+    pub fn kind(&self) -> SidebarKind {
+        self.kind
+    }
+
     /// Move keyboard focus into the panel being shown.
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         match self.kind {
@@ -70,12 +78,67 @@ impl Render for Sidebar {
             SidebarKind::Explorer => self.explorer.clone().into_any_element(),
             SidebarKind::Git => self.git.clone().into_any_element(),
         };
-        div()
+        v_flex()
             .track_focus(&self.focus)
             .size_full()
             .bg(theme.background)
             .border_r_1()
             .border_color(theme.border)
-            .child(body)
+            .child(div().flex_1().min_h_0().overflow_hidden().child(body))
+            .child(
+                h_flex()
+                    .bg(theme.sidebar)
+                    .border_t_1()
+                    .border_color(theme.sidebar_border)
+                    .px_2()
+                    .py_2()
+                    .justify_around()
+                    .flex_shrink_0()
+                    .children(
+                        [
+                            (
+                                "Files",
+                                Glyph::Files,
+                                Some(SidebarKind::Explorer),
+                                act::ToggleExplorer.boxed_clone(),
+                            ),
+                            (
+                                "Source control",
+                                Glyph::GitBranch,
+                                Some(SidebarKind::Git),
+                                act::ToggleGitPanel.boxed_clone(),
+                            ),
+                            (
+                                "AI Usage",
+                                Glyph::ChartNoAxesColumn,
+                                None,
+                                usage::Open.boxed_clone(),
+                            ),
+                            (
+                                "Settings",
+                                Glyph::Settings2,
+                                None,
+                                act::ShowPreferences.boxed_clone(),
+                            ),
+                        ]
+                        .map(|(label, icon, kind, action)| {
+                            Button::new(label)
+                                .accessibility_label(label)
+                                .tooltip(label)
+                                .icon(Icon::new(icon))
+                                .ghost()
+                                .size(px(32.))
+                                .flex_none()
+                                .selected(kind == Some(self.kind))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if kind == Some(this.kind) {
+                                        this.focus(window, cx);
+                                        return;
+                                    }
+                                    window.dispatch_action(action.boxed_clone(), cx);
+                                }))
+                        }),
+                    ),
+            )
     }
 }

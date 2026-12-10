@@ -17,10 +17,21 @@ pub struct NamePrompt {
     pub title: SharedString,
     /// The text the field starts with (the current name, for a rename).
     pub initial: String,
-    /// The folder the name will live in; names are checked against it.
-    pub parent: PathBuf,
-    /// Select only the part before the extension, so typing keeps the extension.
-    pub select_stem: bool,
+    pub target: NameTarget,
+}
+
+pub enum NameTarget {
+    Entry { parent: PathBuf, select_stem: bool },
+    TerminalTab,
+}
+
+impl NameTarget {
+    fn error(&self, text: &str, initial: &str) -> Option<NameError> {
+        match self {
+            Self::Entry { parent, .. } => check(parent, text, initial).err(),
+            Self::TerminalTab => None,
+        }
+    }
 }
 
 /// The byte range of `name` before its last `.`, or all of it when there is
@@ -61,7 +72,7 @@ struct Pending {
 
 struct NameDialog {
     input: Entity<InputState>,
-    parent: PathBuf,
+    target: NameTarget,
     initial: String,
     /// What is wrong with the text now. Shown once the user has typed.
     error: Option<NameError>,
@@ -84,15 +95,20 @@ pub fn open(
     let NamePrompt {
         title,
         initial,
-        parent,
-        select_stem,
+        target,
     } = init;
     let prev = window.focused(cx);
-    let selection = select_stem.then(|| stem_range(&initial));
+    let selection = match &target {
+        NameTarget::TerminalTab => Some(0..initial.len()),
+        NameTarget::Entry {
+            select_stem: true, ..
+        } => Some(stem_range(&initial)),
+        _ => None,
+    };
     let dialog = cx.new(|cx| {
         NameDialog::new(
             initial,
-            parent,
+            target,
             Pending {
                 on_submit: Box::new(on_submit),
                 prev,
@@ -135,7 +151,7 @@ pub fn open(
 impl NameDialog {
     fn new(
         initial: String,
-        parent: PathBuf,
+        target: NameTarget,
         pending: Pending,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -155,10 +171,10 @@ impl NameDialog {
                     _ => {}
                 },
             );
-        let error = check(&parent, &initial, &initial).err();
+        let error = target.error(&initial, &initial);
         Self {
             input,
-            parent,
+            target,
             initial,
             error,
             typed: false,
@@ -173,19 +189,19 @@ impl NameDialog {
 
     fn revalidate(&mut self, cx: &mut Context<Self>) {
         let text = self.text(cx);
-        self.error = check(&self.parent, &text, &self.initial).err();
+        self.error = self.target.error(&text, &self.initial);
         self.typed = true;
         cx.notify();
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.text(cx);
-        match check(&self.parent, &text, &self.initial) {
-            Ok(()) => {
+        match self.target.error(&text, &self.initial) {
+            None => {
                 self.finish(Some(text), window, cx);
                 window.close_dialog(cx);
             }
-            Err(error) => {
+            Some(error) => {
                 self.error = Some(error);
                 self.typed = true;
                 cx.notify();
@@ -215,12 +231,22 @@ impl Render for NameDialog {
             .error
             .filter(|_| self.typed)
             .map(|e| error_text(e).to_string())
-            .unwrap_or_default();
+            .unwrap_or_else(|| {
+                if matches!(self.target, NameTarget::TerminalTab) {
+                    "Leave blank to use the shell title.".to_string()
+                } else {
+                    String::new()
+                }
+            });
         v_flex().gap_1().child(Input::new(&self.input)).child(
             div()
                 .h(px(18.))
                 .text_sm()
-                .text_color(cx.theme().danger)
+                .text_color(if self.error.is_some() && self.typed {
+                    cx.theme().danger
+                } else {
+                    cx.theme().muted_foreground
+                })
                 .child(message),
         )
     }

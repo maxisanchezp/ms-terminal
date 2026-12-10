@@ -154,6 +154,7 @@ impl TerminalCore {
         Point::new(Line(row as i32 - grid.display_offset() as i32), Column(col))
     }
 
+    /// Number of history rows between the displayed viewport and the live screen.
     pub fn display_offset(&self) -> usize {
         self.term.grid().display_offset()
     }
@@ -499,6 +500,26 @@ mod tests {
             assert_eq!(s.rows, r);
         }
     }
+    #[test]
+    fn pressed_anchor_tracks_output_before_drag() {
+        let mut t = TerminalCore::new(12, 2, 10);
+        t.feed(b"first\r\nsecond");
+        t.start_selection(GridPoint { row: 0, col: 0 }, SelectionKind::Simple);
+        assert!(t.selection_text().is_none());
+        t.feed(b"\r\nthird");
+        t.update_selection(GridPoint { row: 0, col: 5 });
+        assert_eq!(t.selection_text().as_deref(), Some("first\nsecond"));
+    }
+
+    #[test]
+    fn selection_anchor_clamps_both_coordinates() {
+        let mut t = TerminalCore::new(4, 2, 0);
+        t.feed(b"abcd\r\nefgh");
+        t.start_selection_at(i32::MIN, u16::MAX, SelectionKind::Simple);
+        t.update_selection(GridPoint { row: 1, col: 0 });
+        assert_eq!(t.selection_text().as_deref(), Some("d\ne"));
+    }
+
     #[test]
     fn selection_anchor_survives_scroll() {
         let mut t = core();

@@ -66,17 +66,28 @@ struct ActivePalette(WeakEntity<CommandPalette>);
 
 impl Global for ActivePalette {}
 
+pub fn is_open(cx: &App) -> bool {
+    cx.try_global::<ActivePalette>()
+        .and_then(|active| active.0.upgrade())
+        .is_some_and(|palette| !palette.read(cx).settled)
+}
+
 /// Close the open palette (if any), undoing an unconfirmed theme preview.
 pub fn close(window: &mut Window, cx: &mut App) {
-    if let Some(active) = cx.try_global::<ActivePalette>().map(|a| a.0.clone()) {
-        let _ = active.update(cx, |palette, cx| palette.revert_preview(cx));
+    if let Some(active) = cx.try_global::<ActivePalette>().and_then(|a| a.0.upgrade())
+        && !active.read(cx).settled
+    {
+        active.update(cx, |palette, cx| palette.cancel(window, cx));
+        window.close_dialog(cx);
     }
-    window.close_dialog(cx);
 }
 
 /// Open the palette as a dialog. Call before the dialog takes focus: the
 /// focused element decides the context stack used to look up shortcuts.
 pub fn open(mode: Mode, window: &mut Window, cx: &mut App) {
+    if window.has_active_dialog(cx) {
+        return;
+    }
     let in_terminal = TerminalRegistry::focused_within(window, cx).is_some();
     let prev_focus = window.focused(cx);
     let state = cx.new(|cx| CommandState::new(window, cx));
@@ -131,7 +142,7 @@ impl CommandPalette {
                 config
                     .registry
                     .all()
-                    .filter(|c| c.id != TOGGLE_ID)
+                    .filter(|c| c.id != TOGGLE_ID && (in_terminal || c.id != "terminal::RenameTab"))
                     .map(|c| Row {
                         title: c.title.to_string(),
                         id: c.id.to_string(),
@@ -268,6 +279,10 @@ pub(crate) fn restore_focus(
     cx: &mut App,
 ) {
     window.defer(cx, move |window, cx| {
+        // A replacement dialog (such as the unsaved-work prompt) now owns focus.
+        if window.has_active_dialog(cx) {
+            return;
+        }
         // A terminal that exited while the palette was open leaves a dead
         // handle; focus a live terminal instead of leaving the keyboard dead.
         let live = TerminalRegistry::live(cx);

@@ -56,7 +56,7 @@ pub fn render(banner: &Banner, cx: &mut Context<EditorView>) -> AnyElement {
                 Button::new("banner-keep")
                     .label("Keep mine")
                     .small()
-                    .on_click(cx.listener(|this, _, _, cx| this.keep_mine(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.keep_mine(window, cx))),
             )
             .into_any_element(),
     }

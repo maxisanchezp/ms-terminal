@@ -6,7 +6,7 @@
 //! status run is in flight at a time (a trigger during a run queues exactly
 //! one more) and only one operation runs at a time.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -14,10 +14,12 @@ use std::time::Duration;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex,
+    v_flex,
 };
 use gpui_kit::*;
 use ms_files::{TrashDir, TrashError, move_to_trash};
@@ -32,8 +34,8 @@ use crate::workspace::Workspace;
 
 /// How often the status is read while the panel is shown.
 const POLL: Duration = Duration::from_secs(2);
-const ROW_HEIGHT: f32 = 26.0;
-const HEADER_HEIGHT: f32 = 30.0;
+const ROW_HEIGHT: f32 = 36.0;
+const HEADER_HEIGHT: f32 = 38.0;
 
 /// A git command the palette (or the commit shortcut) can run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,9 +80,49 @@ struct OpError {
     needs_editor: bool,
 }
 
+impl OpError {
+    fn from_git(op: &'static str, error: &GitError) -> (Self, String) {
+        let (text, needs_terminal) = match error {
+            GitError::NeedsTerminal { stderr } => (stderr.trim_end().to_owned(), true),
+            GitError::Failed { stderr, .. } => (stderr.trim_end().to_owned(), false),
+            other => (other.to_string(), false),
+        };
+        let needs_editor = matches!(error, GitError::Failed { stderr, .. } if needs_editor(stderr));
+        (
+            Self {
+                op,
+                needs_terminal,
+                needs_editor,
+            },
+            text,
+        )
+    }
+}
+
+/// Include worktrees and submodules, whose .git marker is a file.
+fn repository_choices(directory: &Path) -> Vec<PathBuf> {
+    let mut choices = Vec::new();
+    if let Ok(entries) = directory.read_dir() {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.join(".git").exists() {
+                choices.push(path);
+            }
+        }
+    }
+    choices.sort();
+    if directory.join(".git").exists() {
+        choices.insert(0, directory.to_owned());
+    }
+    choices
+}
+
 pub struct GitPanel {
     workspace: WeakEntity<Workspace>,
     root: PathBuf,
+    directory: PathBuf,
+    choices: Vec<PathBuf>,
+    choices_task: Task<()>,
     repo: RepoState,
     discovering: bool,
     discovery: QueryTracker,
@@ -129,6 +171,9 @@ impl GitPanel {
         });
         Self {
             workspace,
+            directory: root.clone(),
+            choices: Vec::new(),
+            choices_task: Task::ready(()),
             root,
             repo: RepoState::Unknown,
             discovering: false,
@@ -157,6 +202,63 @@ impl GitPanel {
 
     /// Look at another folder: forget the repository and the status.
     pub fn set_root(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_directory(&root, cx);
+        self.cancel_op(cx);
+        self.reset_root(root);
+        if self.shown {
+            self.discover(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Keep a running operation and panel state when cd stays in its repository.
+    pub fn follow_directory(
+        &mut self,
+        root: PathBuf,
+        result: Result<Option<Repo>, GitError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_directory(&root, cx);
+        if let (RepoState::Ready(current), Ok(Some(next))) = (&self.repo, &result)
+            && current.top() == next.top()
+        {
+            self.root = root;
+            return;
+        }
+        // Navigating the shell does not cancel an operation the user already started.
+        std::mem::replace(&mut self.op_task, Task::ready(())).detach();
+        self.reset_root(root);
+        let generation = self.discovery.begin();
+        self.discovered(generation, result, window, cx);
+    }
+
+    fn update_directory(&mut self, root: &Path, cx: &mut Context<Self>) {
+        self.directory = root.to_owned();
+        self.choices.clear();
+        if self.shown {
+            self.scan_choices(cx);
+        } else {
+            self.choices_task = Task::ready(());
+        }
+        cx.notify();
+    }
+
+    fn scan_choices(&mut self, cx: &mut Context<Self>) {
+        let directory = self.directory.clone();
+        self.choices_task = cx.spawn(async move |this, cx| {
+            let choices = cx
+                .background_executor()
+                .spawn(async move { repository_choices(&directory) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.choices = choices;
+                cx.notify();
+            });
+        });
+    }
+
+    fn reset_root(&mut self, root: PathBuf) {
         self.root = root;
         self.repo = RepoState::Unknown;
         // Invalidates any discovery in flight; dropping the tasks cancels the rest.
@@ -170,16 +272,10 @@ impl GitPanel {
         self.status_queued = false;
         self.status_task = Task::ready(());
         self.pending = None;
-        // An operation on the old repository must not refresh or report
-        // against the new one: stop it and forget it.
-        self.cancel_op(cx);
+        self.amend = false;
         self.busy = None;
         self.op_task = Task::ready(());
         self.error = None;
-        if self.shown {
-            self.discover(window, cx);
-        }
-        cx.notify();
     }
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -196,6 +292,7 @@ impl GitPanel {
             self.poll = None;
             return;
         }
+        self.scan_choices(cx);
         self.refresh(window, cx);
         self.poll = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -373,6 +470,10 @@ impl GitPanel {
 
     // ---- operations ------------------------------------------------------
 
+    fn showing_repo(&self, expected: &Arc<Repo>) -> bool {
+        matches!(&self.repo, RepoState::Ready(current) if Arc::ptr_eq(current, expected))
+    }
+
     /// Run `run` on the background executor as the one current operation.
     /// `after` runs on success; the status is read again either way.
     fn start_op(
@@ -390,6 +491,7 @@ impl GitPanel {
         if self.busy.is_some() {
             return;
         }
+        let operation_repo = Arc::clone(repo);
         let repo = repo.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         self.busy = Some(Busy {
@@ -403,9 +505,20 @@ impl GitPanel {
                 .spawn(async move { run(&repo, &cancel) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if !this.showing_repo(&operation_repo) {
+                    return;
+                }
                 this.busy = None;
                 match result {
                     Ok(()) => after(this, window, cx),
+                    Err(GitError::Cancelled) if name == "Commit" => {
+                        window.push_notification(
+                            Notification::warning(
+                                "Commit interrupted. Check Git history before retrying.",
+                            ),
+                            cx,
+                        );
+                    }
                     Err(GitError::Cancelled) => {}
                     Err(e) => this.fail(name, &e, window, cx),
                 }
@@ -425,19 +538,10 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (text, needs_terminal) = match error {
-            GitError::NeedsTerminal { stderr } => (stderr.trim_end().to_owned(), true),
-            GitError::Failed { stderr, .. } => (stderr.trim_end().to_owned(), false),
-            other => (other.to_string(), false),
-        };
+        let (failure, text) = OpError::from_git(op, error);
         self.error_text
             .update(cx, |state, cx| state.set_value(text, window, cx));
-        let needs_editor = matches!(error, GitError::Failed { stderr, .. } if needs_editor(stderr));
-        self.error = Some(OpError {
-            op,
-            needs_terminal,
-            needs_editor,
-        });
+        self.error = Some(failure);
         if !self.shown {
             window.push_notification(Notification::error(format!("git {op} failed")), cx);
         }
@@ -490,21 +594,27 @@ impl GitPanel {
         if !checked || !self.message.read(cx).value().is_empty() {
             return;
         }
+        let expected = Arc::clone(repo);
         let repo = repo.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { repo.last_commit_message() })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| match result {
-                // Only into a box that is still empty and still amending.
-                Ok(Some(text)) if this.amend && this.message.read(cx).value().is_empty() => {
-                    let text = text.trim_end().to_owned();
-                    this.message
-                        .update(cx, |state, cx| state.set_value(text, window, cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !this.showing_repo(&expected) {
+                    return;
                 }
-                Ok(_) => {}
-                Err(e) => this.fail("Amend", &e, window, cx),
+                match result {
+                    // Only into a box that is still empty and still amending.
+                    Ok(Some(text)) if this.amend && this.message.read(cx).value().is_empty() => {
+                        let text = text.trim_end().to_owned();
+                        this.message
+                            .update(cx, |state, cx| state.set_value(text, window, cx));
+                    }
+                    Ok(_) => {}
+                    Err(e) => this.fail("Amend", &e, window, cx),
+                }
             });
         })
         .detach();
@@ -549,6 +659,7 @@ impl GitPanel {
         if self.busy.is_some() {
             return;
         }
+        let expected = Arc::clone(repo);
         let absolute = repo.top().join(&entry.path);
         let unsaved = self
             .workspace
@@ -573,7 +684,11 @@ impl GitPanel {
         let view = cx.weak_entity();
         prompt::open(question, window, cx, move |choice, window, cx| {
             if choice == Some(0) {
-                let _ = view.update(cx, |this, cx| this.do_discard(entry, window, cx));
+                let _ = view.update(cx, |this, cx| {
+                    if this.showing_repo(&expected) {
+                        this.do_discard(entry, window, cx);
+                    }
+                });
             }
         });
     }
@@ -581,7 +696,7 @@ impl GitPanel {
     fn do_discard(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
         self.start_op(
             "Discard",
-            true,
+            !entry.untracked,
             move |repo, cancel| {
                 if !entry.untracked {
                     return repo.discard(&entry, Some(cancel));
@@ -640,11 +755,16 @@ impl GitPanel {
     // ---- rendering -------------------------------------------------------
 
     fn row_count(&self) -> usize {
-        self.sections.staged.len() + self.sections.changes.len() + 2
+        [self.sections.staged.len(), self.sections.changes.len()]
+            .into_iter()
+            .filter(|&len| len > 0)
+            .map(|len| len + 1)
+            .sum()
     }
 
     fn render_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let staged_len = self.sections.staged.len();
+        let changes_start = staged_len + usize::from(staged_len > 0);
         let theme = cx.theme();
         let header = |label: &str, count: usize| {
             h_flex()
@@ -658,14 +778,14 @@ impl GitPanel {
                 .child(format!("{label} ({count})"))
                 .into_any_element()
         };
-        let (staged_row, entry) = if ix == 0 {
+        let (staged_row, entry) = if staged_len > 0 && ix == 0 {
             return header("Staged", staged_len);
-        } else if ix <= staged_len {
+        } else if ix < changes_start {
             (true, self.sections.staged[ix - 1].clone())
-        } else if ix == staged_len + 1 {
+        } else if ix == changes_start {
             return header("Changes", self.sections.changes.len());
         } else {
-            (false, self.sections.changes[ix - staged_len - 2].clone())
+            (false, self.sections.changes[ix - changes_start - 1].clone())
         };
 
         let badge = row_badge(&entry, staged_row);
@@ -676,7 +796,14 @@ impl GitPanel {
             _ => theme.muted_foreground,
         };
         let idle = self.busy.is_none();
-        let name = entry.path.to_string_lossy().into_owned();
+        let path = entry.path.to_string_lossy();
+        let directory = entry.path.parent().filter(|p| !p.as_os_str().is_empty());
+        let name = directory
+            .and_then(|dir| path.strip_prefix(dir.to_string_lossy().as_ref()))
+            .unwrap_or(&path)
+            .trim_start_matches(std::path::MAIN_SEPARATOR)
+            .to_owned();
+        let directory = directory.map(|p| p.to_string_lossy().into_owned());
 
         let toggle = {
             let target = entry.clone();
@@ -737,7 +864,19 @@ impl GitPanel {
                     .text_color(badge_colour)
                     .child(badge.to_string()),
             )
-            .child(div().flex_1().min_w_0().truncate().text_sm().child(name))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().text_sm().child(name))
+                    .children(directory.map(|path| {
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(path)
+                    })),
+            )
             .child(
                 // A click on a button is not a click on the row.
                 h_flex()
@@ -750,17 +889,84 @@ impl GitPanel {
             .into_any_element()
     }
 
+    fn repository_selector(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        if self.choices.is_empty() {
+            return None;
+        }
+        let panel = cx.weak_entity();
+        let choices = self.choices.clone();
+        let current = match &self.repo {
+            RepoState::Ready(repo) => Some(repo.top().to_path_buf()),
+            _ => None,
+        };
+        let name = |path: &Path| {
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+        };
+        let label = current
+            .as_deref()
+            .map(name)
+            .unwrap_or_else(|| "Select repository".into());
+        Some(
+            Button::new("git-select-repository")
+                .label(label)
+                .dropdown_caret(true)
+                .ghost()
+                .small()
+                .disabled(self.busy.is_some())
+                .dropdown_menu(move |mut menu, _, _| {
+                    for path in &choices {
+                        let panel = panel.clone();
+                        let path = path.clone();
+                        let selected = current.as_ref() == Some(&path);
+                        menu =
+                            menu.item(PopupMenuItem::new(name(&path)).checked(selected).on_click(
+                                move |_, window, cx| {
+                                    let _ = panel.update(cx, |this, cx| {
+                                        if selected
+                                            || this.busy.is_some()
+                                            || !this.choices.contains(&path)
+                                        {
+                                            return;
+                                        }
+                                        this.reset_root(path.clone());
+                                        this.discover(window, cx);
+                                        cx.notify();
+                                    });
+                                },
+                            ));
+                    }
+                    menu.scrollable(true)
+                }),
+        )
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let idle = matches!(self.repo, RepoState::Ready(_)) && self.busy.is_none();
-        let remote = |id: &'static str, label: &'static str, action: GitAction| {
-            Button::new(id)
-                .label(label)
-                .ghost()
-                .xsmall()
-                .disabled(!idle)
-                .on_click(cx.listener(move |this, _, window, cx| this.run(action, window, cx)))
-        };
+        let panel = cx.weak_entity();
+        let remote = Button::new("git-remote-actions")
+            .label("Sync")
+            .accessibility_label("Remote actions")
+            .dropdown_caret(true)
+            .ghost()
+            .small()
+            .disabled(!idle)
+            .dropdown_menu(move |mut menu, _, _| {
+                for (label, action) in [
+                    ("Fetch", GitAction::Fetch),
+                    ("Pull", GitAction::Pull),
+                    ("Push", GitAction::Push),
+                ] {
+                    let panel = panel.clone();
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        let _ = panel.update(cx, |this, cx| this.run(action, window, cx));
+                    }));
+                }
+                menu
+            });
         let branch = self
             .status
             .as_ref()
@@ -790,6 +996,12 @@ impl GitPanel {
             .child(
                 h_flex()
                     .h(px(HEADER_HEIGHT))
+                    .bg(theme.sidebar)
+                    .child(
+                        Icon::new(gpui_kit::assets::IconName::GitBranch)
+                            .small()
+                            .text_color(theme.primary),
+                    )
                     .px_3()
                     .gap_1()
                     .items_center()
@@ -798,14 +1010,12 @@ impl GitPanel {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_xs()
+                            .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.muted_foreground)
+                            .text_color(theme.sidebar_foreground)
                             .child(branch),
                     )
-                    .child(remote("git-fetch", "Fetch", GitAction::Fetch))
-                    .child(remote("git-pull", "Pull", GitAction::Pull))
-                    .child(remote("git-push", "Push", GitAction::Push)),
+                    .child(remote),
             )
             .children(busy)
     }
@@ -871,7 +1081,7 @@ impl GitPanel {
             .flex_shrink_0()
             .gap_2()
             .p_3()
-            .border_b_1()
+            .border_t_1()
             .border_color(theme.border)
             .child(Textarea::new(&self.message).small())
             .child(
@@ -881,7 +1091,7 @@ impl GitPanel {
                     .child(
                         div().flex_1().child(
                             Checkbox::new("git-amend")
-                                .label("Amend last commit")
+                                .label("Amend")
                                 .checked(self.amend)
                                 .on_click(cx.listener(|this, checked: &bool, window, cx| {
                                     this.set_amend(*checked, window, cx)
@@ -916,6 +1126,10 @@ impl Render for GitPanel {
         let (background, danger) = (cx.theme().background, cx.theme().danger);
         let body = match &self.repo {
             RepoState::Unknown => Self::render_message(cx, &["Loading..."]).into_any_element(),
+            RepoState::NoRepo if !self.choices.is_empty() => {
+                Self::render_message(cx, &["Select a repository to view its changes."])
+                    .into_any_element()
+            }
             RepoState::NoRepo => Self::render_message(
                 cx,
                 &["Not a git repository", "Run `git init` in a terminal tab"],
@@ -936,6 +1150,15 @@ impl Render for GitPanel {
                 });
                 let list = if self.status.is_none() {
                     Self::render_message(cx, &["Loading..."]).into_any_element()
+                } else if self.row_count() == 0 {
+                    div()
+                        .flex_1()
+                        .children(
+                            status_error
+                                .is_none()
+                                .then(|| Self::render_message(cx, &["Working tree clean"])),
+                        )
+                        .into_any_element()
                 } else {
                     uniform_list(
                         "git-rows",
@@ -952,9 +1175,9 @@ impl Render for GitPanel {
                 v_flex()
                     .flex_1()
                     .min_h_0()
-                    .child(self.render_commit_box(cx))
                     .children(status_error)
                     .child(list)
+                    .child(self.render_commit_box(cx))
                     .into_any_element()
             }
         };
@@ -965,7 +1188,11 @@ impl Render for GitPanel {
             .size_full()
             .bg(background)
             .children(self.render_error(cx))
-            .child(self.render_header(cx))
+            .children(self.repository_selector(cx))
+            .children(
+                (matches!(self.repo, RepoState::Ready(_)) || self.busy.is_some())
+                    .then(|| self.render_header(cx)),
+            )
             .child(body)
     }
 }
@@ -975,6 +1202,32 @@ mod tests {
     use std::prelude::v1::test;
 
     use super::*;
+
+    #[test]
+    fn repository_choices_include_child_worktrees_and_skip_ordinary_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let worktree = root.join("a-worktree");
+        let repo = root.join("b-repository");
+        std::fs::create_dir(&worktree).unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: ../main/.git/worktrees/a").unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir(root.join("ordinary")).unwrap();
+        assert_eq!(repository_choices(root), [worktree.clone(), repo.clone()]);
+        std::fs::create_dir(root.join(".git")).unwrap();
+        assert_eq!(repository_choices(root), [root.to_owned(), worktree, repo]);
+    }
+
+    #[test]
+    fn interactive_pull_failure_shows_editor_hint() {
+        let err = GitError::Failed {
+            code: Some(1),
+            stderr: "error: Terminal is dumb, but EDITOR unset".to_owned(),
+        };
+        let (failure, _) = OpError::from_git("Pull", &err);
+        assert!(failure.needs_editor);
+        assert!(!failure.needs_terminal);
+    }
 
     #[test]
     fn unavailable_repo_has_a_notice() {

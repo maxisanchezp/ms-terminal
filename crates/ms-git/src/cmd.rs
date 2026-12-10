@@ -255,20 +255,33 @@ const TERM_GRACE: Duration = Duration::from_secs(2);
 fn reap(child: &mut std::process::Child, pid: libc::pid_t) -> Option<std::process::ExitStatus> {
     kill_group(pid, libc::SIGTERM);
     let deadline = std::time::Instant::now() + TERM_GRACE;
-    let mut status = None;
+    // Observe exit without reaping. The child PID stays reserved until the
+    // final group signal, even when the leader exits before its descendants.
     while std::time::Instant::now() < deadline {
-        match child.try_wait() {
-            Ok(Some(s)) => {
-                status = Some(s);
-                break;
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: waitid writes to a valid siginfo_t for our own child.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as _,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
             }
-            Ok(None) => thread::sleep(POLL),
-            Err(_) => break,
+            break;
         }
+        // SAFETY: waitid succeeded and the output was zero-initialized.
+        if unsafe { info.assume_init().si_pid() } != 0 {
+            break;
+        }
+        thread::sleep(POLL);
     }
-    // ESRCH (group already gone) is ignored by `kill_group`.
     kill_group(pid, libc::SIGKILL);
-    status.or_else(|| child.wait().ok())
+    child.wait().ok()
 }
 
 fn kill_group(pid: libc::pid_t, signal: libc::c_int) {
@@ -409,6 +422,13 @@ mod tests {
             .parse()
             .unwrap();
         let gone = |pid: libc::pid_t| {
+            // A dead orphan may remain a zombie until PID 1 reaps it.
+            if fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit_once(") ")
+                    .is_some_and(|(_, fields)| fields.starts_with("Z "))
+            }) {
+                return true;
+            }
             // SAFETY: signal 0 only probes for existence.
             let r = unsafe { libc::kill(pid, 0) };
             r == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)

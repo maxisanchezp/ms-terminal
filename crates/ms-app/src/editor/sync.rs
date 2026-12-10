@@ -132,10 +132,57 @@ fn probe(path: &std::path::Path) -> Probe {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteMode {
+    Auto,
+    Manual,
+    ConfirmedOverwrite,
+}
+
 enum Job {
+    AutoConflict(Banner),
     NeedsConfirm,
     Written(DiskState),
     Failed(String),
+}
+
+fn write_buffer(
+    path: &std::path::Path,
+    bytes: &[u8],
+    mode: WriteMode,
+    known: DiskState,
+    known_hash: Option<u64>,
+) -> Job {
+    if mode != WriteMode::ConfirmedOverwrite {
+        let now = match observe(path) {
+            Ok(now) => now,
+            Err(e) => return Job::Failed(e.to_string()),
+        };
+        match now {
+            None if mode == WriteMode::Auto => return Job::AutoConflict(Banner::Deleted),
+            Some(seen)
+                if observed_save_decision(&known, known_hash, Some(&seen))
+                    == SaveDecision::ConfirmOverwrite =>
+            {
+                return if mode == WriteMode::Auto {
+                    Job::AutoConflict(Banner::Changed {
+                        state: seen.state,
+                        hash: seen.hash,
+                    })
+                } else {
+                    Job::NeedsConfirm
+                };
+            }
+            _ => {}
+        }
+    }
+    if let Err(e) = atomic_write(path, bytes) {
+        return Job::Failed(e.to_string());
+    }
+    Job::Written(DiskState::read(path).unwrap_or(DiskState {
+        mtime: None,
+        len: bytes.len() as u64,
+    }))
 }
 
 impl EditorView {
@@ -185,6 +232,7 @@ impl EditorView {
     /// background, then decide.
     pub(super) fn on_disk_event(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Body::Text { meta, .. } = &self.body else {
+            self.retry_if_notice(window, cx);
             return;
         };
         if !self.gate.on_event() {
@@ -338,11 +386,12 @@ impl EditorView {
 
     /// Banner button: keep the buffer, and treat the file as it is now as the
     /// one we know, so the next save doesn't ask about this change again.
-    pub(super) fn keep_mine(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn keep_mine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Banner::Changed { state, hash }) = self.banner.take()
             && let Body::Text { meta, .. } = &mut self.body
         {
             meta.adopt_disk(state, hash);
+            self.schedule_auto_save(window, cx);
         }
         cx.notify();
     }
@@ -378,14 +427,21 @@ impl EditorView {
         }
         let (tx, rx) = smol::channel::bounded(1);
         self.waiters.push(tx);
-        if let SaveAction::BeginWrite { overwrite } = self.step_save(SaveEvent::Request) {
-            self.begin_save(overwrite, window, cx);
-        }
+        self.request_save(window, cx);
         cx.spawn(async move |_, _| {
             rx.recv()
                 .await
                 .unwrap_or_else(|_| SaveResult::Failed("the editor was closed".to_string()))
         })
+    }
+
+    /// Ctrl+S needs only one failure notification per completed batch.
+    pub(super) fn request_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.body, Body::Text { .. })
+            && let SaveAction::BeginWrite { overwrite } = self.step_save(SaveEvent::Request)
+        {
+            self.begin_save(overwrite, window, cx);
+        }
     }
 
     /// Feed one event to `save_step` and store the new state and queued flag.
@@ -400,6 +456,24 @@ impl EditorView {
     ///
     /// `overwrite`: the user already agreed to replace a newer disk version.
     fn begin_save(&mut self, overwrite: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.write(
+            if overwrite {
+                WriteMode::ConfirmedOverwrite
+            } else {
+                WriteMode::Manual
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn start_auto_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let SaveAction::BeginWrite { .. } = self.step_save(SaveEvent::Request) {
+            self.write(WriteMode::Auto, window, cx);
+        }
+    }
+
+    fn write(&mut self, mode: WriteMode, window: &mut Window, cx: &mut Context<Self>) {
         let Body::Text { state, meta } = &self.body else {
             self.save_state = SaveState::Idle;
             self.resave_queued = false;
@@ -410,36 +484,21 @@ impl EditorView {
         let text = state.read(cx).value().to_string();
         let bytes = meta.disk_text(&text).into_bytes();
         let hash = hash_bytes(&bytes);
-        let path = meta.path.clone();
+        let paths = cx
+            .global::<crate::app_state::AppState>()
+            .editor_paths
+            .clone();
         let (known, known_hash) = (meta.disk, meta.disk_hash);
         cx.spawn_in(window, async move |this, cx| {
+            let _saving = paths.read().await;
+            let Ok(path) = this.update(cx, |editor, _| editor.path.clone()) else {
+                return;
+            };
             // Check and write in one job: the window between them is the
             // stat-to-rename race, kept as small as it can be.
             let job = cx
                 .background_executor()
-                .spawn(async move {
-                    if !overwrite {
-                        match observe(&path) {
-                            Err(e) => return Job::Failed(e.to_string()),
-                            Ok(now) => {
-                                if observed_save_decision(&known, known_hash, now.as_ref())
-                                    == SaveDecision::ConfirmOverwrite
-                                {
-                                    return Job::NeedsConfirm;
-                                }
-                            }
-                        }
-                    }
-                    if let Err(e) = atomic_write(&path, &bytes) {
-                        return Job::Failed(e.to_string());
-                    }
-                    // The write succeeded: a failing stat must not turn that
-                    // into a failed save.
-                    Job::Written(DiskState::read(&path).unwrap_or(DiskState {
-                        mtime: None,
-                        len: bytes.len() as u64,
-                    }))
-                })
+                .spawn(async move { write_buffer(&path, &bytes, mode, known, known_hash) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.finish_write(job, &text, hash, window, cx);
@@ -471,6 +530,18 @@ impl EditorView {
                     _ => self.finish_save(SaveResult::Saved, window, cx),
                 }
             }
+            Job::AutoConflict(banner) => {
+                self.banner = Some(banner);
+                cx.notify();
+                // A manual request may have arrived while the background check ran.
+                let manual = self.resave_queued;
+                self.step_save(SaveEvent::WriteFailed);
+                if manual {
+                    self.request_save(window, cx);
+                } else {
+                    self.finish_save(SaveResult::Declined, window, cx);
+                }
+            }
             Job::NeedsConfirm => {
                 self.step_save(SaveEvent::NeedsConfirm);
                 self.ask_overwrite(window, cx);
@@ -486,6 +557,15 @@ impl EditorView {
     /// at any disk events that arrived meanwhile.
     fn finish_save(&mut self, result: SaveResult, window: &mut Window, cx: &mut Context<Self>) {
         self.gate.save_finished();
+        // Close/quit waiters already report their own failures.
+        if self.waiters.is_empty()
+            && let SaveResult::Failed(error) = &result
+        {
+            window.push_notification(
+                Notification::error(format!("Couldn't save {}: {error}", file_name(&self.path))),
+                cx,
+            );
+        }
         self.finish_waiters(result);
         self.run_pending_recheck(window, cx);
     }
@@ -576,6 +656,30 @@ mod tests {
     use std::prelude::v1::test;
 
     use super::*;
+
+    #[test]
+    fn auto_save_writes_edits_and_preserves_external_changes_and_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes");
+        std::fs::write(&path, b"first").unwrap();
+        let known = observe(&path).unwrap().unwrap();
+        let write = |mode| write_buffer(&path, b"edited", mode, known.state, known.hash);
+        assert!(matches!(write(WriteMode::Auto), Job::Written(_)));
+        assert_eq!(std::fs::read(&path).unwrap(), b"edited");
+        std::fs::write(&path, b"other").unwrap();
+        assert!(matches!(
+            write(WriteMode::Auto),
+            Job::AutoConflict(Banner::Changed { .. })
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), b"other");
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            write(WriteMode::Auto),
+            Job::AutoConflict(Banner::Deleted)
+        ));
+        assert!(!path.exists());
+        assert!(matches!(write(WriteMode::Manual), Job::Written(_)));
+    }
 
     const BEGIN: SaveAction = SaveAction::BeginWrite { overwrite: false };
 

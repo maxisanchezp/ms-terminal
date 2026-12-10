@@ -1,5 +1,6 @@
 mod actions;
 mod app_state;
+mod dock_tabs;
 mod editor;
 mod explorer;
 mod git;
@@ -10,6 +11,7 @@ mod metrics;
 mod name_prompt;
 mod palette;
 mod picker;
+mod preferences;
 mod project_search;
 mod recovery;
 mod sidebar;
@@ -27,23 +29,42 @@ use ms_config::{config_dir, state_dir};
 use ms_files::RecoveryStore;
 use workspace::Workspace;
 
+struct MainWindow(AnyWindowHandle);
+impl Global for MainWindow {}
+
 fn main() {
     let dir = config_dir();
-    let (state, startup_notes) = AppState::load(dir.as_deref());
+    let (state, mut startup_notes) = AppState::load(dir.as_deref());
+    let recovery = state_dir().and_then(|d| {
+        let root = d.join("recovery");
+        if let Err(e) = RecoveryStore::visit_leftovers(&root, |store| {
+            let n = store.list()?.len();
+            if n > 0 {
+                startup_notes.push(recovery::startup_notice(store.dir(), n));
+            }
+            if let Some(path) = store.failure_log() {
+                startup_notes.push(format!(
+                    "Some unsaved edits could not be backed up. See {}",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }) {
+            startup_notes.push(format!("Could not list recovery backups: {e}"));
+        }
+        RecoveryStore::session(&root)
+            .map_err(|e| {
+                startup_notes.push(format!("Unsaved edits cannot be backed up: {e}"));
+            })
+            .ok()
+    });
     for note in &startup_notes {
         eprintln!("ms-terminal: {note}");
     }
-
-    // Backups left by an earlier session, read before this one writes any.
-    let leftovers = state_dir().and_then(|d| {
-        let store = RecoveryStore::new(d.join("recovery"));
-        let n = store.list().ok()?.len();
-        (n > 0).then(|| recovery::startup_notice(store.dir(), n))
-    });
     let signals = recovery::watch_signals();
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.set_quit_mode(QuitMode::LastWindowClosed);
@@ -56,15 +77,25 @@ fn main() {
             }
             InputRouter::install(cx);
             let options = WindowOptions {
+                window_background: crate::theme_apply::window_backdrop(
+                    &cx.global::<AppState>().theme,
+                ),
                 window_min_size: Some(size(px(480.), px(300.))),
                 window_decorations: Some(WindowDecorations::Client),
                 app_id: Some("ms-terminal".into()),
                 ..TitleBar::window_options()
             };
             let (window, workspace) = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| Workspace::new(window, cx))
+                cx.new(|cx| Workspace::new(recovery, window, cx))
             })
             .expect("open window");
+            cx.set_global(MainWindow(window));
+            cx.on_window_closed(move |cx, id| {
+                if id == window.window_id() {
+                    cx.quit();
+                }
+            })
+            .detach();
             // The focused workspace handles Quit itself; this catches it when
             // focus is elsewhere (a dialog). Deferred: the window is busy
             // dispatching the action right now.
@@ -74,6 +105,7 @@ fn main() {
                 let workspace = workspace.clone();
                 cx.defer(move |cx| {
                     let _ = window.update(cx, |_, window, cx| {
+                        window.activate_window();
                         let _ = workspace.update(cx, |ws, cx| ws.quit_requested(window, cx));
                     });
                 });
@@ -94,8 +126,6 @@ fn main() {
                 })
                 .detach();
             }
-            let mut startup_notes = startup_notes;
-            startup_notes.extend(leftovers);
             live_config::push_notes(startup_notes, cx);
             if let Some(dir) = dir {
                 live_config::start(dir, cx);

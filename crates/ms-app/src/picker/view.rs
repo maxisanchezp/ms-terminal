@@ -278,16 +278,17 @@ impl FilePicker {
             let workspace = init.workspace;
             cx.spawn_in(window, async move |this, cx| {
                 let walk_cancel = cancel.clone();
+                let walk_root = root.clone();
                 let listing = cx
                     .background_executor()
-                    .spawn(async move { list_files(&root, &walk_cancel) })
+                    .spawn(async move { list_files(&walk_root, &walk_cancel) })
                     .await;
                 // A cancelled walk is partial: never show it, never cache it.
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
                 let files = Arc::new(listing);
-                let _ = workspace.update(cx, |ws, _| ws.store_file_cache(files.clone()));
+                let _ = workspace.update(cx, |ws, _| ws.store_file_cache(&root, files.clone()));
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.list.update(cx, |state, cx| {
                         state.delegate_mut().set_files(files, window, cx);

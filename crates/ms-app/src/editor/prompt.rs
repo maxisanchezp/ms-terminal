@@ -72,6 +72,7 @@ pub fn open(
 
     let guard = cx.new(|_| Guard);
     let release_slot = slot.clone();
+    let owner = window.window_handle();
     cx.observe_release(&guard, move |_, cx| {
         // Already answered: the flag may belong to a newer prompt by now.
         let Some(pending) = release_slot.borrow_mut().take() else {
@@ -79,9 +80,7 @@ pub fn open(
         };
         cx.set_global(OpenFlag(false));
         cx.defer(move |cx| {
-            if let Some(handle) = cx.windows().first().copied() {
-                let _ = handle.update(cx, |_, window, cx| (pending.on_done)(None, window, cx));
-            }
+            let _ = owner.update(cx, |_, window, cx| (pending.on_done)(None, window, cx));
         });
     })
     .detach();

@@ -6,6 +6,7 @@
 //! runs once the current one is done.
 
 use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -14,12 +15,12 @@ use std::time::Duration;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::chart::BarChart;
-use gpui_kit::component::description_list::DescriptionList;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, IconName, Selectable as _, Sizable as _};
 use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ms_usage::{
     Availability, LimitWindow, LimitsFetcher, RefreshOptions, Row, Summary, Tokens, Tool,
@@ -57,14 +58,37 @@ fn plan_refresh(in_flight: bool) -> Refresh {
     }
 }
 
+struct UsageUpdate {
+    reports: Vec<ToolReport>,
+    limits_due: Option<(LimitsFetcher, i64)>,
+}
+
+fn read_usage(engine: &Mutex<UsageEngine>, opts: RefreshOptions) -> Option<UsageUpdate> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
+        let reports = engine.refresh(now_ms, &chrono::Local, opts);
+        let limits_due = engine
+            .claude_limits_due(now_ms, opts)
+            .map(|fetcher| (fetcher, now_ms));
+        UsageUpdate {
+            reports,
+            limits_due,
+        }
+    }))
+    .ok()
+}
+
 pub struct UsageView {
     /// `None` when `$HOME` is unset: nothing can be read.
     engine: Option<Arc<Mutex<UsageEngine>>>,
     reports: Option<Vec<ToolReport>>,
     tool: Tool,
+    show_details: bool,
     /// `$HOME`, resolved once, for shortening paths.
     home: Option<PathBuf>,
     updated_at: Option<i64>,
+    refresh_failed: bool,
     in_flight: bool,
     pending_force: bool,
     refresh_task: Task<()>,
@@ -106,8 +130,10 @@ impl UsageView {
             engine,
             reports: None,
             tool: Tool::ClaudeCode,
+            show_details: false,
             home: std::env::var_os("HOME").map(PathBuf::from),
             updated_at: None,
+            refresh_failed: false,
             in_flight: false,
             pending_force: false,
             refresh_task: Task::ready(()),
@@ -148,36 +174,25 @@ impl UsageView {
             force,
         };
         self.refresh_task = cx.spawn(async move |this, cx| {
-            let (reports, due) = cx
-                .background_spawn(async move {
-                    let now_ms = chrono::Utc::now().timestamp_millis();
-                    // A poisoned lock only means an earlier refresh panicked.
-                    let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
-                    let reports = engine.refresh(now_ms, &chrono::Local, opts);
-                    let due = engine.claude_limits_due(now_ms, opts);
-                    (reports, due.map(|fetcher| (fetcher, now_ms)))
-                })
+            let result = cx
+                .background_spawn(async move { read_usage(&engine, opts) })
                 .await;
-            let _ = this.update(cx, |this, cx| this.apply(reports, due, cx));
+            let _ = this.update(cx, |this, cx| {
+                this.in_flight = false;
+                this.refresh_failed = result.is_none();
+                if let Some(update) = result {
+                    this.reports = Some(update.reports);
+                    this.updated_at = Some(chrono::Utc::now().timestamp_millis());
+                    if let Some((fetcher, now_ms)) = update.limits_due {
+                        this.fetch_claude_limits(fetcher, now_ms, cx);
+                    }
+                }
+                cx.notify();
+                if std::mem::take(&mut this.pending_force) {
+                    this.refresh(true, cx);
+                }
+            });
         });
-    }
-
-    fn apply(
-        &mut self,
-        reports: Vec<ToolReport>,
-        due: Option<(LimitsFetcher, i64)>,
-        cx: &mut Context<Self>,
-    ) {
-        self.reports = Some(reports);
-        self.updated_at = Some(chrono::Utc::now().timestamp_millis());
-        self.in_flight = false;
-        if let Some((fetcher, now_ms)) = due {
-            self.fetch_claude_limits(fetcher, now_ms, cx);
-        }
-        cx.notify();
-        if std::mem::take(&mut self.pending_force) {
-            self.refresh(true, cx);
-        }
     }
 }
 
@@ -191,7 +206,8 @@ impl UsageView {
         self.limits_task = cx.spawn(async move |this, cx| {
             let shown = cx
                 .background_spawn(async move {
-                    let result = fetcher(now_ms);
+                    let result = catch_unwind(AssertUnwindSafe(|| fetcher(now_ms)))
+                        .unwrap_or(Err(ms_usage::LimitsError::BadResponse));
                     let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
                     engine.record_claude_limits(result)
                 })
@@ -317,36 +333,45 @@ fn limit_row(ix: usize, w: &LimitWindow, now_s: i64, cx: &App) -> impl IntoEleme
         .child(muted(limit_line(&status), cx))
 }
 
-fn totals(summary: &Summary, cx: &App) -> DescriptionList {
-    let muted_fg = cx.theme().muted_foreground;
-    let item = |label: &'static str, t: &Tokens| {
-        let value = v_flex()
-            .child(format!("{} tokens", format_tokens(t.fresh())))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted_fg)
-                    .child(token_breakdown(t)),
-            )
-            .into_any_element();
-        (label, value)
-    };
-    let mut list = DescriptionList::vertical().bordered(false).columns(3);
-    for (label, value) in [
-        item("Today", &summary.today),
-        item("Last 7 days", &summary.last_7_days),
-        item("Last 30 days", &summary.last_30_days),
-    ] {
-        list = list.item(label, value, 1);
-    }
-    list
+fn totals(summary: &Summary, details: bool, cx: &App) -> Div {
+    h_flex().flex_wrap().gap_4().children(
+        [
+            ("Today", &summary.today),
+            ("Last 7 days", &summary.last_7_days),
+            ("Last 30 days", &summary.last_30_days),
+        ]
+        .map(|(label, tokens)| {
+            v_flex()
+                .flex_1()
+                .min_w(px(126.))
+                .gap_1()
+                .child(muted(label, cx))
+                .child(
+                    div()
+                        .text_xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("{} tokens", format_tokens(tokens.fresh()))),
+                )
+                .when(details, |col| {
+                    col.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(token_breakdown(tokens)),
+                    )
+                })
+        }),
+    )
 }
 
-fn daily_chart(summary: &Summary) -> Option<impl IntoElement> {
+fn daily_chart(summary: &Summary, cx: &App) -> Option<impl IntoElement> {
     if summary.daily.is_empty() {
         return None;
     }
+    let accent = cx.theme().primary;
     let chart = BarChart::new(summary.daily.clone())
+        .fill(move |_, _, _, _| accent)
+        .band_tick_count(5)
         .band(|d| day_label(d.date))
         .value(|d| d.tokens.fresh() as f64)
         .tooltip_value(|_, v| format_tokens(v as u64).into());
@@ -374,6 +399,7 @@ fn rows_table(title: &str, rows: &[Row], home: Option<&Path>, paths: bool, cx: &
         };
         h_flex()
             .gap_2()
+            .py_1()
             .text_sm()
             .child(div().flex_1().min_w_0().truncate().child(name))
             .child(cell(format_tokens(r.tokens.input)))
@@ -381,17 +407,19 @@ fn rows_table(title: &str, rows: &[Row], home: Option<&Path>, paths: bool, cx: &
             .child(cell(format_tokens(r.tokens.cache_read)))
             .child(cell(format_tokens(r.tokens.cache_write)))
     });
-    v_flex()
-        .gap_1()
-        .child(section_title(title, cx))
-        .child(header)
-        .children(body)
+    v_flex().gap_1().child(section_title(title, cx)).child(
+        div()
+            .id(("usage-table", usize::from(paths)))
+            .w_full()
+            .overflow_x_scroll()
+            .child(v_flex().min_w(px(520.)).child(header).children(body)),
+    )
 }
 
 impl UsageView {
     fn tool_body(&self, report: &ToolReport, now_s: i64, cx: &App) -> Div {
         let theme = cx.theme();
-        let mut col = v_flex().gap_4();
+        let mut col = v_flex().gap_6();
         match &report.availability {
             Availability::NotFound(p) => {
                 let shown = tilde(&p.to_string_lossy(), self.home.as_deref());
@@ -406,7 +434,7 @@ impl UsageView {
             Availability::Ready => {}
         }
 
-        if !report.limits.is_empty() || report.limits_note.is_some() {
+        if !report.limits.is_empty() || (self.show_details && report.limits_note.is_some()) {
             let mut limits = v_flex().gap_3().child(section_title("Limits", cx));
             if report.tool == Tool::ClaudeCode && !report.limits.is_empty() {
                 limits = limits
@@ -425,14 +453,17 @@ impl UsageView {
         if matches!(report.availability, Availability::Ready) && summary.last_30_days.is_zero() {
             return col.child(muted("No usage recorded in the last 30 days.", cx));
         }
-        col = col.child(totals(summary, cx));
-        if let Some(chart) = daily_chart(summary) {
+        col = col.child(totals(summary, self.show_details, cx));
+        if let Some(chart) = daily_chart(summary, cx) {
             col = col.child(
                 v_flex()
                     .gap_2()
-                    .child(section_title("Daily, last 30 days (input + output)", cx))
+                    .child(section_title("Daily tokens · Last 30 days", cx))
                     .child(chart),
             );
+        }
+        if !self.show_details {
+            return col;
         }
         let home = self.home.as_deref();
         if !summary.by_model.is_empty() {
@@ -482,7 +513,10 @@ impl Render for UsageView {
             })
         });
         let header = h_flex()
-            .p_3()
+            .flex_wrap()
+            .flex_shrink_0()
+            .px_5()
+            .py_3()
             .gap_3()
             .items_center()
             .justify_between()
@@ -491,10 +525,21 @@ impl Render for UsageView {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .children(updated.map(|u| muted(u, cx)))
+                    .child(
+                        Button::new("usage-details")
+                            .label("Details")
+                            .ghost()
+                            .small()
+                            .selected(self.show_details)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_details = !this.show_details;
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         Button::new("usage-refresh")
                             .label("Refresh")
+                            .tooltip(updated.unwrap_or_else(|| "Refresh usage".into()))
                             .ghost()
                             .small()
                             .on_click(cx.listener(|this, _, _, cx| this.refresh(true, cx))),
@@ -512,6 +557,8 @@ impl Render for UsageView {
             .and_then(|rs| rs.iter().find(|r| r.tool == self.tool))
         {
             self.tool_body(report, now_s, cx)
+        } else if self.refresh_failed {
+            div()
         } else {
             muted("Loading usage…", cx)
         };
@@ -535,8 +582,15 @@ impl Render for UsageView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px_3()
-                    .pb_3()
+                    .px_5()
+                    .pt_2()
+                    .pb_5()
+                    .when(self.refresh_failed, |el| {
+                        el.child(muted(
+                            "Usage refresh failed. Retrying on the next update.",
+                            cx,
+                        ))
+                    })
                     .child(content),
             )
     }
@@ -547,6 +601,34 @@ mod tests {
     use std::prelude::v1::test;
 
     use super::*;
+
+    #[test]
+    fn refresh_can_retry_a_panicking_provider() {
+        struct PanicOnce(bool);
+        impl ms_usage::Provider for PanicOnce {
+            fn tool(&self) -> Tool {
+                Tool::Codex
+            }
+            fn refresh(&mut self) -> Availability {
+                assert!(!std::mem::take(&mut self.0), "injected provider failure");
+                Availability::Ready
+            }
+            fn records(&self) -> &[ms_usage::UsageRecord] {
+                &[]
+            }
+        }
+        let engine = Mutex::new(UsageEngine::with_parts(
+            vec![Box::new(PanicOnce(true))],
+            Arc::new(|_| Ok(Vec::new())),
+        ));
+        let opts = RefreshOptions {
+            force: true,
+            claude_limits_opt_in: false,
+        };
+        assert!(read_usage(&engine, opts).is_none());
+        let update = read_usage(&engine, opts).expect("retry recovers");
+        assert_eq!(update.reports[0].availability, Availability::Ready);
+    }
 
     #[test]
     fn a_refresh_during_a_refresh_is_queued() {

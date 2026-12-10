@@ -29,6 +29,7 @@ pub struct UsageSettings {
 #[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
 #[serde(default)]
 pub struct EditorSettings {
+    pub auto_save: bool,
     pub soft_wrap: bool,
     pub tab_size: u8,
     pub line_numbers: bool,
@@ -37,6 +38,7 @@ pub struct EditorSettings {
 impl Default for EditorSettings {
     fn default() -> Self {
         Self {
+            auto_save: false,
             soft_wrap: false,
             tab_size: 4,
             line_numbers: true,
@@ -190,11 +192,19 @@ mod tests {
     #[test]
     fn editor_settings_defaults_and_validation() {
         let d = Settings::default().editor;
+        assert!(!d.auto_save);
         assert!(!d.soft_wrap);
         assert_eq!(d.tab_size, 4);
         assert!(d.line_numbers);
 
         let s = parse_settings(r#"{"editor":{"soft_wrap":true}}"#).unwrap();
+        assert!(!s.editor.auto_save);
+        assert!(
+            parse_settings(r#"{"editor":{"auto_save":true}}"#)
+                .unwrap()
+                .editor
+                .auto_save
+        );
         assert!(s.editor.soft_wrap);
         assert_eq!(s.editor.tab_size, 4);
         assert!(s.editor.line_numbers);

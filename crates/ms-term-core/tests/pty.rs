@@ -75,6 +75,23 @@ fn cwd_option_is_respected() {
     }));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn local_shell_directory_follows_cd_without_osc7() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let child = root.join("nested folder");
+    std::fs::create_dir(&child).unwrap();
+    let mut options = sh("while read -r dir; do cd \"$dir\" || exit 1; done");
+    options.cwd = Some(root.clone());
+    let terminal = TerminalHandle::spawn(options, || {}).unwrap();
+    assert_eq!(terminal.shell_cwd().as_ref(), Some(&root));
+    terminal.write(b"nested folder\r".to_vec());
+    assert!(wait_until(|| terminal.shell_cwd().as_ref() == Some(&child)));
+    terminal.write(b"..\r".to_vec());
+    assert!(wait_until(|| terminal.shell_cwd().as_ref() == Some(&root)));
+}
+
 #[test]
 fn env_advertises_truecolor() {
     let h = TerminalHandle::spawn(sh("printf $COLORTERM; sleep 1"), || {}).unwrap();

@@ -15,7 +15,7 @@ use crate::theme_apply::apply_theme;
 
 /// Show each text as a notification on the first window.
 pub fn push_notes(notes: Vec<String>, cx: &mut App) {
-    let Some(window) = cx.windows().into_iter().next() else {
+    let Some(window) = cx.try_global::<crate::MainWindow>().map(|w| w.0) else {
         return;
     };
     for note in notes {
@@ -71,7 +71,7 @@ pub fn start(dir: PathBuf, cx: &mut App) {
 }
 
 /// Reload what changed and refresh the UI. Returns notification texts.
-fn apply(change: ConfigChange, dir: &Path, cx: &mut App) -> Vec<String> {
+pub(crate) fn apply(change: ConfigChange, dir: &Path, cx: &mut App) -> Vec<String> {
     let state = cx.global_mut::<AppState>();
     let (reload, restyle) = match change {
         ConfigChange::Settings => {
@@ -90,6 +90,9 @@ fn apply(change: ConfigChange, dir: &Path, cx: &mut App) -> Vec<String> {
     }
     if change == ConfigChange::Settings && reload.changed {
         apply_settings_to_all(cx);
+    }
+    if change == ConfigChange::Keymap && reload.changed {
+        cx.refresh_windows();
     }
     reload.notes
 }

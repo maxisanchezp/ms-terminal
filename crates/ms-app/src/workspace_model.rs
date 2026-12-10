@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 /// cwd for a new terminal: the directory it inherits (the focused terminal's
-/// last OSC 7 one), else the workspace root.
+/// last known one), else the workspace root.
 pub fn new_terminal_cwd(inherited: Option<&Path>, root: &Path) -> PathBuf {
     inherited.unwrap_or(root).to_path_buf()
 }
@@ -77,7 +77,7 @@ pub fn next_index(len: usize, current: usize, forward: bool) -> usize {
     }
 }
 
-/// Smallest and largest terminal font size, in points.
+/// Smallest and largest pane font size, in points.
 pub const MIN_FONT_SIZE: f32 = 6.0;
 pub const MAX_FONT_SIZE: f32 = 72.0;
 
@@ -125,15 +125,9 @@ pub fn should_quit_when_closed(remaining: &[TabKind]) -> bool {
         .any(|k| matches!(k, TabKind::Terminal | TabKind::Editor))
 }
 
-/// Indices of the diff tabs whose repository top belongs to another tree than
-/// `new_root`: neither containing it, equal to it, nor inside it.
-pub fn stale_diff_tabs(repo_tops: &[PathBuf], new_root: &Path) -> Vec<usize> {
-    repo_tops
-        .iter()
-        .enumerate()
-        .filter(|(_, top)| !new_root.starts_with(top) && !top.starts_with(new_root))
-        .map(|(i, _)| i)
-        .collect()
+/// A diff belongs to another tree when neither canonical path contains the other.
+pub fn stale_diff_repo(top: &Path, new_root: &Path) -> bool {
+    !new_root.starts_with(top) && !top.starts_with(new_root)
 }
 
 /// Which panel the left sidebar shows.
@@ -409,21 +403,12 @@ mod tests {
 
     #[test]
     fn stale_diff_tabs_cases() {
-        let tops = [PathBuf::from("/w/a"), PathBuf::from("/w/b")];
-        // Same root as a repo: nothing is stale for it, the sibling is.
-        assert_eq!(stale_diff_tabs(&tops, Path::new("/w/a")), vec![1]);
-        // New root inside a repo.
-        assert_eq!(
-            stale_diff_tabs(&[PathBuf::from("/w/a")], Path::new("/w/a/src")),
-            Vec::<usize>::new()
-        );
-        // Repo inside the new root.
-        assert_eq!(stale_diff_tabs(&tops, Path::new("/w")), Vec::<usize>::new());
-        // A sibling repo is stale; a name prefix is not an ancestor.
-        assert_eq!(stale_diff_tabs(&tops, Path::new("/x")), vec![0, 1]);
-        assert_eq!(
-            stale_diff_tabs(&[PathBuf::from("/w/ab")], Path::new("/w/a")),
-            vec![0]
-        );
+        let top = Path::new("/w/a");
+        for related in ["/w", "/w/a", "/w/a/src"] {
+            assert!(!stale_diff_repo(top, Path::new(related)));
+        }
+        for unrelated in ["/w/b", "/x", "/w/ab"] {
+            assert!(stale_diff_repo(top, Path::new(unrelated)));
+        }
     }
 }

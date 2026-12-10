@@ -17,6 +17,10 @@ fn hex(c: Rgb8) -> String {
     format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b)
 }
 
+fn light_surface(c: Rgb8) -> bool {
+    (299 * u32::from(c.r) + 587 * u32::from(c.g) + 114 * u32::from(c.b)) >= 128_000
+}
+
 /// The kit's `HighlightTheme` JSON for `theme` (Zed-compatible format; keys
 /// confirmed against `gpui-component-0.11.0/src/highlighter/registry.rs`).
 pub fn highlight_theme_json(theme: &ThemeDef) -> serde_json::Value {
@@ -68,7 +72,7 @@ pub fn highlight_theme_json(theme: &ThemeDef) -> serde_json::Value {
     put(&["attribute", "label"], sx.attribute, false);
     json!({
         "name": theme.name,
-        "appearance": "dark",
+        "appearance": if light_surface(ui.background) { "light" } else { "dark" },
         "style": {
             "editor.background": hex(ui.background),
             "editor.foreground": hex(ui.foreground),
@@ -81,10 +85,26 @@ pub fn highlight_theme_json(theme: &ThemeDef) -> serde_json::Value {
     })
 }
 
-/// Force dark mode and overwrite gpui-kit colours so no light surface remains.
+pub(crate) fn window_backdrop(theme: &ThemeDef) -> WindowBackgroundAppearance {
+    if theme.glass {
+        WindowBackgroundAppearance::Blurred
+    } else {
+        WindowBackgroundAppearance::Opaque
+    }
+}
+
+/// Match native controls and application surfaces to the selected palette.
 pub fn apply_theme(theme: &ThemeDef, settings: &Settings, cx: &mut App) {
     // Mode first; `update` after, because changing mode reloads colours.
-    Theme::change(ThemeMode::Dark, None, cx);
+    Theme::change(
+        if light_surface(theme.ui.background) {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        },
+        None,
+        cx,
+    );
     let ui = theme.ui;
     let (bg, panel, fg) = (hsla(ui.background), hsla(ui.panel), hsla(ui.foreground));
     let (border, muted_fg) = (hsla(ui.border), hsla(ui.muted_foreground));
@@ -103,21 +123,51 @@ pub fn apply_theme(theme: &ThemeDef, settings: &Settings, cx: &mut App) {
     let font_size = settings.terminal_font_size;
     Theme::update(cx, |t| {
         let c = &mut t.colors;
-        c.background = bg;
+        // The root supplies the dark tint. Child chrome adds a lighter wash.
+        c.background = if theme.glass { bg.opacity(0.72) } else { bg };
+        let chrome = if theme.glass {
+            panel.opacity(0.45)
+        } else {
+            panel
+        };
         c.foreground = fg;
         c.border = border;
         c.muted_foreground = muted_fg;
         c.selection = selection;
         c.primary = accent;
+        c.primary_foreground = if light_surface(ui.accent) {
+            rgb(0x101318).into()
+        } else {
+            rgb(0xfafafa).into()
+        };
+        let hover = panel.blend(fg.opacity(0.08));
+        c.accent = selection;
+        c.accent_foreground = fg;
+        c.secondary = panel;
+        c.secondary_foreground = fg;
+        c.secondary_hover = hover;
+        c.secondary_active = selection;
+        c.button_secondary = panel;
+        c.button_secondary_foreground = fg;
+        c.button_secondary_hover = hover;
+        c.button_secondary_active = selection;
+        c.button_primary = accent;
+        c.button_primary_foreground = c.primary_foreground;
+        c.button_primary_hover = accent.blend(c.primary_foreground.opacity(0.08));
+        c.button_primary_active = accent.blend(c.primary_foreground.opacity(0.14));
+        c.tab_bar_segmented = panel;
+        c.sidebar_accent = selection;
+        c.sidebar_accent_foreground = fg;
+        c.ring = accent;
         c.caret = caret;
         // Panel surfaces.
         c.popover = panel;
-        c.sidebar = panel;
+        c.sidebar = chrome;
         c.sidebar_border = border;
         c.sidebar_foreground = fg;
-        c.title_bar = panel;
+        c.title_bar = chrome;
         c.title_bar_border = border;
-        c.tab_bar = panel;
+        c.tab_bar = chrome;
         c.tab = panel;
         c.tab_active = bg;
         c.tab_foreground = muted_fg;
@@ -125,7 +175,7 @@ pub fn apply_theme(theme: &ThemeDef, settings: &Settings, cx: &mut App) {
         c.list = bg;
         c.list_even = bg;
         c.list_head = panel;
-        c.list_hover = panel;
+        c.list_hover = hover;
         c.list_active = selection;
         c.muted = panel;
         c.popover_foreground = fg;
@@ -133,8 +183,21 @@ pub fn apply_theme(theme: &ThemeDef, settings: &Settings, cx: &mut App) {
         if let Some(ht) = highlight {
             t.highlight_theme = ht;
         }
+        t.cursor_blink = if settings.cursor_blink {
+            Default::default()
+        } else {
+            gpui_kit::component::input::CursorBlink::steady()
+        };
         t.mono_font_family = family.into();
         t.mono_font_size = px(font_size);
+    });
+    let backdrop = window_backdrop(theme);
+    cx.defer(move |cx| {
+        for handle in cx.windows() {
+            let _ = handle.update(cx, |_, window, _| {
+                window.set_background_appearance(backdrop)
+            });
+        }
     });
     cx.refresh_windows();
 }
