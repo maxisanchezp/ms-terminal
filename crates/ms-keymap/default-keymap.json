@@ -51,7 +51,8 @@
       "f2": "explorer::Rename",
       "delete": "explorer::Trash",
       "right": "explorer::Expand",
-      "left": "explorer::Collapse"
+      "left": "explorer::Collapse",
+      "ctrl-h": "explorer::ToggleHiddenFiles"
     }
   },
   {

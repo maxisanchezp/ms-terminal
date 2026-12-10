@@ -33,6 +33,7 @@ pub enum Applied {
 #[derive(Debug)]
 pub struct ExplorerModel {
     root: PathBuf,
+    show_hidden: bool,
     listings: HashMap<PathBuf, Vec<DirEntryInfo>>,
     expanded: HashSet<PathBuf>,
     selected: Option<PathBuf>,
@@ -52,11 +53,26 @@ impl ExplorerModel {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
+            show_hidden: true,
             listings: HashMap::new(),
             expanded: HashSet::new(),
             selected: None,
             rows: Vec::new(),
         }
+    }
+
+    pub fn change_root(&mut self, root: PathBuf) {
+        *self = Self {
+            show_hidden: self.show_hidden,
+            ..Self::new(root)
+        };
+    }
+
+    pub fn toggle_hidden(&mut self) {
+        let before = self.selection_snapshot();
+        self.show_hidden = !self.show_hidden;
+        self.rebuild();
+        self.fix_selection(before);
     }
 
     pub fn root(&self) -> &Path {
@@ -270,6 +286,9 @@ impl ExplorerModel {
             return;
         };
         for e in entries {
+            if !self.show_hidden && e.name.as_encoded_bytes().starts_with(b".") {
+                continue;
+            }
             let is_dir = is_dir_kind(e.kind);
             let expanded = is_dir && self.expanded.contains(&e.path);
             let ignored = ignored || e.ignored;
@@ -312,6 +331,31 @@ mod tests {
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
+    }
+
+    #[test]
+    fn hidden_toggle_filters_subtrees_and_follows_directory_changes() {
+        let mut m = ExplorerModel::new(p("/r"));
+        m.set_listing(
+            &p("/r"),
+            vec![
+                dir("/r", ".config"),
+                file("/r", ".env"),
+                file("/r", "visible"),
+            ],
+        );
+        m.expand(&p("/r/.config"));
+        m.set_listing(&p("/r/.config"), vec![file("/r/.config", "nested")]);
+        m.select(Some(p("/r/.config/nested")));
+        m.toggle_hidden();
+        assert_eq!(m.rows().len(), 1);
+        assert_eq!(m.selected(), Some(Path::new("/r/visible")));
+        m.toggle_hidden();
+        assert_eq!(m.rows().len(), 4);
+        m.toggle_hidden();
+        m.change_root(p("/other"));
+        m.set_listing(&p("/other"), vec![file("/other", ".env")]);
+        assert!(m.rows().is_empty());
     }
 
     /// root{src/{main.rs}, Cargo.toml}

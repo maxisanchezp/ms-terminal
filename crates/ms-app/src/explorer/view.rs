@@ -268,7 +268,7 @@ impl ExplorerView {
 
     /// Show another folder: forget everything about the old one.
     pub fn set_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        self.model = ExplorerModel::new(root);
+        self.model.change_root(root);
         self.generations.clear();
         self.listing_tasks.clear();
         self.watches.clear();
@@ -749,6 +749,11 @@ impl Render for ExplorerView {
         div()
             .key_context("Explorer")
             .track_focus(&self.root_focus)
+            .on_action(cx.listener(|this, _: &act::ToggleHiddenFiles, window, cx| {
+                this.model.toggle_hidden();
+                this.sync_list(window, cx);
+                cx.notify();
+            }))
             .on_action(cx.listener(Self::expand))
             .on_action(cx.listener(Self::collapse))
             .on_action(cx.listener(Self::new_file))
