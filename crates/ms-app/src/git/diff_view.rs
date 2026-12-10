@@ -241,18 +241,18 @@ impl DiffView {
         });
     }
 
-    /// True when keyboard focus is in this tab. Reads the first window, as
+    /// True when keyboard focus is in this tab. Reads the workspace window, as
     /// `apply_loaded` does; no window is threaded into background callbacks.
     fn focused_now(&self, cx: &mut Context<Self>) -> bool {
-        let Some(window) = cx.windows().first().copied() else {
-            return false;
+        let Some(window) = cx.try_global::<crate::MainWindow>().map(|w| w.0) else {
+            return true;
         };
         let root_focus = self.root_focus.clone();
         window
             .update(cx, move |_, window, cx| {
                 root_focus.contains_focused(window, cx)
             })
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
     fn apply(&mut self, generation: u64, loaded: Loaded, cx: &mut Context<Self>) {
@@ -271,8 +271,9 @@ impl DiffView {
                 }
             }
             RefreshAction::Defer => {
-                self.pending = Some(loaded);
-                cx.notify();
+                if self.pending.replace(loaded).is_none() {
+                    cx.notify();
+                }
             }
             RefreshAction::Apply => self.apply_loaded(loaded, cx),
         }
@@ -302,7 +303,8 @@ impl DiffView {
             if let Some(range) = selection {
                 let start =
                     DiffLinePosition::new(range.path().clone(), range.side(), range.start());
-                if state.has_line(&start) {
+                let end = DiffLinePosition::new(range.path().clone(), range.side(), range.end());
+                if state.has_line(&start) && state.has_line(&end) {
                     state.set_selected_lines(Some(range), cx);
                     state.scroll_to_line(start, cx);
                 }
@@ -310,7 +312,7 @@ impl DiffView {
         });
         self.body = Some(body);
         self.shown = Some(fingerprint);
-        if left_files && let Some(window) = cx.windows().first().copied() {
+        if left_files && let Some(window) = cx.try_global::<crate::MainWindow>().map(|w| w.0) {
             let _ = window.update(cx, move |_, window, cx| {
                 if diff_focus.contains_focused(window, cx) {
                     window.focus(&root_focus, cx);

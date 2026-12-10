@@ -86,6 +86,15 @@ impl Keymap {
                 }
                 if let Some((_, action)) = block.bindings.iter().rev().find(|(k, _)| k == keystroke)
                 {
+                    // A terminal pass-through belongs to the shell. In its search field,
+                    // continue to the workspace bindings. An explicit TerminalSearch
+                    // override (including null) has already taken precedence.
+                    if action.is_none()
+                        && ctx == Some("Terminal")
+                        && context_stack.last() == Some(&"TerminalSearch")
+                    {
+                        break;
+                    }
                     return action.as_deref();
                 }
             }
@@ -175,13 +184,16 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_p_opens_file_in_editor_but_passes_through_in_terminal() {
+    fn ctrl_p_opens_file_in_editor_and_terminal() {
         let km = Keymap::defaults();
         assert_eq!(
             km.resolve(&ks("ctrl-p"), &["Workspace", "Editor"]),
             Some("file_finder::Toggle")
         );
-        assert_eq!(km.resolve(&ks("ctrl-p"), &["Workspace", "Terminal"]), None);
+        assert_eq!(
+            km.resolve(&ks("ctrl-p"), &["Workspace", "Terminal"]),
+            Some("file_finder::Toggle")
+        );
     }
 
     #[test]
@@ -251,9 +263,9 @@ mod tests {
     #[test]
     fn user_global_does_not_beat_default_context_block() {
         let km =
-            Keymap::with_user_overrides(&Keymap::defaults(), r#"[{"bindings":{"ctrl-p":"x::Y"}}]"#)
+            Keymap::with_user_overrides(&Keymap::defaults(), r#"[{"bindings":{"ctrl-q":"x::Y"}}]"#)
                 .unwrap();
-        assert_eq!(km.resolve(&ks("ctrl-p"), &["Workspace", "Terminal"]), None);
+        assert_eq!(km.resolve(&ks("ctrl-q"), &["Workspace", "Terminal"]), None);
     }
 
     #[test]

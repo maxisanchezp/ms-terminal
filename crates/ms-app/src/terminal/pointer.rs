@@ -31,11 +31,6 @@ pub fn take_wheel_lines(carry: &mut f32, delta: f32) -> i32 {
     whole
 }
 
-/// The absolute grid line (negative = scrollback) of a viewport row.
-pub fn absolute_line(row: u16, display_offset: usize) -> i32 {
-    i32::from(row) - i32::try_from(display_offset).unwrap_or(i32::MAX)
-}
-
 /// Lines to autoscroll while selecting: `+1` toward history when the pointer
 /// is above `top`, `-1` when below `bottom`, `0` inside.
 pub fn autoscroll_lines(y: f32, top: f32, bottom: f32) -> i32 {
@@ -118,13 +113,6 @@ mod tests {
         assert_eq!(take_wheel_lines(&mut carry, 400.0), 50);
         assert_eq!(take_wheel_lines(&mut carry, -400.0), -50);
         assert_eq!(take_wheel_lines(&mut carry, 3.0), 3);
-    }
-
-    #[test]
-    fn absolute_line_cases() {
-        assert_eq!(absolute_line(3, 0), 3);
-        assert_eq!(absolute_line(0, 5), -5);
-        assert_eq!(absolute_line(4, 2), 2);
     }
 
     #[test]

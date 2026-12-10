@@ -85,7 +85,7 @@ enum Key {
     Dir(PathBuf),
 }
 
-/// Our atomic-save temp files (`.<name>.ms-tmp-<pid>`): never interesting
+/// Our atomic-save temp files (containing `.ms-tmp-`): never interesting
 /// to directory subscribers.
 fn is_save_temp(path: &Path) -> bool {
     path.file_name()

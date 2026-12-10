@@ -13,26 +13,26 @@ Deferred from Plan 3's task and whole-branch reviews. None blocked the merge.
 - **A failed terminal tab** (spawn error state) still accepts Tab focus without doing anything useful.
 
 ## Editor
-- Double-clicking so that the selection collapses to the same primary range leaves the Ctrl+D occurrence tracker stale.
+- Resolved in Plan 7. A double-click resets the Ctrl+D occurrence tracker before the editor handles the selection.
 - `EditorRegistry` prunes dead entries only on register. `apply_settings_to_all` assumes a single window.
-- A queued re-save that fails shows a duplicate failure toast.
-- A notice tab (binary, too large, or a load error) does not recover to text by itself when the file changes. Reopening a notice ignores the requested line.
-- `load_file` has a metadata→open TOCTOU window in which the file could be swapped for a FIFO.
-- `create_new` temp creation fails once on a stale temp left by the same pid. It heals itself on the next save.
-- The unsaved-changes prompt can be raised over an open palette or picker. The same happens with Ctrl+Q.
+- Resolved in Plan 7. Repeated Ctrl+S requests share a single failure notification.
+- Resolved in Plan 7. Notice tabs watch for file changes and apply pending line or search-match navigation when text becomes available.
+- Resolved in Plan 7. File reads validate the opened descriptor and use nonblocking open to handle FIFO replacements.
+- Resolved in Plan 7. Each atomic save owns a unique temporary file in the target directory.
+- [x] Window close and Ctrl+Q dismiss the palette or picker before asking about unsaved edits.
 
 ## Files (ms-files)
-- Mixed line endings are normalised on save (to be documented). Temp names are keyed by pid only. A dangling symlink target gets replaced. There is no directory fsync. Hardlinks and xattrs are not preserved.
+- Mixed line endings are normalised on save (documented in the Plan 3 checklist). Saves follow dangling symlinks and sync the parent directory after replacement. Atomic replacement still breaks hardlink identity and drops extended attributes.
 
 ## Search
 - ~~Project search toggles re-run the last submitted query rather than the edited text.~~ (done in Plan 4)
-- Matches of 300 bytes or more open the file without selecting the match.
+- Resolved in Plan 7. Project search verifies the full match against the editor buffer before selecting it, including matches longer than the preview.
 - Terminal search: with a full history and repeated identical lines, the highlight can stay on the wrong row. A zero-width match highlights one cell.
 - The find-time fingerprint builds the full match text once. There is no end-to-end test for a reconcile beyond the bound.
 
 ## Picker
 - The first frame can flash "No matching files" while a cached list is shown. A stale `file_cache` is kept in memory.
-- Ctrl+P can open the picker over non-dialog kit overlays.
+- [x] Ctrl+P leaves non-dialog kit overlays open.
 
 ## Theme / rendering / platform
 - `ms_dark_syntax` re-parses its embedded JSON once per theme.

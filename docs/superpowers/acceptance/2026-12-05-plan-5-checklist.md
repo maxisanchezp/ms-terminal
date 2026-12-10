@@ -14,9 +14,9 @@ The Plan 3 and Plan 4 checklists are still pending and are linked in section 10.
 
 Shortcuts: Ctrl+Shift+P (palette). The tab is opened with the palette command "Open AI Usage" (action `usage::Open`); it has no default key.
 What the tab shows, per tool (Claude Code, Codex, OpenCode; segmented tabs at the top):
-- "Limits" (progress bars), then "Today" / "Last 7 days" / "Last 30 days" totals, then a 30-day bar chart, then "By model" and "By project" tables.
-- "tokens" in the headline = input + output. The grey line under it is `in / out / cache read / cache write`.
-- Header: "Updated HH:MM:SS" and a Refresh button. The tab polls every 5 s.
+- "Limits" (progress bars), then "Today" / "Last 7 days" / "Last 30 days" totals, then a 30-day bar chart, then "By model" and "By project" tables when Details is selected.
+- "tokens" in the headline = input + output. In Details, the grey line under it is `in / out / cache read / cache write`.
+- Hover over Refresh for the "Updated HH:MM:SS" timestamp. The tab polls every 5 s.
 
 ## 0. Setup (once, in a normal shell)
 
@@ -47,7 +47,7 @@ cargo run --release -p ms-usage --example usage_dump
 
 ## 2. First load and responsiveness
 
-- [ ] Open the tab (cold). Expect: "Loading usage…" appears at once, then the sections fill in; "Updated HH:MM:SS" shows the current local time.
+- [ ] Open the tab (cold). Expect: "Loading usage…" appears at once, then the sections fill in; hover over Refresh to see the current local update time.
 - [ ] While it loads, type in a terminal or editor tab, and switch tabs. Expect: the window stays responsive; nothing freezes.
 - [ ] Click Refresh repeatedly. Expect: the time advances, the UI never blocks, and the numbers do not double on each click.
 - [ ] Leave the tab open 30 s, with an active Claude Code or Codex session producing output. Expect: the "Updated" time advances about every 5 s and the numbers grow as you use the tool.
@@ -109,7 +109,7 @@ WHERE json_extract(data,'\$.role') = 'assistant'
 ## 6. Claude limits, opt-in OFF (the default)
 
 - [ ] In `~/.config/ms-terminal/settings.json` make sure `usage.claude_limits_opt_in` is absent or `false`.
-- [ ] Claude Code section. Expect: no "Limits" bars; the hint reads: `5-hour and weekly limits are off. Set "usage": { "claude_limits_opt_in": true } in settings.json to read them from Claude's unofficial usage endpoint (may break).`
+- [ ] Open Details in the Claude Code section. Expect: no "Limits" bars; the hint reads: `5-hour and weekly limits are off. Set "usage": { "claude_limits_opt_in": true } in settings.json to read them from Claude's unofficial usage endpoint (may break).`
 - [ ] In a second shell: `watch -n 0.2 'pgrep -a curl'` (or `while true; do pgrep -a curl; sleep 0.1; done`). Click Refresh about ten times and wait through three 5 s polls. Expect: no `curl` line ever appears.
 - [ ] `strace -f -e trace=openat -p $(pgrep -n ms-terminal) 2>&1 | grep -c credentials` while pressing Refresh (optional, needs strace). Expect: 0 (the credentials file is not even opened).
 
@@ -152,7 +152,7 @@ CLAUDE_CONFIG_DIR=$FAKE ./target/release/ms-terminal
 - [ ] A progress bar at a known value: with the opt-in on and a known percentage (e.g. 42%), the bar is filled about that far and the text says "42% used".
 - [ ] The daily chart shows 30 bars, the last one is today, labels look like "Dec 5" and are not cramped, and a day with no usage is an empty slot (not a missing one).
 - [ ] Totals: the main number "NNN tokens" is the normal colour; the `in ... · out ... · cache read ... · cache write ...` line under it is muted and smaller.
-- [ ] The "Updated HH:MM:SS" text and the Refresh button sit on the right of the header; the text updates every 5 s.
+- [ ] Hover over Refresh to read the last update time. It advances every 5 s.
 - [ ] Resize the window narrow and wide: the tables and chart do not overflow or overlap; dark and light themes are both readable.
 
 ## 10. Build gates and the still-open checklists

@@ -64,6 +64,8 @@ pub fn encode_key(k: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
         "f10" => return Some(tilde(21)),
         "f11" => return Some(tilde(23)),
         "f12" => return Some(tilde(24)),
+        // Ctrl+J (LF) inserts a line break in multiline terminal prompts.
+        "enter" if k.ctrl && !k.shift && !k.alt => vec![b'\n'],
         "enter" => b"\r".to_vec(),
         "escape" => vec![0x1b],
         "backspace" => vec![if k.ctrl { 0x08 } else { 0x7f }],

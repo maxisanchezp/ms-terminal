@@ -13,11 +13,6 @@ use ms_search::Hit;
 
 pub use view::{ProjectSearchEvent, ProjectSearchView};
 
-/// A hit whose matched text is at least this many bytes may have been cut
-/// short by `ms_search` (it keeps a 300-byte window of a line), so the
-/// editor selection is not attempted for it.
-const MAX_TRUSTED_MATCH_BYTES: usize = 300;
-
 /// Hits grouped by file, in order of first appearance of each file. The
 /// values index into `hits`. The reference that `Grouped` must agree with
 /// (the app itself groups incrementally).
@@ -167,8 +162,13 @@ impl CaseMode {
 /// Byte range, in `text` (the whole file), of the match a hit described, or
 /// `None` if the text at `line` (1-based) and `col` (1-based, in Unicode
 /// scalars) is no longer `matched`.
-pub fn match_span(text: &str, line: u32, col: u32, matched: &str) -> Option<Range<usize>> {
-    if matched.is_empty() || matched.len() >= MAX_TRUSTED_MATCH_BYTES || line == 0 || col == 0 {
+pub fn match_span(
+    text: &str,
+    line: u32,
+    col: u32,
+    matched: ms_search::MatchFingerprint,
+) -> Option<Range<usize>> {
+    if line == 0 || col == 0 {
         return None;
     }
     let wanted = usize::try_from(line - 1).ok()?;
@@ -185,9 +185,8 @@ pub fn match_span(text: &str, line: u32, col: u32, matched: &str) -> Option<Rang
     let content = raw.strip_suffix('\n').unwrap_or(raw);
     let content = content.strip_suffix('\r').unwrap_or(content);
     let (start, _) = content.char_indices().nth(usize::try_from(col - 1).ok()?)?;
-    content[start..]
-        .starts_with(matched)
-        .then(|| offset + start..offset + start + matched.len())
+    let len = matched.matching_prefix_len(&content[start..])?;
+    Some(offset + start..offset + start + len)
 }
 
 /// `s` made harmless to draw on one row: tabs become spaces, other control
@@ -233,6 +232,10 @@ mod tests {
     use super::*;
     use std::prelude::v1::test;
 
+    fn match_span(text: &str, line: u32, col: u32, matched: &str) -> Option<Range<usize>> {
+        super::match_span(text, line, col, ms_search::MatchFingerprint::new(matched))
+    }
+
     fn hit(path: &str, line: u32) -> Hit {
         Hit {
             path: PathBuf::from(path),
@@ -240,6 +243,7 @@ mod tests {
             col: 1,
             line_text: format!("line {line}"),
             match_range: 0..4,
+            matched: ms_search::MatchFingerprint::new("line"),
         }
     }
 
@@ -394,11 +398,42 @@ mod tests {
     }
 
     #[test]
-    fn a_match_at_the_clip_limit_is_not_trusted() {
-        let long = "x".repeat(MAX_TRUSTED_MATCH_BYTES);
-        let text = format!("{long}tail\n");
-        assert_eq!(match_span(&text, 1, 1, &long), None);
-        assert!(match_span(&text, 1, 1, &long[1..]).is_some());
+    fn clipped_search_hits_select_the_full_match_and_reject_changes_beyond_the_preview() {
+        use ms_search::{SearchQuery, search};
+        let dir = tempfile::tempdir().unwrap();
+        let path = PathBuf::from("long.txt");
+        let query = SearchQuery {
+            text: "語+".into(),
+            regex: true,
+            case_sensitive: None,
+        };
+        for count in [99, 100, 150] {
+            let matched = "語".repeat(count);
+            let original = format!("first\nπ {matched} suffix");
+            std::fs::write(dir.path().join(&path), &original).unwrap();
+            let mut hits = Vec::new();
+            search(
+                dir.path(),
+                std::slice::from_ref(&path),
+                &query,
+                &Default::default(),
+                |hit| {
+                    hits.push(hit);
+                    true
+                },
+            );
+            let [hit] = hits.as_slice() else {
+                panic!("expected one hit")
+            };
+            assert!(hit.line_text.len() <= 300);
+            let range = super::match_span(&original, hit.line, hit.col, hit.matched).unwrap();
+            assert_eq!(&original[range], matched);
+            let edited = original.replacen("語 suffix", "字 suffix", 1);
+            assert_eq!(
+                super::match_span(&edited, hit.line, hit.col, hit.matched),
+                None
+            );
+        }
     }
 
     #[test]

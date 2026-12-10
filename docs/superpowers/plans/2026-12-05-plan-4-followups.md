@@ -22,7 +22,7 @@ Deferred from Plan 4's task and whole-branch reviews. None blocked the merge.
 - A `false` from `name_prompt::open` (another dialog already open) is ignored silently.
 
 ## Files / trash (ms-files)
-- `list_dir` aborts the whole listing when one entry vanishes mid-read; the caller retries on the next watch event.
+- Resolved in Plan 7. The explorer skips entries that vanish during a listing and reports other I/O errors.
 - ~~The trash's `localtime_r` result is not checked.~~ (done in Plan 6)
 - ~~Trash directories are created 0755, not 0700.~~ (done in Plan 6)
 - `renameat2` returning `EINVAL` on a filesystem without `RENAME_NOREPLACE` surfaces the raw error.
@@ -50,8 +50,7 @@ Deferred from Plan 4's task and whole-branch reviews. None blocked the merge.
 - ~~A changed patch still resets the view's scroll and selection; only an identical patch keeps them.~~ (done in Plan 6)
 
 ## Editor
-- `retarget` (rename of an open file) does not clear an already-applied Deleted banner.
-- A save in flight while a file is renamed writes the old path.
+- Resolved in Plan 7. Explorer renames clear a stale Deleted banner and coordinate with editor saves, including saves of files inside a renamed directory.
 - `rerun_text` has an unused `_last` parameter (its signature was fixed by the plan).
 - Carried from Plan 3 and still open: ~~crash safety for unsaved edits~~ (done in Plan 6), the failed-terminal tab focus, and the other items in `docs/superpowers/plans/2026-11-27-plan-3-followups.md` that Plan 4 did not touch.
 

@@ -66,6 +66,7 @@ mod tests {
             col: 1,
             line_text: String::new(),
             match_range: 0..0,
+            matched: ms_search::MatchFingerprint::new(""),
         }
     }
 

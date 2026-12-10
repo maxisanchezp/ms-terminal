@@ -43,6 +43,7 @@ pub struct SyntaxColors {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThemeDef {
     pub name: String,
+    pub glass: bool,
     pub ui: UiColors,
     pub terminal: Palette,
     pub selection: Rgb8,
@@ -52,6 +53,8 @@ pub struct ThemeDef {
 #[derive(Deserialize)]
 struct RawTheme {
     name: String,
+    #[serde(default)]
+    glass: bool,
     ui: RawUi,
     terminal: RawTerminal,
     syntax: Option<RawSyntax>,
@@ -168,6 +171,7 @@ pub fn parse_theme(json: &str) -> Result<ThemeDef, ConfigError> {
     }
     Ok(ThemeDef {
         name: raw.name,
+        glass: raw.glass,
         ui: UiColors {
             background: colour("ui.background", &u.background)?,
             panel: colour("ui.panel", &u.panel)?,
@@ -191,15 +195,26 @@ pub fn parse_theme(json: &str) -> Result<ThemeDef, ConfigError> {
     })
 }
 
-/// The themes shipped with the app: `[ms-dark, ms-midnight]`.
+/// The themes shipped with the app.
+const BUNDLED: &[(&str, &str)] = &[
+    ("ms-dark", include_str!("../themes/ms-dark.json")),
+    ("ms-midnight", include_str!("../themes/ms-midnight.json")),
+    ("ms-paper", include_str!("../themes/ms-paper.json")),
+    ("ms-glass", include_str!("../themes/ms-glass.json")),
+];
+
+pub fn bundled_theme_json(name: &str) -> Option<&'static str> {
+    BUNDLED
+        .iter()
+        .find(|(id, _)| *id == name)
+        .map(|(_, json)| *json)
+}
+
 pub fn bundled_themes() -> Vec<ThemeDef> {
-    [
-        include_str!("../themes/ms-dark.json"),
-        include_str!("../themes/ms-midnight.json"),
-    ]
-    .iter()
-    .map(|j| parse_theme(j).expect("bundled theme is valid"))
-    .collect()
+    BUNDLED
+        .iter()
+        .map(|(_, json)| parse_theme(json).expect("bundled theme is valid"))
+        .collect()
 }
 
 /// Bundled plus user themes; user themes override bundled ones by name.
@@ -305,13 +320,16 @@ mod tests {
     }
 
     #[test]
-    fn bundled_themes_parse_and_are_dark() {
+    fn bundled_themes_include_dark_and_light_palettes() {
         let t = bundled_themes();
         assert_eq!(
             t.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
-            ["ms-dark", "ms-midnight"]
+            ["ms-dark", "ms-midnight", "ms-paper", "ms-glass"]
         );
-        for th in &t {
+        assert!(t[2].ui.background.r > 220);
+        assert!(t[3].glass);
+        assert!(t[..3].iter().all(|theme| !theme.glass));
+        for th in &t[..2] {
             let b = th.ui.background;
             assert!(
                 (b.r as u32 + b.g as u32 + b.b as u32) < 3 * 64,
@@ -366,7 +384,10 @@ mod tests {
         user.ui.accent = Rgb8 { r: 1, g: 2, b: 3 };
         let set = ThemeSet::new(vec![user.clone()]);
         assert_eq!(set.get_or_default("ms-dark").ui.accent, user.ui.accent);
-        assert_eq!(set.names(), ["ms-dark", "ms-midnight"]);
+        assert_eq!(
+            set.names(),
+            ["ms-dark", "ms-glass", "ms-midnight", "ms-paper"]
+        );
     }
 
     #[test]

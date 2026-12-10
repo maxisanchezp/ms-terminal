@@ -5,7 +5,7 @@ Deferred from Plan 6's task reviews, the final review and its fix wave. None blo
 ## Acceptance still pending
 - The author has not yet run `docs/superpowers/acceptance/2026-12-05-plan-6-checklist.md`. Failures are fixed forward.
 - The Plan 5, 4 and 3 checklists (`2026-12-05-plan-5-checklist.md`, `2026-12-05-plan-4-checklist.md`, `2026-11-27-plan-3-checklist.md`) are also still pending; run them against a Plan 6 or later build.
-- Verified only in code or unit tests so far: the GUI paths of crash safety (signals with the prompt open, the startup notice), drag-select autoscroll and the lost-release PRIMARY write, the diff strip, Cancel on a hung hook, and trash on a real second filesystem.
+- Verified only in code or unit tests so far: the GUI paths of crash safety (signals with the prompt open, the startup notice), drag-select autoscroll and the lost-release PRIMARY write, the diff strip, Cancel on a hung hook. The filesystem path for trash placement was exercised on a real second filesystem.
 
 ## Deferred by ruling: terminal scrollback search on the UI thread
 - Still on the UI thread under the core lock (about 22 ms per search at the default 10k lines, scaling with `scrollback_lines` up to 1M).
@@ -13,45 +13,37 @@ Deferred from Plan 6's task reviews, the final review and its fix wave. None blo
 - Real fix: a text snapshot plus a separate regex engine. That is its own design and is cheap at the default size; do it if a large `scrollback_lines` becomes common.
 
 ## Crash safety and recovery
-- A buffer edited in the last 5 s before a hang or `kill -KILL` is not backed up. After a second signal at least 2 s later the app force-exits without a new backup.
-- An in-flight background write at a normal quit may leave one backup behind (a safe failure, reported on the next start).
-- Dirty texts are read and hashed on the UI thread every 5 s; move the hashing to a background job if large buffers lag.
-- Two live instances share one recovery dir.
-- Signal-path write errors and a failed `preserve` on the signal path are only `eprintln`ed.
-- `.tmp` files left by a crash are never cleaned up (accepted: an earlier session's files are never deleted).
-- There is no round-trip test for a non-UTF-8 original path.
-- `run_backup_plan` has an unreachable silent skip.
-- There is no restore prompt by design (spec 7.6.5); the user opens the saved copy by hand.
+
+- Plan 7 gives each instance a locked recovery directory. Startup lists backups from inactive sessions and older versions. Discovery preserves non-UTF-8 paths.
+- The background job hashes the captured text and writes changed buffers. Normal quit waits for the last file operation and enumerates that session's backups before removing them.
+- A signal writes each dirty buffer directly. Failures go to stderr and, when storage allows, to a private error log that the next launch reports.
+- A forced exit can lose edits since the last five-second cycle. A second signal after two seconds still forces exit when the UI hangs.
+- Crash remnants stay in their session directory. The user opens saved copies manually, per spec 7.6.5.
 
 ## Terminal drag-select
-- The Pending anchor is a viewport cell until the first move, so it can drift if the output scrolls between press and the first move.
-- A lost release during a Report (mouse-reporting) drag is not handled.
-- Mid-drag window resize leaves stale bounds until the next move (self-corrects).
-- `display_offset` is undocumented, and `start_selection_at` has no clamp test.
+
+- A plain press creates an empty selection in the terminal core. Incoming output moves its anchor before the first drag event.
+- A missed mouse-report release is sent on the next move with no pressed button. Resizing the viewport recomputes edge autoscroll for the last pointer position.
+- Core tests cover selection across incoming output, viewport scrolling and out-of-range anchors.
 
 ## Diff view
-- Restore checks only the start line; the end of the range may be stale.
-- `focused_now` fails open to Apply when focus cannot be read.
-- A redundant notify fires every 2 s while focused with an identical pending patch.
-- With the git panel hidden, no refresh ticks arrive, so a deferred change waits behind the strip until "Show latest" (visible, accepted).
+
+- Refresh restores a selected range only when both endpoints exist. If focus is unavailable, a changed patch waits behind the strip. Updating an already visible strip avoids an extra redraw.
+- With the git panel hidden, a deferred patch waits for “Show latest” or another refresh, as designed.
 
 ## Git cancel
-- The check that a killed process is gone uses `kill(pid, 0)`; under a non-reaping PID 1 a zombie could make it flaky.
-- Cancel on discarding an untracked file is a no-op (the trash move is not interruptible).
-- The editor hint for `pull.rebase=interactive` has no panel-path test.
-- A commit that was cancelled but had already landed shows as cancelled.
-- The reaper's pid reuse window is theoretical.
+
+- Untracked-file discard offers cancellation at confirmation. The subsequent trash rename has no Cancel control.
+- An interrupted commit warns that it may have landed and directs the user to Git history. A panel error test covers the interactive-pull editor hint.
+- The reaper keeps the leader PID reserved through the final group signal. Its regression test accepts a terminated child awaiting reaping.
 
 ## Open Folder
-- Two racing `set_root` calls apply in completion order (the modal picker makes it unlikely).
-- The unzip-plus-index mapping is roundabout.
-- The raw-path comparison relies on both sides being canonical (true by construction).
-- `set_root` is applied a tick later than before because the canonicalize moved off the UI thread.
+
+- Only the most recent folder request can change the workspace or show its error. Stale diff tabs are identified directly from canonical repository and folder paths.
+- Folder validation still runs on the background executor.
 
 ## Trash (ms-files)
-- `find_topdir` walks lexical, not canonical, ancestors.
-- `for_path` is untested (it needs real devices); there is no cross-device test.
-- The `open_top` Private-case `0700` creation is untested.
-- Behaviour change: a symlinked home `Trash/files` or `info` is rejected as "untrusted trash directory" and is not mapped to the "another filesystem" message.
-- The Shared (`.Trash/<uid>`) case falls through to Private on any error.
-- Two permission-trick tests skip assertions when run as root.
+
+- Mount discovery and the recorded origin resolve the parent path while retaining the final entry, including a dangling symlink.
+- The shared-directory fallback handles missing or inaccessible per-user directories. Other I/O errors reach the caller. An untrusted home trash subdirectory still reports a trust error.
+- Tests cover private directory permissions, a symlinked parent, and placement and name collisions on a real second filesystem. The mount integration test takes a disposable writable mount and a separate data home.

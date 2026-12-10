@@ -67,13 +67,13 @@ impl TrashDir {
     /// the same filesystem, otherwise the trash of its mount root (`topdir`).
     pub fn for_path(path: &Path) -> Result<TrashDir, TrashError> {
         let home = TrashDir::home().map_err(TrashError::Io)?;
-        let abs = std::path::absolute(path).map_err(TrashError::Io)?;
+        let abs = canonical_entry(path).map_err(TrashError::Io)?;
         // lstat: the entry itself is what gets renamed, not a symlink target.
         let dev_of = |p: &Path| std::fs::symlink_metadata(p).ok().map(|m| m.dev());
-        let home_dev = home
-            .files
-            .parent()
-            .and_then(|root| root.ancestors().find_map(&dev_of));
+        let home_dev = home.files.parent().and_then(|root| {
+            root.ancestors()
+                .find_map(|p| std::fs::metadata(p).ok().map(|m| m.dev()))
+        });
         let path_dev = dev_of(&abs);
         if home_dev.is_none() || path_dev.is_none() || home_dev == path_dev {
             return Ok(home);
@@ -92,6 +92,19 @@ impl TrashDir {
             }
         })
     }
+}
+
+/// Resolve ancestor symlinks and `..` while retaining the entry being moved.
+fn canonical_entry(path: &Path) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let name = absolute
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
+    Ok(absolute
+        .parent()
+        .expect("named absolute path")
+        .canonicalize()?
+        .join(name))
 }
 
 /// The mount root of `path`: its highest ancestor on the same device.
@@ -160,7 +173,14 @@ fn open_top(topdir: &Path, top: TopTrash) -> io::Result<TrashDir> {
     let root = match top {
         TopTrash::Shared(root) => match create_trusted(&root) {
             Ok(()) => root,
-            Err(_) => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::NotFound
+                        | io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
                 let uid = root.file_name().unwrap_or_default();
                 let mut name = OsString::from(".Trash-");
                 name.push(uid);
@@ -168,6 +188,7 @@ fn open_top(topdir: &Path, top: TopTrash) -> io::Result<TrashDir> {
                 create_trusted(&private)?;
                 private
             }
+            Err(e) => return Err(e),
         },
         TopTrash::Private(root) => {
             create_trusted(&root)?;
@@ -197,7 +218,7 @@ fn check_subdir(dir: &Path, strict: bool) -> io::Result<()> {
 /// Moves `path` (a file, directory or symlink, never followed) into `trash`
 /// per the freedesktop Trash spec and returns its new location.
 pub fn move_to_trash(path: &Path, trash: &TrashDir) -> Result<PathBuf, TrashError> {
-    let original = std::path::absolute(path).map_err(TrashError::Io)?;
+    let original = canonical_entry(path).map_err(TrashError::Io)?;
     for dir in [&trash.files, &trash.info] {
         create_private(dir).map_err(TrashError::Io)?;
         check_subdir(dir, trash.topdir.is_some()).map_err(TrashError::Io)?;
@@ -494,6 +515,21 @@ mod tests {
     }
 
     #[test]
+    fn private_topdir_records_the_entry_through_its_real_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().join("top");
+        fs::create_dir(&top).unwrap();
+        symlink(&top, tmp.path().join("alias")).unwrap();
+        symlink("missing", top.join("entry")).unwrap();
+        let trash = open_top(&top, top_trash(&top, 1234, false)).unwrap();
+        assert_eq!(mode_of(&top.join(".Trash-1234")), 0o700);
+        let moved = move_to_trash(&tmp.path().join("alias/entry"), &trash).unwrap();
+        assert_eq!(fs::read_link(moved).unwrap(), Path::new("missing"));
+        let info = fs::read_to_string(trash.info.join("entry.trashinfo")).unwrap();
+        assert!(info.lines().any(|line| line == "Path=entry"));
+    }
+
+    #[test]
     fn open_top_reports_unwritable_topdir() {
         let top = tempfile::tempdir().unwrap();
         let gone = top.path().join("missing/nested");
@@ -511,6 +547,15 @@ mod tests {
         fs::create_dir(&dot).unwrap();
         fs::set_permissions(&dot, fs::Permissions::from_mode(0o1777)).unwrap();
         dot
+    }
+
+    #[test]
+    fn unexpected_shared_trash_error_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join(".Trash"), "no longer a directory").unwrap();
+        let error = open_top(tmp.path(), top_trash(tmp.path(), 1000, true)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+        assert!(!tmp.path().join(".Trash-1000").exists());
     }
 
     #[test]

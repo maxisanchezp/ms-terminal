@@ -14,6 +14,29 @@ pub struct SearchQuery {
     pub regex: bool,
 }
 
+/// Identifies the full match without storing an unbounded string per result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MatchFingerprint {
+    bytes: usize,
+    hash: u64,
+}
+
+impl MatchFingerprint {
+    pub fn new(text: &str) -> Self {
+        Self {
+            bytes: text.len(),
+            hash: ms_files::hash_bytes(text.as_bytes()),
+        }
+    }
+
+    /// Byte length of the matching prefix, if it still exists on this line.
+    pub fn matching_prefix_len(self, line: &str) -> Option<usize> {
+        let candidate = line.get(..self.bytes)?;
+        (!candidate.is_empty() && ms_files::hash_bytes(candidate.as_bytes()) == self.hash)
+            .then_some(self.bytes)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
     pub path: PathBuf,
@@ -21,6 +44,7 @@ pub struct Hit {
     pub col: u32,
     pub line_text: String,
     pub match_range: Range<usize>,
+    pub matched: MatchFingerprint,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -241,6 +265,7 @@ pub(crate) fn search_capped(
                     col: u32::try_from(last_col).unwrap_or(u32::MAX),
                     line_text: line_text.to_owned(),
                     match_range,
+                    matched: MatchFingerprint::new(m.as_str()),
                 };
                 sum.hits += 1;
                 if !on_hit(hit) {

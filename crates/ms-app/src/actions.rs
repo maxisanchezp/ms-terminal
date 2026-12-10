@@ -21,7 +21,7 @@ macro_rules! define_actions {
 
 define_actions! {
     workspace: [
-        SearchAllFiles, ToggleExplorer, ToggleGitPanel, OpenKeymap, OpenSettings,
+        SearchAllFiles, FocusSidebar, ToggleAutoSave, ShowPreferences, EditTheme, DuplicateTheme, ToggleExplorer, ToggleGitPanel, OpenKeymap, OpenSettings,
         NewTerminal, CloseTab, SplitRight, SplitDown, NextTab, PrevTab,
         FocusPaneLeft, FocusPaneRight, FocusPaneUp, FocusPaneDown,
         FontLarger, FontSmaller, FontReset, Quit,
@@ -31,7 +31,7 @@ define_actions! {
     git: [Commit, Fetch, Pull, Push, Refresh],
     usage: [Open],
     editor: [Find, Save, Redo, ToggleSoftWrap, SelectNextOccurrence],
-    terminal: [Copy, Paste, Clear, SearchScrollback],
+    terminal: [Copy, Paste, Clear, RenameTab, SearchScrollback],
     command_palette: [Toggle],
     file_finder: [Toggle],
     theme: [Select],

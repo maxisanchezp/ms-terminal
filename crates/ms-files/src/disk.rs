@@ -11,11 +11,14 @@ pub struct DiskState {
 
 impl DiskState {
     pub fn read(path: &Path) -> std::io::Result<DiskState> {
-        let meta = std::fs::metadata(path)?;
-        Ok(DiskState {
+        Ok(Self::from_metadata(&std::fs::metadata(path)?))
+    }
+
+    pub(crate) fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        Self {
             mtime: meta.modified().ok(),
             len: meta.len(),
-        })
+        }
     }
 
     /// True when the length differs, or both mtimes are known and differ.

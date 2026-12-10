@@ -35,7 +35,7 @@ Deferred from Plan 5's task and whole-branch reviews, after the final fix wave. 
 ## Engine and refresh
 - `with_parts` omits tools that have no provider.
 - `usage_dump` uses `unwrap_or(0)` on a clock error.
-- A refresh that panics inside the engine is not caught: `in_flight` stays true until the tab is reopened, and the lock is only recovered from poisoning. The gpui background-task panic behaviour (whether it aborts or is swallowed) was not verified.
+- Resolved in Plan 7. A worker panic retains the last usage report, releases the refresh slot and allows a queued or later refresh to retry.
 - A non-forced tick that arrives while a refresh is in flight is dropped by design; a forced one is queued.
 - Races, both benign: a log refresh can briefly show older Claude limits than a fetch that just recorded newer ones; switching the opt-in off and on quickly can clear `fetch_in_flight` early, giving at most one extra fetch (bounded by the fetch gap).
 - `plan_refresh` is near-tautological as a unit test; `open_usage`, `refresh` and the poll are untested because they need a gpui test context.

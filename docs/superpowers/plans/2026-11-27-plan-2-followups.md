@@ -11,8 +11,8 @@ Deferred from Plan 2's task and whole-branch reviews. None blocked acceptance.
 - **Remote OSC 7 cwd:** a remote host's path is accepted as a local cwd for new tabs. Ignore OSC 7 whose host isn't the local hostname.
 
 ## Palette / overlay
-- A non-dialog overlay plus Ctrl+Shift+P could open a second palette. `ActivePalette` is overwritten if a second palette opens over a theme palette.
-- `palette::close` (Toggle) relies on the dialog's own focus return. It doesn't call `restore_focus`.
+- [x] Palette and picker shortcuts leave unrelated overlays alone. Opening the palette also checks for an active dialog.
+- [x] Closing the palette with its shortcut restores the previous focus and reverts an unconfirmed theme preview.
 - Greedy leftmost fuzzy matching can miss better word-start alignments.
 - Duplicate `impl TerminalRegistry` blocks. `build_action` + unknown-command notification duplicated between palette and router.
 - Future panel contexts (explorer, git, editor) must be added to the router's `OURS`/`KIT_ALLOWED` allowlist, or global shortcuts get treated as overlays.

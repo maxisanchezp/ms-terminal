@@ -50,6 +50,7 @@ Launch: `cd "$T" && ~/Personal/Projects/Codebases/ms-terminal-worktrees/plan-3-e
 - [ ] Open a Rust file (`src/main.rs`) and switch theme (Ctrl+Shift+P, Select Theme). Expect: editor colours and syntax highlighting follow the theme live.
 - [ ] Open two terminals and two editors in different groups; Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+Alt+arrows. Expect: focus cycles across editor and terminal tabs.
 - [ ] Open `binary.bin` via Ctrl+P. Expect: a "binary file" notice tab, no crash, nothing editable.
+- [ ] With the binary notice open, replace the fixture with plain text from another terminal. The same tab becomes editable and shows the new text. Repeat with focus in another tab and check that focus stays there.
 - [ ] Open `big.txt` (5 MB) via Ctrl+P. Expect: "too large" notice (limit 4 MiB), no hang.
 - [ ] Open `latin1.txt` via Ctrl+P. Expect: "not valid UTF-8" notice, file untouched.
 - [ ] Open a ~3-4 MiB text file: `head -c 3500000 /dev/zero | tr '\0' 'b' > $T/med.txt`, then Ctrl+P, `med`. Expect: opens (synchronously; a brief hitch is acceptable, note it).
@@ -60,6 +61,8 @@ Launch: `cd "$T" && ~/Personal/Projects/Codebases/ms-terminal-worktrees/plan-3-e
 ## 2. Ctrl+D & settings
 
 - [ ] In `docs/regex.txt` place the caret in `let`, press Ctrl+D. Expect: the word is selected. Press again: next match is added (wraps around at the end); once all are selected, Ctrl+D does nothing. Type a replacement. Expect: all selections change.
+- [ ] Press Ctrl+Shift+P and run **Toggle AutoSave**. Verify the enabled notification and that **Open Settings File** shows `"auto_save": true` inside the `editor` object. Edit another file, pause for one second and check its contents on disk. Change the setting to `false` and verify the next edit stays dirty until Ctrl+S.
+- [ ] With AutoSave enabled, edit a file and immediately replace or delete it from another process. Verify the buffer stays open with its edits and a change or deletion banner, and the external version stays on disk.
 - [ ] With an editor open on any file, edit `~/.config/ms-terminal/settings.json` to `"editor": {"soft_wrap": true}` and save. Expect: open editors wrap live.
 - [ ] Set `"editor": {"tab_size": 8}` and `"line_numbers": false`, save. Expect: both apply live to open editors.
 - [ ] Press Alt+Z to override wrap, then save a settings change that does not touch `soft_wrap`. Expect: the Alt+Z override persists.
@@ -82,7 +85,7 @@ Launch: `cd "$T" && ~/Personal/Projects/Codebases/ms-terminal-worktrees/plan-3-e
 ## 4. Open file picker
 
 - [ ] In an editor press Ctrl+P. Expect: picker opens, query focused.
-- [ ] In a terminal press Ctrl+P. Expect: the program receives it (shell history up); the picker does NOT open. Press Ctrl+Shift+P, type `Open File`, Enter. Expect: picker opens.
+- [ ] In a terminal, change directories and press Ctrl+P. Choose a file from that directory and verify its contents in the editor. Repeat in another directory that has a file with the same name.
 - [ ] Type `wsm`. Expect: `src/workspace_model.rs` is listed first. Enter. Expect: opens in the group focused before, caret in the editor.
 - [ ] Open the same file again via the picker. Expect: the existing tab is focused.
 - [ ] Type a query then Enter immediately. Expect: nothing opens until rows refresh (expected, harmless).
@@ -95,6 +98,7 @@ Launch: `cd "$T" && ~/Personal/Projects/Codebases/ms-terminal-worktrees/plan-3-e
 ## 5. Search in all files
 
 - [ ] Ctrl+Shift+F. Expect: a Search tab opens in the focused group, query focused. Press it again: same tab focused. With a one-line selection in an editor, the query is prefilled with it; otherwise existing text is selected.
+- [ ] From a terminal, `cd` into one of two sibling directories that contain the same search term in different files. Open Search in Files and submit the term. Verify only the first directory’s file appears. Leave the search tab open, change to the sibling in the terminal, then return to Search. Verify the same query now shows only the sibling’s file and opening the result goes to that file.
 - [ ] Type `needle`, Enter. Expect: results grouped by file with header (path + count), `line:col` and the match in the accent colour; one line per row, uniform height; `ignored.log` absent.
 - [ ] Press Down or Tab in the query. Expect: focus moves to results with first hit selected. Up/Down move; Escape returns to the query. Shift+Tab from the query reaches the toggles.
 - [ ] Enter (or click) on a result. Expect: file opens at that line with the match selected.
@@ -157,6 +161,8 @@ Launch: `cd "$T" && ~/Personal/Projects/Codebases/ms-terminal-worktrees/plan-3-e
 For each path below make a dirty buffer first (type in `agent.txt`). Expect: a Save / Discard / Cancel prompt every time, and Cancel keeps the app and buffer.
 
 - [ ] Ctrl+Q from the editor.
+- [ ] With a dirty editor, open the file picker and press Ctrl+Q twice. Only one save prompt should appear. Press Escape and type in the editor. Verify the earlier edit is intact and the file on disk is unchanged.
+- [ ] Repeat with the command palette and the title-bar X. Click Cancel and verify typing resumes in the dirty editor. Repeat with Save All and verify the edit on disk after exit. On a fresh edit repeat with Discard All and verify the previous contents remain on disk.
 - [ ] Title-bar X (click it). With no dirty buffer the app closes at once; minimize, maximize and dragging still work.
 - [ ] Compositor close: Super+W (or `hyprctl dispatch killactive` from another terminal).
 - [ ] Ctrl+Shift+W on the editor tab.

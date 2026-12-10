@@ -87,6 +87,11 @@ Look at the CPU: `top -b -n 1 -p $(pgrep -n ms-terminal) | tail -2`.
 - [ ] Drag the sidebar's right edge. Expect: it resizes between about 180 and 560 px; hiding and showing keeps the width.
 - [ ] Ctrl+Shift+P, type `Toggle File Explorer`, Enter. Expect: it toggles the explorer like the shortcut. Same for `Toggle Git Panel`.
 - [ ] Click a tab in the centre (terminal or editor), then Ctrl+Shift+E. Expect: the sidebar shows with focus inside it. Ctrl+Shift+E hides it and focus returns to that same tab.
+- [ ] From a terminal or editor, press F6 twice. Focus moves to the sidebar and returns to the original tab. Use the Files and Source control icons to switch panels while keeping the sidebar visible. Hover over each footer icon to check its label.
+- [ ] With Git selected, click the title-bar sidebar button twice. Verify Git hides and reopens, including when the terminal had focus. F6 still switches focus. Verify the tab strip has no three-dot Zoom In menu with one tab, multiple tabs, or split panes. Open a dirty editor and quit with Settings open; Cancel should keep the workspace and the edit.
+- [ ] Open AI Usage twice from its chart icon. Check that the existing tab gains focus. Open Settings from its sliders icon. Reopen it from the command palette and verify the same separate window comes forward. Change editor font size and turn line numbers off, then close Settings. Verify the workspace and its selected sidebar panel stay open. Restart and verify both preferences.
+- [ ] In Settings, choose ms-paper and inspect the editor, terminal, dialogs and file tree. Duplicate the theme, edit its UI accent in the opened file and save. Verify the custom theme updates and the bundled theme still has its original accent.
+- [ ] From a folder containing two Git checkouts, open the Git sidebar and select each repository in turn. Verify the branch and changes belong to the selected repository and that Ctrl+P still lists files from the parent folder.
 - [ ] Global shortcuts inside the sidebar: with the explorer focused press Ctrl+Shift+P (palette opens), Escape, Ctrl+P (picker opens), Escape, Ctrl+Shift+F (Search tab opens). Repeat with the git panel focused, and with the caret in the commit box. Expect: all three work in all three places.
 - [ ] No leaking into a PTY: in a terminal tab run `cat -v`. Click the explorer, press `a`, Escape, arrows, F2, Delete, then click into the git commit box and type `hello`, Enter. Expect: nothing appears in the `cat -v` terminal. Ctrl+C it afterwards.
 - [ ] A dialog opened from the sidebar (explorer `a`) is still a modal: Ctrl+P and Ctrl+Shift+P do nothing while it is open. Escape closes it.
@@ -138,6 +143,7 @@ Expand `src` first. Run these in a terminal tab (or another terminal); the explo
 ## 5. Explorer with open buffers (never lose data)
 
 - [ ] Open `notes.txt`, type text (dirty dot). Select `notes.txt` in the explorer, F2, rename to `notes-new.txt`. Expect: the tab title changes to `notes-new.txt ●`, your unsaved text is still there. Ctrl+S, then `cat $T/notes-new.txt` shows the edit and `ls $T` shows no `notes.txt` re-created.
+- [ ] Save an edited file and immediately rename it in the explorer. Verify the renamed file contains the edit, the old pathname stays absent, and the editor shows the new name without a deletion warning.
 - [ ] Rename a folder that contains an open dirty file (`src` with a dirty `src/lib.rs` open). Expect: the tab title keeps working; after Ctrl+S the file is written inside the renamed folder (`cat`).
 - [ ] Dirty file trashed: open `my file.txt`, type, then in the explorer select it and press Delete. Expect: the prompt has the line "It has unsaved changes in an open tab." Confirm. Expect: the row vanishes, the tab keeps your buffer and shows the "File deleted on disk" banner; Ctrl+S re-creates the file with your text.
 - [ ] Trash a directory that contains an open dirty file (open and edit `src/main.rs`, trash `src`). Expect: the prompt warns "It has unsaved changes in an open tab." Confirm. Then Ctrl+S in that tab. Expect: an error notification (the directory no longer exists) and the buffer stays dirty with your text; nothing is lost silently. Cancel on the prompt leaves everything untouched.
@@ -147,7 +153,7 @@ Expand `src` first. Run these in a terminal tab (or another terminal); the explo
 
 Launch from `$T` for the first items.
 
-- [ ] Ctrl+Shift+G in `$T`. Expect: header shows `main` and the four remote buttons; the panel first shows "Loading..." then the lists. "Staged (N)" lists at least `renamed.txt` (badge `R`) and `staged-new.txt` (badge `A`). "Changes (N)" lists `*`, `long.txt`, `my file.txt`, `notes.txt`, `other.txt` (badge `M`, warning colour) and the untracked files (badge `?`), sorted by path.
+- [ ] Ctrl+Shift+G in `$T`. Expect: header shows `main` and a Sync menu with Fetch, Pull and Push; the panel first shows "Loading..." then the lists. "Staged (N)" lists at least `renamed.txt` (badge `R`) and `staged-new.txt` (badge `A`). "Changes (N)" lists `*`, `long.txt`, `my file.txt`, `notes.txt`, `other.txt` (badge `M`, warning colour) and the untracked files (badge `?`), sorted by path.
 - [ ] The odd names: the `*` row is shown as `*`, `my file.txt` with its space, `untracked-dir/` with a trailing slash, the newline and quote files each as one row. No row is missing and no path is shown mangled (the non-UTF-8 file shows a replacement character).
 - [ ] A file changed both staged and unstaged appears in both sections: `echo more >> $T/staged-new.txt`. Expect: within about 2 s it is in Staged (`A`) and in Changes (`M`).
 - [ ] Ignored files: `target/` and its contents are not listed.
@@ -155,11 +161,11 @@ Launch from `$T` for the first items.
 - [ ] Palette `Git: Refresh`. Expect: the status is read again now (no visible error).
 - [ ] Ahead / behind (do this after the first commit of section 7): after one local commit made from the panel the header reads `main ↑1`. In another clone push a commit (`C2=$(mktemp -d); git clone -q $R $C2; git -C $C2 -c user.name=t -c user.email=t@e.x commit -q --allow-empty -m remote-1; git -C $C2 push -q`), then click Fetch. Expect: `main ↑1 ↓1`. Pull: the `↓` clears. Push: `↑` clears and `git -C $R log --oneline` shows the commit.
 - [ ] Detached HEAD: `git -C $T checkout -q --detach`. Expect: the header reads `detached HEAD` within about 2 s. `git -C $T checkout -q main` restores it.
-- [ ] Fresh `git init`: quit and launch from `$F` (`cd $F && .../ms-terminal`), Ctrl+Shift+G. Expect: header `main (no commits yet)`, empty lists ("Staged (0)", "Changes (0)"). `echo hi > $F/a.txt`: `a.txt` appears with `?`.
+- [ ] Fresh `git init`: quit and launch from `$F` (`cd $F && .../ms-terminal`), Ctrl+Shift+G. Expect: header `main (no commits yet)`, a “Working tree clean” message. `echo hi > $F/a.txt`: `a.txt` appears with `?`.
 - [ ] In `$F`: stage `a.txt` (the `+` button), type `first` in the commit box, Commit. Expect: it lands in a commit, the header becomes `main`, the box clears.
 - [ ] In `$F` with no remote (do this before section 9's remote setup): click Push. Expect: it fails with an error strip "Push failed" containing git's message (no remote configured). No terminal hint (it is not a credential problem). The strip's X dismisses it.
 - [ ] Unborn-branch unstage: make another fresh repo (`F2=$(mktemp -d /tmp/ms-p4-fresh2.XXXXXX); git -C $F2 init -q -b main; echo b > $F2/b.txt`), launch from it, click `+` on `b.txt`, then `-` (Unstage). Expect: the file moves Changes -> Staged -> Changes with no error.
-- [ ] Non-repo: launch from `$N`, Ctrl+Shift+G. Expect: the panel says "Not a git repository" and "Run `git init` in a terminal tab"; Fetch / Pull / Push are disabled.
+- [ ] Non-repo: launch from `$N`, Ctrl+Shift+G. Expect: the panel says "Not a git repository" and "Run `git init` in a terminal tab"; the Sync menu is hidden.
 - [ ] Palette `Git: Push` in the non-repo folder, with the sidebar hidden and with it shown. Expect: a red toast "Not a git repository" each time; nothing else happens, the UI stays responsive.
 - [ ] Subdirectory of a repo: `cd $T/src && .../ms-terminal`, Ctrl+Shift+G. Expect: the panel shows the repository's status (not "Not a git repository"); the explorer shows `src`'s contents; clicking a row opens its diff.
 - [ ] Palette commands work with the sidebar never shown: launch from `$T`, do not open the sidebar, Ctrl+Shift+P `Git: Fetch`. Expect: no error toast (fetch with the local bare remote succeeds). Then Ctrl+Shift+G: the panel is already loaded or loads normally.
@@ -178,11 +184,11 @@ Launch from `$T` for the first items.
 - [ ] Commit button: disabled while the message is empty or nothing is staged; enabled with both. Stage `notes.txt`, type `fix: notes` in the box, click Commit. Expect: a spinner strip "Commit" briefly, then the box clears, Staged empties and `git -C $T log -1 --format=%s` is `fix: notes`.
 - [ ] Ctrl+Enter in the commit box with a message and something staged. Expect: it commits (same result). Ctrl+Enter on the panel with an empty message does nothing.
 - [ ] With the sidebar hidden: palette `Git: Commit` with nothing staged. Expect: a toast "Nothing to commit". With something staged but no message: toast "Enter a commit message".
-- [ ] Amend: tick "Amend last commit" with an empty box. Expect: the box fills with the last commit message. Change it, click Commit. Expect: `git -C $T log --oneline | wc -l` unchanged and the subject changed; the checkbox and box reset.
+- [ ] Amend: tick "Amend" with an empty box. Expect: the box fills with the last commit message. Change it, click Commit. Expect: `git -C $T log --oneline | wc -l` unchanged and the subject changed; the checkbox and box reset.
 - [ ] Hook failure: `printf '#!/bin/sh\necho no >&2\nexit 1\n' > $T/.git/hooks/pre-commit; chmod +x $T/.git/hooks/pre-commit`; stage something and Commit. Expect: error strip "Commit failed" with the hook's output; message box keeps your text. Remove the hook afterwards.
 - [ ] Error strip: select text inside it and Ctrl+C-copy works (it is a read-only text area); the X dismisses it. A new operation clears it.
 - [ ] Panel hidden, operation fails (palette `Git: Pull` in `$F`): Expect: a toast "git Pull failed" (the strip is shown when the panel is next opened).
-- [ ] Fetch / Pull / Push buttons and the staging buttons are disabled while an operation runs.
+- [ ] The Sync menu and the staging buttons are disabled while an operation runs.
 
 ## 8. Diff tab
 

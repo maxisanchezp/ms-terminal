@@ -13,7 +13,7 @@ The Plan 3, 4 and 5 checklists are still pending and are linked in section 9.
 
 Shortcuts: Ctrl+Shift+P (palette). Dirty buffer = an editor tab with unsaved edits.
 Recovery facts used below:
-- The recovery dir is `<XDG_STATE_HOME or ~/.local/state>/ms-terminal/recovery`. Backups are written every 5 s while a buffer is dirty, as `<hash>-<name>` plus a `.origin` file naming the real path. The dir is `0700`, the files `0600`.
+- The recovery dir is `<XDG_STATE_HOME or ~/.local/state>/ms-terminal/recovery`. Backups are written every 5 s while a buffer is dirty, in a private per-session subdirectory, as `<hash>-<name>` plus a `.origin` file naming the real path. The dir is `0700`, the files `0600`.
 - After SIGTERM, SIGHUP or SIGINT the app writes a backup for every dirty buffer and exits without any prompt.
 - A second signal at least 2 s after the first force-exits a hung app (earlier repeats are ignored).
 
@@ -38,7 +38,7 @@ Use this same shell for every launch in sections 1 and 2, so the app reads and w
 
 Launch with `cd "$WORK" && "$MST"` in one terminal (the "launching terminal"), and `pgrep -n ms-terminal` in another to get the pid. Open `a.txt` (Ctrl+P) and type a few characters so the tab is dirty. Do not save.
 
-- [ ] SIGTERM with a dirty buffer. Wait at least 6 s (one backup cycle), then `kill -TERM <pid>`. Expect: the app exits at once with no prompt, `pgrep -a ms-terminal` shows nothing, and `ls -l $REC` shows a content file and a matching `.origin` file (`cat` the `.origin`: it names `$WORK/a.txt`). Mode of the dir is `drwx------`.
+- [ ] SIGTERM with a dirty buffer. Wait at least 6 s (one backup cycle), then `kill -TERM <pid>`. Expect: the app exits at once with no prompt, `pgrep -a ms-terminal` shows nothing, and `ls -lR "$REC"` shows a content file and a matching `.origin` file (`cat` the `.origin`: it names `$WORK/a.txt`). Mode of the dir is `drwx------`.
 - [ ] Relaunch with the same `XDG_STATE_HOME`. Expect: a notification "Unsaved edits from an earlier session were saved in <the recovery dir> (1 file). Open them from a terminal; they are kept until you delete them." The backup file is still there (nothing is deleted automatically); its text is your edit.
 - [ ] Quit that session normally (nothing dirty). Expect: the earlier backup is still in `$REC`.
 - [ ] SIGTERM within 5 s of the first edit (type, then kill straight away). Expect: still no prompt and a backup holding the latest text (the signal path writes backups itself, it does not wait for the cycle).
@@ -53,7 +53,7 @@ Launch with `cd "$WORK" && "$MST"` in one terminal (the "launching terminal"), a
 
 - [ ] Crash simulation: first `[ -n "$REC" ] && rm -rf "$REC"/*`. Launch (`cd "$WORK" && "$MST"`), make `a.txt` dirty, wait more than 5 s, `kill -KILL <pid>`. Expect: `$REC` has the backup pair written by the 5 s cycle; relaunch shows the startup notice with the dir and "(1 file)".
 - [ ] A clean save removes the backup: launch, dirty `a.txt`, wait more than 6 s (a backup appears in `$REC`), save with Ctrl+S. Expect: within about 5 s the backup pair for it is gone, and the earlier crash's backup (from the previous item) is still there.
-- [ ] Reopening a crashed file: first `[ -n "$REC" ] && rm -rf "$REC"/*`, then crash once more as above (dirty `a.txt`, wait more than 5 s, `kill -KILL`) so exactly one backup of `a.txt` is in `$REC`. Then launch, open `a.txt`, edit it (dirty), wait more than 6 s. Expect: `ls $REC` now shows the earlier copy aside, renamed `<hash>-a.txt~<seconds>` (plus its `.origin`), and a new `<hash>-a.txt` pair: two entries for `a.txt`. The earlier copy keeps its old text.
+- [ ] Reopening a crashed file: first `[ -n "$REC" ] && rm -rf "$REC"/*`, then crash once more as above (dirty `a.txt`, wait more than 5 s, `kill -KILL`) so exactly one backup of `a.txt` is in `$REC`. Then launch, open `a.txt`, edit it (dirty), wait more than 6 s. Expect: `ls -lR "$REC"` shows a `<hash>-a.txt` pair in each of two session directories. The earlier copy keeps its old text.
 - [ ] A backup never overwrites a real file: `cat $WORK/a.txt` still shows the text you last saved, never the backup text.
 - [ ] Quit normally with a dirty buffer and choose Discard. Expect: the existing prompts behave as before (Save / Discard / Cancel); no new prompt appears.
 - [ ] `rm -r "$XDG_STATE_HOME" "$WORK"` when done with sections 1 and 2 (these are the temp dirs). Before sections 3 to 8, run the section 0 `mktemp` lines again for new dirs.
@@ -121,7 +121,7 @@ mkdir /mnt/mst/proj && printf 'x\n' > /mnt/mst/proj/gone.txt && printf 'y\n' > /
 
 - [ ] The diff strip "File changed on disk." and its "Show latest" button look right in dark and light themes (muted bar above the diff, no overlap).
 - [ ] The startup notice is readable and not truncated beyond use; it does not appear when `$REC` is empty or missing.
-- [ ] Idle CPU with a dirty buffer open (launch with `XDG_STATE_HOME` set to a temp dir so the backups do not go to your real recovery dir): `top -b -n 1 -p $(pgrep -n ms-terminal) | tail -2`. Expect: a few percent at most (the 5 s cycle reads and hashes dirty buffers on the UI thread; a very large dirty file would show up here).
+- [ ] Idle CPU with a dirty buffer open (launch with `XDG_STATE_HOME` set to a temp dir so the backups do not go to your real recovery dir): `top -b -n 1 -p $(pgrep -n ms-terminal) | tail -2`. Expect: a few percent at most (the 5 s cycle captures dirty text on the UI thread and hashes it on the worker).
 
 ## 9. Build gates and the still-open checklists
 

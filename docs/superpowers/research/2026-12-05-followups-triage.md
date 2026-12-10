@@ -90,4 +90,4 @@ Usage
 7. Trash on other filesystems via `$topdir/.Trash-uid` (T2 #3; ms-files/src/trash.rs, explorer). M; bundle 0700 dirs and `localtime_r` check.
 8. Acceptance fix-forward slot: reserve for failures from the Plan 3/4/5 checklists (esp. Codex double-count in ms-usage/src/codex.rs).
 
-T2 left out: none. T3 candidates worth pulling in if capacity: usage `in_flight` panic recovery, 300-byte match selection, notice-tab recovery.
+T2 left out: none. The three T3 candidates identified for spare capacity were implemented in Plan 7: usage refresh panic recovery, full-length project-search match selection, and notice-tab recovery.

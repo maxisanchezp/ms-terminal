@@ -26,7 +26,7 @@ Tick each box only after observing the expected result.
 - [ ] Type plain letters and Shift+letters, including key repeat. Expect: each types exactly once (no doubles, none missing).
 - [ ] In zsh press Tab once on a partial command. Expect: completion works; focus does not jump.
 - [ ] Run `sleep 10`, then press Ctrl+C. Expect: it is interrupted.
-- [ ] Press Ctrl+P / Ctrl+N. Expect: history recalls up / down.
+- [ ] Press Up / Down in the shell to recall history. Ctrl+P opens the file picker.
 - [ ] Use arrows, Alt+B and Alt+F. Expect: cursor and word movement work.
 - [ ] Press Ctrl+Q in the terminal. Expect: shell receives ^Q, the app does not quit (Ctrl+Q quits only outside a terminal context).
 - [ ] Run `cat -v`, press Shift+Tab, then Ctrl+F, then Ctrl+C to leave. Expect: `^[[Z` and `^F` are printed (both keys reach the program).
@@ -41,7 +41,8 @@ Tick each box only after observing the expected result.
 - [ ] Run `printf '\e]8;;https://example.com\e\\link\e]8;;\e\\\n'` and Ctrl+click `link`. Expect: opens https://example.com; non-http/https/file schemes are ignored.
 - [ ] Scroll the wheel over scrollback. Expect: up = history, correct direction on Wayland and X11.
 - [ ] Scroll the wheel inside `htop` and `lazygit`. Expect: wheel works in both.
-- [ ] Press Ctrl+= / Ctrl+- and reset (per keymap). Expect: all panes re-measure, grid and PTY resize; clamped 6..72.
+- [ ] Place a terminal and a text editor side by side. In each pane, use Ctrl+= and Ctrl+- to choose a different font size. Each shortcut changes only panes of the focused type. Ctrl+0 restores that type's configured size. Terminal grids resize with their font. Both sizes stay within 6..72.
+- [ ] With two terminal tabs in different directories, switch between them and use `cd` and `cd ..`. The explorer follows the last focused terminal. The Git panel shows the repository containing that directory, including a nested repository, or its no-repository state.
 
 ## 4. Tabs & splits
 
@@ -54,6 +55,7 @@ Tick each box only after observing the expected result.
 - [ ] Activate a non-first group, then add a tab. Expect: the first group keeps its shown tab.
 - [ ] Split repeatedly, then drag a pane very small. Expect: no panic.
 - [ ] Change a tab title via OSC title. Expect: tab title updates.
+- [ ] With two terminal tabs, right-click the inactive tab label and choose Rename Terminal Tab. Enter a name and verify only that tab changes. Focus it and send a new OSC title; the custom label should stay. Use Ctrl+Shift+P → Rename Terminal Tab, clear the field, and press Enter to restore the latest shell title. Escape should leave a name unchanged.
 - [ ] Resize the window (also very small), then `tput cols`. Expect: value changes with the window; shell reflows.
 - [ ] Run a sync-output TUI. Expect: no freeze.
 - [ ] Run `printf '\e[?2026hX'; sleep 2`. Expect: X appears within about 1 s without further output.

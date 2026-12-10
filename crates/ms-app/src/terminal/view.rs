@@ -7,7 +7,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::name_prompt::{self, NamePrompt, NameTarget};
 use gpui_kit::base::dock::PanelEvent;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::*;
 use ms_term_core::{
     GridPoint, GridSize, MouseAction, MouseButton as TermButton, MouseEvent as TermMouse,
@@ -17,7 +20,7 @@ use ms_term_core::{
 
 use super::element::TerminalElement;
 use super::pointer::{
-    absolute_line, autoscroll_lines, cell_at, is_openable_url, selection_kind, take_wheel_lines,
+    autoscroll_lines, cell_at, is_openable_url, selection_kind, take_wheel_lines,
 };
 use super::runs::{SearchColors, readable_on};
 use super::search::{SearchBar, SearchStatus, status_after};
@@ -32,6 +35,8 @@ const COALESCE: Duration = Duration::from_millis(4);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalViewEvent {
     TitleChanged,
+    Focused,
+    DirectoryChanged,
     Exited,
 }
 
@@ -47,9 +52,8 @@ struct FontCache {
 enum Drag {
     /// Sent to the program as mouse reports.
     Report(TermButton),
-    /// A plain click: the selection starts once the pointer leaves the cell at
-    /// absolute grid `line` (viewport row minus display offset) and `col`.
-    Pending { line: i32, col: u16 },
+    /// The core tracks an empty anchor until the pointer leaves the pressed cell.
+    Pending(GridPoint),
     /// Extending the selection.
     Select,
 }
@@ -66,10 +70,30 @@ fn spawn_failure_message(error: &std::io::Error) -> String {
     format!("Couldn't start a shell: {error}")
 }
 
+#[derive(Default)]
+struct TabTitle {
+    shell: Option<SharedString>,
+    custom: Option<SharedString>,
+}
+
+impl TabTitle {
+    fn displayed(&self) -> SharedString {
+        self.custom
+            .clone()
+            .or_else(|| self.shell.clone())
+            .unwrap_or_else(|| "shell".into())
+    }
+
+    fn rename(&mut self, name: &str) {
+        let name = name.trim();
+        self.custom = (!name.is_empty()).then(|| name.to_owned().into());
+    }
+}
+
 pub struct TerminalView {
     session: Session,
     focus: FocusHandle,
-    title: Option<SharedString>,
+    title: TabTitle,
     exited: bool,
     sync_timer: Option<Task<()>>,
     font_cache: Option<FontCache>,
@@ -82,15 +106,16 @@ pub struct TerminalView {
     /// are mapped to cells from its origin and the workspace derives pane
     /// rects from it.
     painted_bounds: Rc<Cell<Bounds<Pixels>>>,
-    /// Last directory reported by the shell (OSC 7).
+    /// Last known directory of this shell.
     last_cwd: Option<PathBuf>,
+    cwd_poll: Option<Task<()>>,
     drag: Option<Drag>,
     /// Last cell sent as a drag report, so a held button reports once per cell.
     last_report_cell: Option<GridPoint>,
     /// Ticks while a selection drag is held above or below the terminal.
     autoscroll: Option<Task<()>>,
-    /// Last pointer position and painted bounds seen during a selection drag.
-    drag_pointer: Option<(Point<Pixels>, Bounds<Pixels>)>,
+    /// Last pointer position seen during a selection drag.
+    drag_pointer: Option<Point<Pixels>>,
     /// Fractional wheel lines not yet scrolled.
     wheel_carry: f32,
     /// The scrollback search bar, while open.
@@ -149,13 +174,43 @@ impl TerminalView {
             }
         });
 
+        // Some shells report directories only at startup. Publish procfs changes
+        // so an unchanged shell cwd cannot overwrite a foreground tool’s OSC 7.
+        let cwd_poll = match &session {
+            Session::Running(handle) if cfg!(target_os = "linux") => {
+                let handle = Arc::downgrade(handle);
+                let mut previous = cwd.clone();
+                Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(500))
+                            .await;
+                        let shell = handle.clone();
+                        let dir = cx
+                            .background_spawn(async move { shell.upgrade()?.shell_cwd() })
+                            .await;
+                        if let Some(dir) = dir
+                            && previous.as_ref() != Some(&dir)
+                        {
+                            previous = Some(dir.clone());
+                            if this.update(cx, |this, cx| this.set_cwd(dir, cx)).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }))
+            }
+            _ => None,
+        };
+
         TerminalRegistry::register(cx.weak_entity(), cx);
 
         let focus = cx.focus_handle();
         // The window title follows the focused terminal; IME composition does not
         // survive losing focus.
         let focus_subs = [
-            cx.on_focus_in(&focus, window, |this, window, _| {
+            cx.on_focus_in(&focus, window, |this, window, cx| {
+                cx.emit(TerminalViewEvent::Focused);
                 window.set_window_title(&this.title());
             }),
             cx.on_focus_out(&focus, window, |this, _, _, cx| {
@@ -168,7 +223,7 @@ impl TerminalView {
         Self {
             session,
             focus,
-            title: None,
+            title: TabTitle::default(),
             exited: false,
             sync_timer: None,
             font_cache: None,
@@ -176,7 +231,8 @@ impl TerminalView {
             preedit: None,
             cursor_cell: Rc::default(),
             painted_bounds: Rc::default(),
-            last_cwd: None,
+            last_cwd: cwd,
+            cwd_poll,
             drag: None,
             last_report_cell: None,
             autoscroll: None,
@@ -225,12 +281,12 @@ impl TerminalView {
         self.preedit.is_some()
     }
 
-    /// The OSC title if set, else "shell".
+    /// The user label, falling back to the current shell title.
     pub fn title(&self) -> SharedString {
-        self.title.clone().unwrap_or_else(|| "shell".into())
+        self.title.displayed()
     }
 
-    /// The shell's last reported working directory (OSC 7).
+    /// The shell's last known working directory.
     pub fn last_cwd(&self) -> Option<&PathBuf> {
         self.last_cwd.as_ref()
     }
@@ -263,14 +319,22 @@ impl TerminalView {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
                 TermEvent::ChildExit(_) => {
+                    self.cwd_poll = None;
                     self.exited = true;
                     // Nothing left to search or to type into.
                     self.search = None;
                     cx.emit(TerminalViewEvent::Exited);
                 }
-                TermEvent::Cwd(path) => self.last_cwd = Some(path),
+                TermEvent::Cwd(path) => self.set_cwd(path, cx),
                 TermEvent::Bell | TermEvent::PtyWrite(_) | TermEvent::Wakeup => {}
             }
+        }
+    }
+
+    fn set_cwd(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.last_cwd.as_ref() != Some(&path) {
+            self.last_cwd = Some(path);
+            cx.emit(TerminalViewEvent::DirectoryChanged);
         }
     }
 
@@ -280,11 +344,33 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.title = title;
+        self.title.shell = title;
+        if self.title.custom.is_none() {
+            self.notify_title(window, cx);
+        }
+    }
+
+    pub fn rename_tab(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.weak_entity();
+        let prompt = NamePrompt {
+            title: "Rename Terminal Tab".into(),
+            initial: self.title().to_string(),
+            target: NameTarget::TerminalTab,
+        };
+        name_prompt::open(prompt, window, cx, move |name, window, cx| {
+            let _ = view.update(cx, |this, cx| {
+                this.title.rename(&name);
+                this.notify_title(window, cx);
+            });
+        });
+    }
+
+    fn notify_title(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.focus.is_focused(window) {
             window.set_window_title(&self.title());
         }
         cx.emit(TerminalViewEvent::TitleChanged);
+        cx.emit(PanelEvent::LayoutChanged);
     }
 
     /// Arm a timer for the pending synchronized-output deadline, replacing any older one.
@@ -543,17 +629,9 @@ impl TerminalView {
                     self.last_report_cell = Some(at);
                 } else {
                     let kind = selection_kind(e.click_count);
-                    let offset = handle.with_core(|c| c.display_offset());
-                    handle.with_core(|c| match kind {
-                        // A single click clears; the selection starts on drag.
-                        SelectionKind::Simple => c.clear_selection(),
-                        _ => c.start_selection(at, kind),
-                    });
+                    handle.with_core(|c| c.start_selection(at, kind));
                     self.drag = Some(match kind {
-                        SelectionKind::Simple => Drag::Pending {
-                            line: absolute_line(at.row, offset),
-                            col: at.col,
-                        },
+                        SelectionKind::Simple => Drag::Pending(at),
                         _ => Drag::Select,
                     });
                     cx.notify();
@@ -588,6 +666,11 @@ impl TerminalView {
             // The release happened outside the window and was never seen.
             self.drag = None;
             self.stop_autoscroll();
+            if let Drag::Report(button) = drag
+                && let Some(at) = self.cell_at(e.position, bounds).or(self.last_report_cell)
+            {
+                self.report(button, MouseAction::Release, at, &e.modifiers);
+            }
             if matches!(drag, Drag::Select)
                 && let Some(text) = handle.with_core(|c| c.selection_text())
             {
@@ -605,25 +688,18 @@ impl TerminalView {
                     self.report(button, MouseAction::Drag, at, &e.modifiers);
                 }
             }
-            Drag::Pending { line, col } => {
-                let moved = handle.with_core(|c| {
-                    if absolute_line(at.row, c.display_offset()) == line && at.col == col {
-                        return false;
-                    }
-                    c.start_selection_at(line, col, SelectionKind::Simple);
-                    c.update_selection(at);
-                    true
-                });
-                if moved {
+            Drag::Pending(pressed) => {
+                if at != pressed {
+                    handle.with_core(|c| c.update_selection(at));
                     self.drag = Some(Drag::Select);
-                    self.drag_pointer = Some((e.position, bounds));
+                    self.drag_pointer = Some(e.position);
                     self.update_autoscroll(cx);
                     cx.notify();
                 }
             }
             Drag::Select => {
                 handle.with_core(|c| c.update_selection(at));
-                self.drag_pointer = Some((e.position, bounds));
+                self.drag_pointer = Some(e.position);
                 self.update_autoscroll(cx);
                 cx.notify();
             }
@@ -637,7 +713,8 @@ impl TerminalView {
 
     /// Lines to scroll for the last pointer position, 0 when inside the bounds.
     fn autoscroll_direction(&self) -> i32 {
-        self.drag_pointer.map_or(0, |(pos, bounds)| {
+        self.drag_pointer.map_or(0, |pos| {
+            let bounds = self.painted_bounds();
             autoscroll_lines(
                 f32::from(pos.y),
                 f32::from(bounds.origin.y),
@@ -648,7 +725,7 @@ impl TerminalView {
 
     /// Start the 50 ms autoscroll task while the pointer is outside the
     /// terminal; drop it once the pointer is back inside.
-    fn update_autoscroll(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn update_autoscroll(&mut self, cx: &mut Context<Self>) {
         if self.autoscroll_direction() == 0 {
             self.autoscroll = None;
             return;
@@ -674,7 +751,7 @@ impl TerminalView {
     /// One autoscroll step; false when the task should stop.
     fn autoscroll_tick(&mut self, cx: &mut Context<Self>) -> bool {
         let lines = self.autoscroll_direction();
-        let (Some(Drag::Select), Some((pos, bounds)), Some(handle)) =
+        let (Some(Drag::Select), Some(pos), Some(handle)) =
             (self.drag, self.drag_pointer, self.running())
         else {
             self.autoscroll = None;
@@ -686,7 +763,7 @@ impl TerminalView {
         }
         // `cell_at` clamps to the grid, so this is the edge row under the pointer.
         let mut scrolled = true;
-        if let Some(at) = self.cell_at(pos, bounds) {
+        if let Some(at) = self.cell_at(pos, self.painted_bounds()) {
             scrolled = handle.with_core(|c| {
                 let before = c.display_offset();
                 c.scroll_display(lines);
@@ -732,7 +809,7 @@ impl TerminalView {
                     cx.write_to_primary(ClipboardItem::new_string(text));
                 }
             }
-            (Some(Drag::Pending { .. }), MouseButton::Left) => self.drag = None,
+            (Some(Drag::Pending(_)), MouseButton::Left) => self.drag = None,
             _ => {}
         }
     }
@@ -808,8 +885,26 @@ impl gpui_kit::component::dock::Panel for TerminalView {
         Some(self.title())
     }
 
-    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        TerminalView::title(self)
+    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.weak_entity();
+        h_flex()
+            .id("terminal-tab-label")
+            .max_w(px(260.))
+            .min_w_0()
+            .gap_2()
+            .child(Icon::new(IconName::SquareTerminal).small().flex_shrink_0())
+            .child(div().min_w_0().truncate().child(TerminalView::title(self)))
+            .context_menu(move |menu, _, _| {
+                let view = view.clone();
+                menu.item(PopupMenuItem::new("Rename Terminal Tab").on_click(
+                    move |_, window, cx| {
+                        let view = view.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = view.update(cx, |this, cx| this.rename_tab(window, cx));
+                        });
+                    },
+                ))
+            })
     }
 
     fn inner_padding(&self, _: &App) -> bool {
@@ -819,7 +914,7 @@ impl gpui_kit::component::dock::Panel for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (palette, selection, accent, family, size) = {
+        let (palette, selection, accent, family, size, glass) = {
             let config = cx.global::<AppState>();
             (
                 config.theme.terminal.clone(),
@@ -827,12 +922,18 @@ impl Render for TerminalView {
                 config.theme.ui.accent,
                 config.settings.get().terminal_font_family.clone(),
                 config.settings.get().terminal_font_size,
+                config.theme.glass,
             )
         };
         let background: Hsla = rgb((u32::from(palette.background.r) << 16)
             | (u32::from(palette.background.g) << 8)
             | u32::from(palette.background.b))
         .into();
+        let background = if glass {
+            background.opacity(0.30)
+        } else {
+            background
+        };
         let Some(handle) = self.running() else {
             let fg: Hsla = rgb((u32::from(palette.foreground.r) << 16)
                 | (u32::from(palette.foreground.g) << 8)
@@ -863,6 +964,7 @@ impl Render for TerminalView {
             )
             .size_full()
             .bg(background)
+            .overflow_hidden()
             .child(TerminalElement {
                 handle,
                 palette,
@@ -1005,5 +1107,22 @@ impl EntityInputHandler for TerminalView {
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         None
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::TabTitle;
+
+    #[test]
+    fn custom_title_survives_shell_changes_and_can_be_cleared() {
+        let mut title = TabTitle::default();
+        title.rename("  build / 测试  ");
+        title.shell = Some("running tests".into());
+        assert_eq!(title.displayed().as_ref(), "build / 测试");
+        title.rename(" ");
+        assert_eq!(title.displayed().as_ref(), "running tests");
+        title.shell = None;
+        assert_eq!(title.displayed().as_ref(), "shell");
     }
 }

@@ -7,14 +7,13 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{IconName, Sizable as _, h_flex};
+use gpui_kit::component::{Icon, IconName, RopeExt as _, Sizable as _, h_flex};
 use ms_files::{DiskState, load_file_hashed};
 
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::input::{
     Editor, EditorState, Escape, InputEvent, Position, Redo, TabSize,
 };
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::*;
 use ms_config::EditorSettings;
@@ -24,7 +23,7 @@ use super::banner::{self, Banner};
 use super::buffer::BufferMeta;
 use super::conflict::ProbeGate;
 use super::occurrence::{OccurrenceTracker, Occurrences, next_selectable, word_range_at};
-use super::sync::{SaveResult, SaveState};
+use super::sync::SaveState;
 use super::watch::WatchHandle;
 use crate::actions::editor as actions;
 use crate::app_state::AppState;
@@ -32,6 +31,8 @@ use crate::metrics::cached_mono_family;
 
 /// Quiet time after the last edit before the dirty flag is recomputed.
 const DIRTY_DEBOUNCE: Duration = Duration::from_millis(150);
+
+const AUTO_SAVE_DELAY: Duration = Duration::from_secs(1);
 
 const BINARY_NOTICE: &str = "Binary file — not shown";
 const TOO_LARGE_NOTICE: &str = "File is larger than 4 MB — open it in a terminal";
@@ -63,7 +64,13 @@ pub(super) enum Body {
     Notice(SharedString),
 }
 
+enum PendingNavigation {
+    Line(u32),
+    Match(u32, u32, ms_search::MatchFingerprint),
+}
+
 pub struct EditorView {
+    pending_navigation: Option<PendingNavigation>,
     pub(super) path: PathBuf,
     pub(super) body: Body,
     /// Ancestor of the editor and its find bar; focus anywhere inside counts
@@ -78,6 +85,7 @@ pub struct EditorView {
     applied: EditorSettings,
     pub(super) occurrences: OccurrenceTracker,
     dirty_task: Option<Task<()>>,
+    auto_save_task: Option<Task<()>>,
     painted_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Subscription to the current editor state's changes.
     body_sub: Option<Subscription>,
@@ -118,6 +126,7 @@ impl EditorView {
         let settings = cx.global::<AppState>().settings.get().editor;
         EditorRegistry::register(cx.weak_entity(), cx);
         let mut this = Self {
+            pending_navigation: None,
             path: path.clone(),
             body: Body::Notice(SharedString::default()),
             root_focus: cx.focus_handle(),
@@ -126,6 +135,7 @@ impl EditorView {
             applied: settings,
             occurrences: OccurrenceTracker::default(),
             dirty_task: None,
+            auto_save_task: None,
             painted_bounds: Rc::new(Cell::new(Bounds::default())),
             body_sub: None,
             banner: None,
@@ -149,6 +159,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.auto_save_task = None;
         let path = self.path.clone();
         self.banner = None;
         match loaded {
@@ -187,15 +198,27 @@ impl EditorView {
                         if matches!(event, InputEvent::Change) {
                             this.occurrences.reset();
                             this.schedule_dirty_check(window, cx);
+                            this.schedule_auto_save(window, cx);
                         }
                     },
                 ));
                 let meta = BufferMeta::new(path, line_ending, trailing_newline, disk, hash, &text);
                 self.body = Body::Text { state, meta };
                 self.set_dirty_flag(false, cx);
-                self.ensure_watch(window, cx);
+                if self.root_focus.is_focused(window) {
+                    window.focus(&self.focus_handle(cx), cx);
+                }
+                match self.pending_navigation.take() {
+                    Some(PendingNavigation::Line(line)) => self.goto_line(line, cx),
+                    Some(PendingNavigation::Match(line, col, matched)) => {
+                        self.goto_line(line, cx);
+                        self.select_match(line, col, matched, cx);
+                    }
+                    None => {}
+                }
             }
         }
+        self.ensure_watch(window, cx);
         cx.notify();
     }
 
@@ -219,6 +242,9 @@ impl EditorView {
     /// report the old name as deleted).
     pub fn retarget(&mut self, new_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.path = new_path.clone();
+        if self.banner == Some(Banner::Deleted) {
+            self.banner = None;
+        }
         self.watch = None;
         self.watch_task = None;
         self.probe_task = None;
@@ -230,8 +256,8 @@ impl EditorView {
             let first_line = state.read(cx).value();
             let language = language_for(&new_path, first_line.lines().next());
             state.update(cx, |s, cx| s.set_highlighter(language, cx));
-            self.ensure_watch(window, cx);
         }
+        self.ensure_watch(window, cx);
         cx.emit(PanelEvent::LayoutChanged);
         cx.notify();
     }
@@ -281,10 +307,15 @@ impl EditorView {
     }
 
     /// Move the cursor to 1-based `line`.
-    pub fn goto_line(&mut self, line: u32, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn goto_line(&mut self, line: u32, cx: &mut Context<Self>) {
         if let Body::Text { state, .. } = &self.body {
             let position = Position::new(line.saturating_sub(1), 0);
-            state.update(cx, |s, cx| s.set_cursor_position(position, window, cx));
+            state.update(cx, |s, cx| {
+                let offset = s.text().position_to_offset(&position);
+                s.set_selected_range(offset..offset, cx);
+            });
+        } else {
+            self.pending_navigation = Some(PendingNavigation::Line(line));
         }
     }
 
@@ -302,7 +333,13 @@ impl EditorView {
     /// Select the match a search hit described, if the text at `line` and
     /// `col` (1-based) is still `matched`. Otherwise the selection is left
     /// alone (a `goto_line` has put the cursor on the line).
-    pub fn select_match(&mut self, line: u32, col: u32, matched: &str, cx: &mut Context<Self>) {
+    pub fn select_match(
+        &mut self,
+        line: u32,
+        col: u32,
+        matched: ms_search::MatchFingerprint,
+        cx: &mut Context<Self>,
+    ) {
         if let Body::Text { state, .. } = &self.body {
             state.update(cx, |s, cx| {
                 let text = s.value();
@@ -310,6 +347,8 @@ impl EditorView {
                     s.set_selected_range(range, cx);
                 }
             });
+        } else {
+            self.pending_navigation = Some(PendingNavigation::Match(line, col, matched));
         }
     }
 
@@ -319,6 +358,30 @@ impl EditorView {
             cx.background_executor().timer(DIRTY_DEBOUNCE).await;
             let _ = this.update(cx, |this, cx| this.refresh_dirty(cx));
         }));
+    }
+
+    pub(super) fn schedule_auto_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.auto_save_task = self.applied.auto_save.then(|| {
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(AUTO_SAVE_DELAY).await;
+                    let retry = this.update_in(cx, |editor, window, cx| {
+                        if editor.banner.is_some() || !editor.is_dirty(cx) {
+                            return false;
+                        }
+                        // Let the user finish any close, reload or overwrite decision first.
+                        if window.has_active_dialog(cx) || editor.save_state != SaveState::Idle {
+                            return true;
+                        }
+                        editor.start_auto_save(window, cx);
+                        false
+                    });
+                    if !matches!(retry, Ok(true)) {
+                        break;
+                    }
+                }
+            })
+        });
     }
 
     /// Compare the buffer with the saved text. Emits and notifies the dock
@@ -335,23 +398,6 @@ impl EditorView {
             cx.emit(PanelEvent::LayoutChanged);
             cx.notify();
         }
-    }
-
-    /// Ctrl+S: save, and say so if it fails.
-    fn save_with_notice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let task = self.save(window, cx);
-        let name = file_name(&self.path);
-        cx.spawn_in(window, async move |this, cx| {
-            if let SaveResult::Failed(e) = task.await {
-                let _ = this.update_in(cx, |_, window, cx| {
-                    window.push_notification(
-                        Notification::error(format!("Couldn't save {name}: {e}")),
-                        cx,
-                    );
-                });
-            }
-        })
-        .detach();
     }
 
     fn find(&mut self, cx: &mut Context<Self>) {
@@ -378,6 +424,9 @@ impl EditorView {
     fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next = cx.global::<AppState>().settings.get().editor;
         let prev = std::mem::replace(&mut self.applied, next);
+        if next.auto_save != prev.auto_save {
+            self.schedule_auto_save(window, cx);
+        }
         let Body::Text { state, .. } = &self.body else {
             return;
         };
@@ -459,7 +508,7 @@ pub fn apply_settings_to_all(cx: &mut App) {
         .try_global::<EditorRegistry>()
         .map(|r| r.0.iter().filter_map(|w| w.upgrade()).collect())
         .unwrap_or_default();
-    let Some(window) = cx.windows().into_iter().next() else {
+    let Some(window) = cx.try_global::<crate::MainWindow>().map(|w| w.0) else {
         return;
     };
     for editor in live {
@@ -518,6 +567,7 @@ impl gpui_kit::component::dock::Panel for EditorView {
                     cx.emit(EditorViewEvent::CloseRequested)
                 }),
             )
+            .child(Icon::new(IconName::FileText).small().flex_shrink_0())
             .child(self.tab_title())
             .child(close)
     }
@@ -530,34 +580,38 @@ impl gpui_kit::component::dock::Panel for EditorView {
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bounds = self.painted_bounds.clone();
-        let root = div()
-            .id("editor")
-            .key_context("Editor")
-            .track_focus(&self.root_focus)
-            .on_action(cx.listener(|this, _: &actions::Save, w, cx| this.save_with_notice(w, cx)))
-            .on_action(cx.listener(|this, _: &actions::Find, _, cx| this.find(cx)))
-            .on_action(cx.listener(|this, _: &actions::Redo, w, cx| this.redo(w, cx)))
-            // Capture runs before the kit's Escape handler collapses extra
-            // cursors; propagation continues so the kit still handles it.
-            .capture_action(cx.listener(|this, _: &Escape, _, _| this.occurrences.reset()))
-            .on_action(
-                cx.listener(|this, _: &actions::SelectNextOccurrence, _, cx| {
-                    this.select_next_occurrence(cx)
-                }),
-            )
-            .on_action(
-                cx.listener(|this, _: &actions::ToggleSoftWrap, w, cx| {
+        let root =
+            div()
+                .id("editor")
+                .key_context("Editor")
+                .track_focus(&self.root_focus)
+                .on_action(cx.listener(|this, _: &actions::Save, w, cx| this.request_save(w, cx)))
+                .on_action(cx.listener(|this, _: &actions::Find, _, cx| this.find(cx)))
+                .on_action(cx.listener(|this, _: &actions::Redo, w, cx| this.redo(w, cx)))
+                .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, _| {
+                    if event.button == MouseButton::Left && event.click_count >= 2 {
+                        this.occurrences.reset();
+                    }
+                }))
+                // Capture runs before the kit's Escape handler collapses extra
+                // cursors; propagation continues so the kit still handles it.
+                .capture_action(cx.listener(|this, _: &Escape, _, _| this.occurrences.reset()))
+                .on_action(
+                    cx.listener(|this, _: &actions::SelectNextOccurrence, _, cx| {
+                        this.select_next_occurrence(cx)
+                    }),
+                )
+                .on_action(cx.listener(|this, _: &actions::ToggleSoftWrap, w, cx| {
                     this.toggle_soft_wrap(w, cx)
-                }),
-            )
-            .size_full()
-            .relative()
-            .bg(cx.theme().background)
-            .child(
-                canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
-                    .absolute()
-                    .size_full(),
-            );
+                }))
+                .size_full()
+                .relative()
+                .bg(cx.theme().background)
+                .child(
+                    canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
+                        .absolute()
+                        .size_full(),
+                );
         match &self.body {
             Body::Notice(text) => root
                 .flex()
