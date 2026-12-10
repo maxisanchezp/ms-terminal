@@ -1,4 +1,4 @@
-//! The left sidebar: one panel at a time, the explorer or the git panel.
+//! The workspace sidebar: one panel at a time, the explorer or the git panel.
 //! Not a dock item: the workspace shows or hides it beside the dock.
 
 use crate::actions::{usage, workspace as act};
@@ -82,8 +82,6 @@ impl Render for Sidebar {
             .track_focus(&self.focus)
             .size_full()
             .bg(theme.background)
-            .border_r_1()
-            .border_color(theme.border)
             .child(div().flex_1().min_h_0().overflow_hidden().child(body))
             .child(
                 h_flex()

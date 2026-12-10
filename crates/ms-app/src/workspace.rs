@@ -20,7 +20,7 @@ use gpui_kit::base::Placement;
 use gpui_kit::base::dock::{DockPlacement, InsertTarget, NodeId, PaneRef, PanelId};
 use gpui_kit::component::dock::{DockArea, DockLayout, DockSkin, PanelHandle};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::component::{Sizable as _, button::ButtonVariants as _};
 use gpui_kit::component::{TitleBar, WindowExt as _, h_flex};
 use gpui_kit::*;
@@ -161,8 +161,9 @@ pub struct Workspace {
     /// The last complete file listing for the open-file picker, and when it
     /// was built. Never a cancelled (partial) listing.
     file_cache: Option<(Arc<FileList>, Instant)>,
-    /// The left panel; not a dock item, so it never enters `tabs`.
+    /// The sidebar lives outside the dock and never enters `tabs`.
     sidebar: Entity<Sidebar>,
+    sidebar_width: Pixels,
     preferences: Option<AnyWindowHandle>,
     sidebar_terminal: Option<EntityId>,
     sidebar_directory: PathBuf,
@@ -213,6 +214,7 @@ impl Workspace {
             quit_saving: false,
             file_cache: None,
             sidebar,
+            sidebar_width: px(260.),
             preferences: None,
             explorer,
             git_panel,
@@ -1482,6 +1484,31 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let right = cx.global::<AppState>().settings.get().sidebar_position
+            == ms_config::SidebarPosition::Right;
+        let sidebar = resizable_panel()
+            .size(self.sidebar_width)
+            .size_range(px(180.)..px(560.))
+            .visible(self.sidebar_shown.is_some())
+            .child(self.sidebar.clone());
+        let content = resizable_panel().child(self.dock.clone());
+        // The resizer tracks sizes by slot. Give each ordering its own layout
+        // identity and carry the sidebar's last dragged width to its new slot.
+        let panels = h_resizable(("workspace", usize::from(right)))
+            .children(if right {
+                [content, sidebar]
+            } else {
+                [sidebar, content]
+            })
+            .on_resize(
+                cx.listener(move |this, state: &Entity<ResizableState>, _, cx| {
+                    if let Some(width) = state.read(cx).sizes().get(usize::from(right))
+                        && *width > px(0.)
+                    {
+                        this.sidebar_width = *width;
+                    }
+                }),
+            );
         let sidebar_label = if self.sidebar_shown.is_some() {
             "Hide sidebar"
         } else {
@@ -1636,7 +1663,11 @@ impl Render for Workspace {
                             .gap_2()
                             .child(
                                 gpui_kit::component::button::Button::new("toggle-sidebar")
-                                    .icon(gpui_kit::component::IconName::PanelLeft)
+                                    .icon(if right {
+                                        gpui_kit::component::IconName::PanelRight
+                                    } else {
+                                        gpui_kit::component::IconName::PanelLeft
+                                    })
                                     .accessibility_label(sidebar_label)
                                     .tooltip(sidebar_label)
                                     .ghost()
@@ -1663,18 +1694,6 @@ impl Render for Workspace {
                             ),
                     ),
             )
-            .child(
-                div().flex_1().min_h_0().child(
-                    h_resizable("workspace")
-                        .child(
-                            resizable_panel()
-                                .size(px(260.))
-                                .size_range(px(180.)..px(560.))
-                                .visible(self.sidebar_shown.is_some())
-                                .child(self.sidebar.clone()),
-                        )
-                        .child(resizable_panel().child(self.dock.clone())),
-                ),
-            )
+            .child(div().flex_1().min_h_0().child(panels))
     }
 }
