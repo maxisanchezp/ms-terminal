@@ -1,6 +1,6 @@
 # MS Terminal
 
-MS Terminal is an open-source desktop workspace that combines a terminal emulator with a lightweight code editor. It is built in Rust with GPUI and is intended for people who want a focused place to work with shell sessions, project files, and Git changes.
+MS Terminal is an open-source desktop workspace that combines a terminal emulator with a lightweight code editor. It is built in Rust and is intended for people who want a focused place to work with shell sessions, project files, and Git changes.
 
 The project is under active development. Features and platform support may change as the application matures.
 
