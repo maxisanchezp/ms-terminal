@@ -226,6 +226,7 @@ mod tests {
     #[test]
     fn simple_named_keys() {
         assert_eq!(enc("enter"), b("\r"));
+        assert_eq!(enc("ctrl-enter"), b("\n"));
         assert_eq!(enc("backspace"), Some(vec![0x7f]));
         assert_eq!(enc("escape"), Some(vec![0x1b]));
         assert_eq!(enc("space"), b(" "));
