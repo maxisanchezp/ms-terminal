@@ -65,3 +65,45 @@ impl Repo {
         &self.git
     }
 }
+
+impl Repo {
+    /// Read a file at HEAD for comparison with an in-memory editor buffer.
+    /// A new file has an empty base. Ignored files have no base.
+    pub fn editor_base(&self, path: &Path) -> Option<Vec<u8>> {
+        let relative = path.strip_prefix(self.top()).ok()?;
+        let mut object = std::ffi::OsString::from("HEAD:");
+        object.push(relative);
+        let output = self.git.run_capped(
+            &self.top,
+            &[OsStr::new("cat-file"), OsStr::new("blob"), &object],
+            None,
+            None,
+            4 * 1024 * 1024,
+            &[0],
+        );
+        match output {
+            Ok((output, false)) => Some(output.stdout),
+            Ok((_, true)) => None,
+            Err(GitError::Failed {
+                code: Some(128), ..
+            }) => match self.git.run(
+                &self.top,
+                &[
+                    // check-ignore rejects literal pathspec magic. The
+                    // relative prefix keeps filenames from introducing magic.
+                    OsStr::new("--no-literal-pathspecs"),
+                    OsStr::new("check-ignore"),
+                    OsStr::new("-q"),
+                    OsStr::new("--"),
+                    Path::new(".").join(relative).as_os_str(),
+                ],
+                None,
+                None,
+            ) {
+                Err(GitError::Failed { code: Some(1), .. }) => Some(Vec::new()),
+                _ => None,
+            },
+            Err(_) => None,
+        }
+    }
+}

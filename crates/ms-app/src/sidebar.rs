@@ -35,7 +35,7 @@ impl Sidebar {
     }
 
     /// Show `shown` (the panel kind the workspace shows), or hide the sidebar
-    /// with `None`. The git panel polls only while it is the panel shown.
+    /// with `None`. Both panels use the Git status poll.
     pub fn set_shown(
         &mut self,
         shown: Option<SidebarKind>,
@@ -49,8 +49,9 @@ impl Sidebar {
             cx.notify();
         }
         let git_shown = shown == Some(SidebarKind::Git);
-        self.git
-            .update(cx, |git, cx| git.set_shown(git_shown, window, cx));
+        self.git.update(cx, |git, cx| {
+            git.set_shown(git_shown, shown.is_some(), window, cx)
+        });
     }
 
     pub fn kind(&self) -> SidebarKind {

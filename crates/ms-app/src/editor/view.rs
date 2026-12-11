@@ -19,6 +19,7 @@ use gpui_kit::*;
 use ms_config::EditorSettings;
 use ms_files::{Loaded, language_for};
 
+use super::annotations::Annotations;
 use super::banner::{self, Banner};
 use super::buffer::BufferMeta;
 use super::conflict::ProbeGate;
@@ -86,6 +87,8 @@ pub struct EditorView {
     pub(super) occurrences: OccurrenceTracker,
     dirty_task: Option<Task<()>>,
     auto_save_task: Option<Task<()>>,
+    annotations: Annotations,
+    _annotation_focus: Subscription,
     painted_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Subscription to the current editor state's changes.
     body_sub: Option<Subscription>,
@@ -125,17 +128,23 @@ impl EditorView {
     fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = cx.global::<AppState>().settings.get().editor;
         EditorRegistry::register(cx.weak_entity(), cx);
+        let root_focus = cx.focus_handle();
+        let annotation_focus = cx.on_focus_in(&root_focus, window, |this, _, cx| {
+            this.refresh_annotations(cx);
+        });
         let mut this = Self {
             pending_navigation: None,
             path: path.clone(),
             body: Body::Notice(SharedString::default()),
-            root_focus: cx.focus_handle(),
+            root_focus,
             dirty: false,
             soft_wrap: settings.soft_wrap,
             applied: settings,
             occurrences: OccurrenceTracker::default(),
             dirty_task: None,
             auto_save_task: None,
+            annotations: Annotations::default(),
+            _annotation_focus: annotation_focus,
             painted_bounds: Rc::new(Cell::new(Bounds::default())),
             body_sub: None,
             banner: None,
@@ -199,11 +208,14 @@ impl EditorView {
                             this.occurrences.reset();
                             this.schedule_dirty_check(window, cx);
                             this.schedule_auto_save(window, cx);
+                            this.refresh_annotations(cx);
                         }
                     },
                 ));
                 let meta = BufferMeta::new(path, line_ending, trailing_newline, disk, hash, &text);
+                self.annotations = Annotations::new(&state, cx);
                 self.body = Body::Text { state, meta };
+                self.refresh_annotations(cx);
                 self.set_dirty_flag(false, cx);
                 if self.root_focus.is_focused(window) {
                     window.focus(&self.focus_handle(cx), cx);
@@ -226,6 +238,7 @@ impl EditorView {
     pub(super) fn show_notice(&mut self, message: String, cx: &mut Context<Self>) {
         self.body = Body::Notice(message.into());
         self.body_sub = None;
+        self.annotations = Annotations::default();
         self.banner = None;
         self.set_dirty_flag(false, cx);
         cx.notify();
@@ -257,6 +270,7 @@ impl EditorView {
             let language = language_for(&new_path, first_line.lines().next());
             state.update(cx, |s, cx| s.set_highlighter(language, cx));
         }
+        self.refresh_annotations(cx);
         self.ensure_watch(window, cx);
         cx.emit(PanelEvent::LayoutChanged);
         cx.notify();
@@ -358,6 +372,12 @@ impl EditorView {
             cx.background_executor().timer(DIRTY_DEBOUNCE).await;
             let _ = this.update(cx, |this, cx| this.refresh_dirty(cx));
         }));
+    }
+
+    pub(crate) fn refresh_annotations(&mut self, cx: &mut Context<Self>) {
+        if let Body::Text { state, .. } = &self.body {
+            self.annotations.refresh(state, self.path.clone(), cx);
+        }
     }
 
     pub(super) fn schedule_auto_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {

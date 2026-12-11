@@ -1,5 +1,6 @@
 //! Editor tabs: a gpui-kit `Editor` wrapped as a dock panel.
 
+mod annotations;
 mod banner;
 mod buffer;
 mod conflict;

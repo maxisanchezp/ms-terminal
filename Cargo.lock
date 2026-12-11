@@ -4173,8 +4173,10 @@ dependencies = [
  "notify 9.0.0",
  "serde_json",
  "signal-hook",
+ "similar",
  "smol",
  "tempfile",
+ "tree-sitter",
  "unicode-width",
 ]
 

@@ -7,7 +7,7 @@
 //! Every listing request carries a generation; a result that is no longer the
 //! latest request for its directory is dropped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +22,8 @@ use ms_files::{
     DirEntryInfo, TrashDir, TrashError, create_dir, create_file, list_dir, move_to_trash,
     rename_no_replace,
 };
+
+use ms_git::{Change, Status};
 
 use super::{Applied, ExplorerModel, Row};
 use crate::actions::explorer as act;
@@ -65,6 +67,10 @@ enum NewKind {
 /// Row source: a copy of the model's rows.
 struct Rows {
     rows: Vec<Row>,
+    git: HashMap<PathBuf, Change>,
+    untracked_dirs: HashSet<PathBuf>,
+    dirty: HashSet<PathBuf>,
+    repo_top: Option<PathBuf>,
     /// The view the right-click menu acts on.
     view: WeakEntity<ExplorerView>,
 }
@@ -117,6 +123,27 @@ impl ListDelegate for Rows {
         } else {
             theme.foreground
         };
+        let change = self
+            .git
+            .get(&row.path)
+            .copied()
+            .or_else(|| {
+                (!row.ignored
+                    && row
+                        .path
+                        .ancestors()
+                        .any(|path| self.untracked_dirs.contains(path)))
+                .then_some(Change::Added)
+            })
+            .or_else(|| {
+                (self
+                    .repo_top
+                    .as_ref()
+                    .is_some_and(|top| row.path.starts_with(top))
+                    && !row.ignored
+                    && self.dirty.contains(&row.path))
+                .then_some(Change::Modified)
+            });
         let chevron = row.is_dir.then_some(if row.expanded {
             IconName::ChevronDown
         } else {
@@ -154,6 +181,14 @@ impl ListDelegate for Rows {
                             .flex_shrink_0(),
                     )
                     .child(div().min_w_0().truncate().text_sm().child(row.name.clone()))
+                    .children(change.map(|change| {
+                        div()
+                            .ml_auto()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(crate::git::change_color(change, cx))
+                            .child(change.badge().to_string())
+                    }))
                     .context_menu(move |menu, _, _| {
                         let entry = |label: &'static str,
                                      run: fn(
@@ -227,6 +262,10 @@ impl ExplorerView {
         let (events, incoming) = smol::channel::unbounded();
         let rows = Rows {
             rows: Vec::new(),
+            git: HashMap::new(),
+            untracked_dirs: HashSet::new(),
+            dirty: HashSet::new(),
+            repo_top: None,
             view: cx.weak_entity(),
         };
         let list = cx.new(|cx| ListState::new(rows, window, cx));
@@ -269,11 +308,82 @@ impl ExplorerView {
     /// Show another folder: forget everything about the old one.
     pub fn set_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         self.model.change_root(root);
+        self.clear_git_status(cx);
         self.generations.clear();
         self.listing_tasks.clear();
         self.watches.clear();
         self.request_missing(cx);
         let _ = self.events.try_send(Event::Sync);
+    }
+
+    pub fn set_git_status(&mut self, top: &Path, status: &Status, cx: &mut Context<Self>) {
+        let mut git = HashMap::new();
+        let mut untracked_dirs = HashSet::new();
+        let root = self.model.root();
+        for entry in &status.entries {
+            let change = if entry.untracked {
+                Change::Added
+            } else if entry.conflicted {
+                Change::Modified
+            } else if let Some(change) = entry.unstaged.or(entry.staged) {
+                change
+            } else {
+                continue;
+            };
+            let path = top.join(&entry.path);
+            if entry.untracked && entry.path.as_os_str().as_encoded_bytes().ends_with(b"/") {
+                untracked_dirs.insert(path.clone());
+            }
+            for ancestor in path.ancestors().take_while(|path| *path != root) {
+                if !ancestor.starts_with(root) {
+                    break;
+                }
+                git.entry(ancestor.to_path_buf())
+                    .and_modify(|current| {
+                        if *current != change {
+                            *current = Change::Modified;
+                        }
+                    })
+                    .or_insert(change);
+            }
+        }
+        self.list.update(cx, |list, cx| {
+            let rows = list.delegate_mut();
+            if rows.git != git
+                || rows.untracked_dirs != untracked_dirs
+                || rows.repo_top.as_deref() != Some(top)
+            {
+                rows.repo_top = Some(top.to_path_buf());
+                rows.git = git;
+                rows.untracked_dirs = untracked_dirs;
+                cx.notify();
+            }
+        });
+    }
+
+    pub fn set_dirty_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let dirty = paths
+            .iter()
+            .flat_map(|path| path.ancestors().map(Path::to_path_buf))
+            .collect();
+        self.list.update(cx, |list, cx| {
+            let rows = list.delegate_mut();
+            if rows.dirty != dirty {
+                rows.dirty = dirty;
+                cx.notify();
+            }
+        });
+    }
+
+    pub fn clear_git_status(&mut self, cx: &mut Context<Self>) {
+        self.list.update(cx, |list, cx| {
+            let rows = list.delegate_mut();
+            if rows.repo_top.take().is_some() {
+                rows.git.clear();
+                rows.untracked_dirs.clear();
+                cx.notify();
+            }
+        });
     }
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {

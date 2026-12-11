@@ -340,6 +340,7 @@ impl EditorView {
             replace_keeping_caret(&state, &text, window, cx);
         }
         meta.replace_loaded(line_ending, trailing_newline, disk, hash, &text);
+        self.refresh_annotations(cx);
         self.banner = None;
         self.occurrences.reset();
         self.refresh_dirty(cx);

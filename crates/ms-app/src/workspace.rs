@@ -295,7 +295,10 @@ impl Workspace {
             window,
             |this, editor, event: &EditorViewEvent, window, cx| match event {
                 // The tab title carries the dirty marker.
-                EditorViewEvent::DirtyChanged => this.dock.update(cx, |_, cx| cx.notify()),
+                EditorViewEvent::DirtyChanged => {
+                    this.dock.update(cx, |_, cx| cx.notify());
+                    this.refresh_explorer_buffers(cx);
+                }
                 // A save changes the git status too.
                 EditorViewEvent::Saved => {
                     this.dock.update(cx, |_, cx| cx.notify());
@@ -309,6 +312,7 @@ impl Workspace {
                 EditorViewEvent::Closed => {
                     let item = Item::Editor(editor.clone());
                     this.tabs.retain(|t| t.item != item);
+                    this.refresh_explorer_buffers(cx);
                 }
             },
         );
@@ -816,11 +820,46 @@ impl Workspace {
         self.focus_item(&item, window, cx);
     }
 
+    fn refresh_explorer_buffers(&self, cx: &mut Context<Self>) {
+        let dirty = self
+            .tabs
+            .iter()
+            .filter_map(|tab| match &tab.item {
+                Item::Editor(editor) if editor.read(cx).is_dirty(cx) => {
+                    Some(editor.read(cx).path().to_path_buf())
+                }
+                _ => None,
+            })
+            .collect();
+        self.explorer
+            .update(cx, |explorer, cx| explorer.set_dirty_paths(dirty, cx));
+    }
+
+    pub fn update_git_badges(
+        &mut self,
+        top: &Path,
+        status: &ms_git::Status,
+        cx: &mut Context<Self>,
+    ) {
+        self.explorer
+            .update(cx, |explorer, cx| explorer.set_git_status(top, status, cx));
+    }
+
     /// Run every open diff again (after the git status changed).
     pub fn refresh_diffs(&mut self, cx: &mut Context<Self>) {
         for tab in &self.tabs {
             if let Item::Diff(v) = &tab.item {
                 v.update(cx, |v, cx| v.refresh(cx));
+            }
+        }
+    }
+
+    pub(crate) fn refresh_editor_annotations(&mut self, root: &Path, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            if let Item::Editor(editor) = &tab.item
+                && editor.read(cx).path().starts_with(root)
+            {
+                editor.update(cx, |editor, cx| editor.refresh_annotations(cx));
             }
         }
     }
@@ -934,6 +973,10 @@ impl Workspace {
                 editor.update(cx, |e, cx| e.retarget(path, window, cx));
             }
         }
+        let workspace = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = workspace.update(cx, |this, cx| this.refresh_explorer_buffers(cx));
+        });
         self.dock.update(cx, |_, cx| cx.notify());
     }
 
@@ -1055,6 +1098,9 @@ impl Workspace {
             None
         };
         let tab = self.tabs.remove(pos);
+        if matches!(&tab.item, Item::Editor(_)) {
+            self.refresh_explorer_buffers(cx);
+        }
         self.dock.update(cx, |dock, cx| match &tab.item {
             Item::Terminal(v) => dock.remove_panel(v.clone(), window, cx),
             Item::Editor(v) => dock.remove_panel(v.clone(), window, cx),

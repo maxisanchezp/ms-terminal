@@ -71,6 +71,29 @@ fn repo_is_send_and_sync() {
 }
 
 #[test]
+fn editor_base_reads_head_and_handles_missing_or_ignored_paths() {
+    let (dir, repo) = repo();
+    let tracked = repo.top().join(":(literal) tracked.txt");
+    let added = repo.top().join(":(literal) new.txt");
+    let ignored = repo.top().join("ignored.txt");
+    fs::write(repo.top().join(".gitignore"), "ignored.txt\n").unwrap();
+    fs::write(&tracked, "committed\r\n").unwrap();
+    assert_eq!(repo.editor_base(&added), Some(Vec::new()));
+    assert_eq!(repo.editor_base(&ignored), None);
+    sh(dir.path(), &["add", "."]);
+    sh(dir.path(), &["commit", "-q", "-m", "initial"]);
+    fs::write(&tracked, "staged\n").unwrap();
+    sh(dir.path(), &["add", "."]);
+    fs::write(&tracked, "on disk\n").unwrap();
+    assert_eq!(
+        repo.editor_base(&tracked).as_deref(),
+        Some(&b"committed\r\n"[..])
+    );
+    assert_eq!(repo.editor_base(&added), Some(Vec::new()));
+    assert_eq!(repo.editor_base(&ignored), None);
+}
+
+#[test]
 fn missing_program_is_not_installed() {
     let dir = TempDir::new().unwrap();
     let g = Git::system().with_program("/nonexistent/git-xyz");

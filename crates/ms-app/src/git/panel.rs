@@ -205,7 +205,7 @@ impl GitPanel {
         self.update_directory(&root, cx);
         self.cancel_op(cx);
         self.reset_root(root);
-        if self.shown {
+        if self.poll.is_some() {
             self.discover(window, cx);
         }
         cx.notify();
@@ -282,18 +282,29 @@ impl GitPanel {
         window.focus(&self.focus, cx);
     }
 
-    /// The sidebar shows (or hides) this panel. The poll only runs while shown.
-    pub fn set_shown(&mut self, shown: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shown == shown {
-            return;
-        }
+    /// Both sidebar panels use Git status. Repository choices belong to the Git panel.
+    pub fn set_shown(
+        &mut self,
+        shown: bool,
+        sidebar_visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opening_git = shown && !self.shown;
         self.shown = shown;
-        if !shown {
+        if !sidebar_visible {
             self.poll = None;
             return;
         }
-        self.scan_choices(cx);
-        self.refresh(window, cx);
+        if opening_git {
+            self.scan_choices(cx);
+        }
+        if self.poll.is_some() {
+            if opening_git {
+                self.refresh(window, cx);
+            }
+            return;
+        }
         self.poll = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(POLL).await;
@@ -305,6 +316,11 @@ impl GitPanel {
                 }
             }
         }));
+        if matches!(self.repo, RepoState::Ready(_)) {
+            self.refresh(window, cx);
+        } else {
+            self.discover(window, cx);
+        }
     }
 
     /// Run a command from the palette, a shortcut or the workspace. It works
@@ -407,10 +423,10 @@ impl GitPanel {
     }
 
     /// Read the status again (and run every open diff again afterwards). With
-    /// no repository yet this finds it, but only while the panel is shown.
+    /// no repository yet this looks for one while the sidebar is visible.
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let RepoState::Ready(repo) = &self.repo else {
-            if self.shown {
+            if self.shown || (self.poll.is_some() && matches!(self.repo, RepoState::Unknown)) {
                 self.discover(window, cx);
             }
             return;
@@ -439,10 +455,22 @@ impl GitPanel {
         self.status_running = false;
         match result {
             Ok(status) => {
+                if let RepoState::Ready(repo) = &self.repo {
+                    let head_changed = self
+                        .status
+                        .as_ref()
+                        .is_some_and(|old| old.branch != status.branch);
+                    let _ = self.workspace.update(cx, |ws, cx| {
+                        ws.update_git_badges(repo.top(), &status, cx);
+                        if head_changed {
+                            ws.refresh_editor_annotations(repo.top(), cx);
+                        }
+                        ws.refresh_diffs(cx);
+                    });
+                }
                 self.sections = sections(&status);
                 self.status = Some(status);
                 self.status_error = None;
-                let _ = self.workspace.update(cx, |ws, cx| ws.refresh_diffs(cx));
                 if let Some(action) = self.pending.take()
                     && action != GitAction::Refresh
                 {
@@ -521,6 +549,11 @@ impl GitPanel {
                     }
                     Err(GitError::Cancelled) => {}
                     Err(e) => this.fail(name, &e, window, cx),
+                }
+                if matches!(name, "Commit" | "Pull") {
+                    let _ = this.workspace.update(cx, |ws, cx| {
+                        ws.refresh_editor_annotations(operation_repo.top(), cx);
+                    });
                 }
                 this.refresh(window, cx);
                 cx.notify();
@@ -790,7 +823,7 @@ impl GitPanel {
 
         let badge = row_badge(&entry, staged_row);
         let badge_colour = match badge {
-            'A' => theme.success,
+            'A' | '?' => theme.success,
             'M' | 'R' | 'C' | 'T' => theme.warning,
             'D' | 'U' => theme.danger,
             _ => theme.muted_foreground,
