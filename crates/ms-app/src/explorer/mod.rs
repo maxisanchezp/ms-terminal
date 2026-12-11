@@ -51,9 +51,13 @@ fn rebase(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
 
 impl ExplorerModel {
     pub fn new(root: PathBuf) -> Self {
+        Self::with_hidden(root, false)
+    }
+
+    pub fn with_hidden(root: PathBuf, show_hidden: bool) -> Self {
         Self {
             root,
-            show_hidden: true,
+            show_hidden,
             listings: HashMap::new(),
             expanded: HashSet::new(),
             selected: None,
@@ -71,6 +75,17 @@ impl ExplorerModel {
     pub fn toggle_hidden(&mut self) {
         let before = self.selection_snapshot();
         self.show_hidden = !self.show_hidden;
+        self.rebuild();
+        self.fix_selection(before);
+    }
+
+    pub fn show_hidden(&self) -> bool {
+        self.show_hidden
+    }
+
+    pub fn set_show_hidden(&mut self, show: bool) {
+        let before = self.selection_snapshot();
+        self.show_hidden = show;
         self.rebuild();
         self.fix_selection(before);
     }

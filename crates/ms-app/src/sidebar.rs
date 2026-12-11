@@ -5,11 +5,13 @@ use crate::actions::{usage, workspace as act};
 use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use crate::explorer::view::ExplorerView;
 use crate::git::GitPanel;
+use crate::workspace::Workspace;
 use crate::workspace_model::SidebarKind;
 
 pub struct Sidebar {
@@ -18,6 +20,7 @@ pub struct Sidebar {
     kind: SidebarKind,
     /// Ancestor of whatever the sidebar shows.
     focus: FocusHandle,
+    workspace: WeakEntity<Workspace>,
 }
 
 impl Sidebar {
@@ -25,12 +28,14 @@ impl Sidebar {
         explorer: Entity<ExplorerView>,
         git: Entity<GitPanel>,
         cx: &mut Context<Self>,
+        workspace: WeakEntity<Workspace>,
     ) -> Self {
         Self {
             explorer,
             git,
             kind: SidebarKind::Explorer,
             focus: cx.focus_handle(),
+            workspace,
         }
     }
 
@@ -75,6 +80,7 @@ impl Sidebar {
 impl Render for Sidebar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let workspace = self.workspace.clone();
         let body = match self.kind {
             SidebarKind::Explorer => self.explorer.clone().into_any_element(),
             SidebarKind::Git => self.git.clone().into_any_element(),
@@ -83,6 +89,24 @@ impl Render for Sidebar {
             .track_focus(&self.focus)
             .size_full()
             .bg(theme.background)
+            .context_menu(move |menu, _, _| {
+                let left = workspace.clone();
+                let right = workspace.clone();
+                menu.item(
+                    PopupMenuItem::new("Move sidebar to left").on_click(move |_, _, cx| {
+                        let _ = left.update(cx, |ws, cx| {
+                            ws.set_sidebar_position(ms_config::SidebarPosition::Left, cx)
+                        });
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new("Move sidebar to right").on_click(move |_, _, cx| {
+                        let _ = right.update(cx, |ws, cx| {
+                            ws.set_sidebar_position(ms_config::SidebarPosition::Right, cx)
+                        });
+                    }),
+                )
+            })
             .child(div().flex_1().min_h_0().overflow_hidden().child(body))
             .child(
                 h_flex()

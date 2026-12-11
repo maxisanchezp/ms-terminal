@@ -213,6 +213,45 @@ impl ListDelegate for Rows {
                         .separator()
                         .item(entry("Rename", ExplorerView::start_rename))
                         .item(entry("Move to Trash", ExplorerView::start_trash))
+                        .separator()
+                        .item(PopupMenuItem::new("Toggle hidden files").on_click({
+                            let view = view.clone();
+                            move |_, window, cx| {
+                                let _ = view
+                                    .update(cx, |this, cx| this.toggle_hidden_persist(window, cx));
+                            }
+                        }))
+                        .separator()
+                        .item(PopupMenuItem::new("Move sidebar to left").on_click({
+                            let view = view.clone();
+                            move |_, _, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    let workspace = this.workspace.clone();
+                                    let _ = workspace.update(cx, |ws, cx| {
+                                        ws.set_sidebar_position(
+                                            ms_config::SidebarPosition::Left,
+                                            cx,
+                                        )
+                                    });
+                                });
+                            }
+                        }))
+                        .item(
+                            PopupMenuItem::new("Move sidebar to right").on_click({
+                                let view = view.clone();
+                                move |_, _, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        let workspace = this.workspace.clone();
+                                        let _ = workspace.update(cx, |ws, cx| {
+                                            ws.set_sidebar_position(
+                                                ms_config::SidebarPosition::Right,
+                                                cx,
+                                            )
+                                        });
+                                    });
+                                }
+                            }),
+                        )
                     }),
             ),
         )
@@ -256,6 +295,7 @@ impl ExplorerView {
     pub fn new(
         root: PathBuf,
         workspace: WeakEntity<Workspace>,
+        show_hidden: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -289,7 +329,7 @@ impl ExplorerView {
             }
         });
         let mut this = Self {
-            model: ExplorerModel::new(root),
+            model: ExplorerModel::with_hidden(root, show_hidden),
             list,
             workspace,
             root_focus: cx.focus_handle(),
@@ -779,6 +819,27 @@ impl ExplorerView {
         });
     }
 
+    fn toggle_hidden_persist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let show = !self.model.show_hidden();
+        let result = ms_config::config_dir()
+            .ok_or_else(|| "No config directory is available".to_string())
+            .and_then(|dir| {
+                crate::app_state::write_preference(&dir, None, "explorer_show_hidden", show.into())
+                    .map_err(|e| e.to_string())
+            });
+        match result {
+            Ok(()) => {
+                self.model.set_show_hidden(show);
+                let state = cx.global_mut::<crate::app_state::AppState>();
+                let mut next = state.settings.get().clone();
+                next.explorer_show_hidden = show;
+                state.settings.apply(Ok::<_, String>(next));
+                self.after_change(window, cx);
+            }
+            Err(message) => window.push_notification(Notification::error(message), cx),
+        }
+    }
+
     fn select_row(&mut self, row: usize) {
         if let Some(r) = self.model.rows().get(row) {
             let path = r.path.clone();
@@ -898,6 +959,45 @@ impl Render for ExplorerView {
                 div()
                     .flex_1()
                     .min_h_0()
+                    .context_menu({
+                        let view = cx.entity().downgrade();
+                        let workspace = self.workspace.clone();
+                        move |menu, _, _| {
+                            menu.item(PopupMenuItem::new("Toggle hidden files").on_click({
+                                let view = view.clone();
+                                move |_, window, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.toggle_hidden_persist(window, cx)
+                                    });
+                                }
+                            }))
+                            .separator()
+                            .item(PopupMenuItem::new("Move sidebar to left").on_click({
+                                let workspace = workspace.clone();
+                                move |_, _, cx| {
+                                    let _ = workspace.update(cx, |ws, cx| {
+                                        ws.set_sidebar_position(
+                                            ms_config::SidebarPosition::Left,
+                                            cx,
+                                        )
+                                    });
+                                }
+                            }))
+                            .item(
+                                PopupMenuItem::new("Move sidebar to right").on_click({
+                                    let workspace = workspace.clone();
+                                    move |_, _, cx| {
+                                        let _ = workspace.update(cx, |ws, cx| {
+                                            ws.set_sidebar_position(
+                                                ms_config::SidebarPosition::Right,
+                                                cx,
+                                            )
+                                        });
+                                    }
+                                }),
+                            )
+                        }
+                    })
                     .child(List::new(&self.list).size_full()),
             )
     }

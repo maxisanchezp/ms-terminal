@@ -209,12 +209,24 @@ pub fn route(
         };
     }
     let ours = context_stack(contexts);
+    let ms = to_ms_keystroke(k);
+    // Chat TUIs use Ctrl+J (LF) as their portable insert-newline key. Route
+    // Ctrl+Enter straight to the PTY as that byte before other key bindings
+    // can consume it.
+    if ours.last() == Some(&"Terminal")
+        && ms.key == "enter"
+        && ms.ctrl
+        && !ms.shift
+        && !ms.alt
+        && !ms.super_key
+    {
+        return Route::Write(vec![b'\n']);
+    }
     // Workspace-level bindings apply even if no Workspace element is on the path.
     let mut stack = ours.clone();
     if stack.first() != Some(&"Workspace") {
         stack.insert(0, "Workspace");
     }
-    let ms = to_ms_keystroke(k);
     if let Some(action) = keymap.resolve(&ms, &stack) {
         return Route::Dispatch(action.to_string());
     }

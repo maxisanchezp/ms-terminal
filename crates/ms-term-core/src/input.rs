@@ -16,6 +16,12 @@ pub fn encode_key(k: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
     let m = 1 + u8::from(k.shift) + 2 * u8::from(k.alt) + 4 * u8::from(k.ctrl);
     let app_cursor = mode.contains(TermMode::APP_CURSOR);
 
+    // Ctrl+Enter in interactive terminal composers maps to Ctrl+J, the
+    // portable line-insertion key supported by Codex CLI and Claude Code.
+    if k.key == "enter" && k.ctrl && !k.shift && !k.alt {
+        return Some(vec![b'\n']);
+    }
+
     // Keys that carry the modifier as a CSI parameter (no ESC prefix).
     let csi_final = |c: char| -> Vec<u8> {
         if has_mod {

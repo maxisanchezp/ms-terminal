@@ -379,7 +379,7 @@ impl Render for FilePicker {
             .w_full()
             .child(
                 List::new(&self.list)
-                    .search_placeholder("Go to file...")
+                    .search_placeholder("Open file...")
                     .h(px(320.)),
             )
             .when(truncated, |this| {

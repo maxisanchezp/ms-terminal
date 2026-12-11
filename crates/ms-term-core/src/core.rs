@@ -98,6 +98,7 @@ impl TerminalCore {
         let events: EventQueue = Arc::default();
         let config = Config {
             scrolling_history: scrollback,
+            kitty_keyboard: true,
             ..Default::default()
         };
         let term = Term::new(

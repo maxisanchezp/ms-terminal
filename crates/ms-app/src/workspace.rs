@@ -18,11 +18,12 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::base::Placement;
 use gpui_kit::base::dock::{DockPlacement, InsertTarget, NodeId, PaneRef, PanelId};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::dock::{DockArea, DockLayout, DockSkin, PanelHandle};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
-use gpui_kit::component::{Sizable as _, button::ButtonVariants as _};
 use gpui_kit::component::{TitleBar, WindowExt as _, h_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ms_config::{KEYMAP_FILE, SETTINGS_FILE, config_dir};
 use ms_files::RecoveryStore;
@@ -189,6 +190,34 @@ pub struct Workspace {
 const BACKUP_INTERVAL: Duration = Duration::from_secs(5);
 
 impl Workspace {
+    pub fn set_sidebar_position(
+        &mut self,
+        position: ms_config::SidebarPosition,
+        cx: &mut Context<Self>,
+    ) {
+        let result = config_dir()
+            .ok_or_else(|| "No config directory is available".to_string())
+            .and_then(|dir| {
+                crate::app_state::write_preference(
+                    &dir,
+                    None,
+                    "sidebar_position",
+                    serde_json::to_value(position).unwrap(),
+                )
+                .map_err(|e| e.to_string())
+            });
+        match result {
+            Ok(()) => {
+                let state = cx.global_mut::<AppState>();
+                let mut next = state.settings.get().clone();
+                next.sidebar_position = position;
+                state.settings.apply(Ok::<_, String>(next));
+                cx.notify();
+            }
+            Err(message) => eprintln!("ms-terminal: {message}"),
+        }
+    }
+
     pub fn new(
         recovery: Option<RecoveryStore>,
         window: &mut Window,
@@ -200,9 +229,12 @@ impl Workspace {
                 .with_renderer(Rc::new(crate::dock_tabs::WorkspaceDock(DockSkin::new(cx))))
         });
         let workspace = cx.weak_entity();
-        let explorer = cx.new(|cx| ExplorerView::new(root.clone(), workspace.clone(), window, cx));
-        let git_panel = cx.new(|cx| GitPanel::new(root.clone(), workspace, window, cx));
-        let sidebar = cx.new(|cx| Sidebar::new(explorer.clone(), git_panel.clone(), cx));
+        let show_hidden = cx.global::<AppState>().settings.get().explorer_show_hidden;
+        let explorer = cx
+            .new(|cx| ExplorerView::new(root.clone(), workspace.clone(), show_hidden, window, cx));
+        let git_panel = cx.new(|cx| GitPanel::new(root.clone(), workspace.clone(), window, cx));
+        let sidebar =
+            cx.new(|cx| Sidebar::new(explorer.clone(), git_panel.clone(), cx, workspace.clone()));
         let mut this = Self {
             dock,
             sidebar_directory: root.clone(),
@@ -1706,38 +1738,63 @@ impl Render for Workspace {
                     })
                     .child(
                         h_flex()
+                            .relative()
+                            .w_full()
+                            .justify_between()
                             .gap_2()
-                            .child(
-                                gpui_kit::component::button::Button::new("toggle-sidebar")
-                                    .icon(if right {
-                                        gpui_kit::component::IconName::PanelRight
-                                    } else {
-                                        gpui_kit::component::IconName::PanelLeft
-                                    })
-                                    .accessibility_label(sidebar_label)
-                                    .tooltip(sidebar_label)
-                                    .ghost()
-                                    .small()
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        this.toggle_sidebar(this.sidebar.read(cx).kind(), w, cx)
-                                    })),
-                            )
+                            .child(div().flex_1().when(!right, |this| {
+                                this.child(
+                                    gpui_kit::component::button::Button::new("toggle-sidebar")
+                                        .icon(if right {
+                                            gpui_kit::component::IconName::PanelRight
+                                        } else {
+                                            gpui_kit::component::IconName::PanelLeft
+                                        })
+                                        .accessibility_label(sidebar_label)
+                                        .tooltip(sidebar_label)
+                                        .ghost()
+                                        .size(px(40.))
+                                        .on_click(cx.listener(|this, _, w, cx| {
+                                            this.toggle_sidebar(this.sidebar.read(cx).kind(), w, cx)
+                                        })),
+                                )
+                            }))
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("MS Terminal"),
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("MS Terminal"),
+                                    ),
                             )
-                            .child(
-                                gpui_kit::component::button::Button::new("find-workspace-file")
-                                    .icon(gpui_kit::component::IconName::Search)
-                                    .label("Go to file")
-                                    .small()
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_file_picker(window, cx)
-                                    })),
-                            ),
+                            .child(div().flex_1().flex().justify_end().when(right, |this| {
+                                this.child(
+                                    gpui_kit::component::button::Button::new("toggle-sidebar")
+                                        .icon(gpui_kit::component::IconName::PanelRight)
+                                        .accessibility_label(sidebar_label)
+                                        .tooltip(sidebar_label)
+                                        .ghost()
+                                        .size(px(40.))
+                                        .on_click(cx.listener(|this, _, w, cx| {
+                                            this.toggle_sidebar(this.sidebar.read(cx).kind(), w, cx)
+                                        })),
+                                )
+                            })), /*.child(
+                                     gpui_kit::component::button::Button::new("find-workspace-file")
+                                         .icon(gpui_kit::component::IconName::Search)
+                                         .label("Go to file")
+                                         .small()
+                                         .ghost()
+                                         .on_click(cx.listener(|this, _, window, cx| {
+                                             this.open_file_picker(window, cx)
+                                         })),
+                                 ),*/
                     ),
             )
             .child(div().flex_1().min_h_0().child(panels))

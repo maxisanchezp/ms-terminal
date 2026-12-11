@@ -4,6 +4,7 @@ set -eu
 cd "$(dirname "$0")/.."
 cargo build --release --locked -p ms-app
 bin_dir="${DESTDIR:-}${HOME}/.local/bin"
-apps_dir="${DESTDIR:-}${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+data_dir="${DESTDIR:-}${XDG_DATA_HOME:-$HOME/.local/share}"
 install -Dm755 "${CARGO_TARGET_DIR:-target}/release/ms-terminal" "$bin_dir/ms-terminal"
-install -Dm644 packaging/linux/ms-terminal.desktop "$apps_dir/ms-terminal.desktop"
+install -Dm644 packaging/linux/ms-terminal.png "$data_dir/icons/hicolor/512x512/apps/ms-terminal.png"
+install -Dm644 packaging/linux/ms-terminal.desktop "$data_dir/applications/ms-terminal.desktop"

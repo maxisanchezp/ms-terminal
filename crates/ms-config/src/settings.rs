@@ -59,6 +59,7 @@ pub enum SidebarPosition {
 pub struct Settings {
     pub theme: String,
     pub sidebar_position: SidebarPosition,
+    pub explorer_show_hidden: bool,
     pub buffer_font_family: String,
     pub buffer_font_size: f32,
     pub terminal_font_family: String,
@@ -74,6 +75,7 @@ impl Default for Settings {
         Self {
             theme: "ms-dark".into(),
             sidebar_position: SidebarPosition::Left,
+            explorer_show_hidden: false,
             buffer_font_family: "monospace".into(),
             buffer_font_size: 14.0,
             terminal_font_family: "monospace".into(),
