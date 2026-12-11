@@ -303,6 +303,9 @@ impl Workspace {
                 }
                 TerminalViewEvent::Focused | TerminalViewEvent::DirectoryChanged => {}
                 TerminalViewEvent::TitleChanged => this.dock.update(cx, |_, cx| cx.notify()),
+                TerminalViewEvent::CloseRequested => {
+                    this.request_close(&Item::Terminal(term.clone()), window, cx)
+                }
             },
         );
         let item = Item::Terminal(view);

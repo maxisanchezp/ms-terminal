@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::name_prompt::{self, NamePrompt, NameTarget};
 use gpui_kit::base::dock::PanelEvent;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::*;
@@ -38,6 +39,7 @@ pub enum TerminalViewEvent {
     Focused,
     DirectoryChanged,
     Exited,
+    CloseRequested,
 }
 
 /// Resolved font and cell size for one `(family, size)` request.
@@ -891,9 +893,38 @@ impl gpui_kit::component::dock::Panel for TerminalView {
             .id("terminal-tab-label")
             .max_w(px(260.))
             .min_w_0()
-            .gap_2()
+            .items_center()
+            .gap_1()
             .child(Icon::new(IconName::SquareTerminal).small().flex_shrink_0())
-            .child(div().min_w_0().truncate().child(TerminalView::title(self)))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_grow(1.)
+                    .truncate()
+                    .child(TerminalView::title(self)),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Button::new("close-terminal")
+                            .icon(IconName::Close)
+                            .ghost()
+                            .xsmall()
+                            .tab_stop(false)
+                            .accessibility_label("Close terminal tab")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(TerminalViewEvent::CloseRequested)
+                            })),
+                    ),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                    cx.emit(TerminalViewEvent::CloseRequested)
+                }),
+            )
             .context_menu(move |menu, _, _| {
                 let view = view.clone();
                 menu.item(PopupMenuItem::new("Rename Terminal Tab").on_click(

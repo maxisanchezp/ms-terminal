@@ -674,46 +674,52 @@ impl Render for EditorView {
                     )
                 };
                 let diagnostic_label = diagnostic_summary.as_ref().map_or_else(
-                    || format!("{diagnostic_count} project diagnostic{}", if diagnostic_count == 1 { "" } else { "s" }),
+                    || {
+                        format!(
+                            "{diagnostic_count} project diagnostic{}",
+                            if diagnostic_count == 1 { "" } else { "s" }
+                        )
+                    },
                     |(message, _)| format!("{diagnostic_count} · {message}"),
                 );
                 let diagnostic_line = diagnostic_summary.map(|(_, line)| line);
-                root.flex().flex_col().children(banner).child(
-                    div().flex_1().min_h_0().child(
-                        Editor::new(&state)
-                            .size_full()
-                            .bordered(false)
-                            .font_family(family)
-                            .text_size(px(size)),
-                    ),
-                ).child(
-                    h_flex()
-                        .h(px(24.))
-                        .px_2()
-                        .items_center()
-                        .justify_between()
-                        .border_t_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().sidebar)
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(
-                            Button::new("project-diagnostics")
-                                .ghost()
-                                .xsmall()
-                                .label(diagnostic_label)
-                                .when_some(diagnostic_line, |button, line| {
-                                    button.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.goto_line(line, cx);
-                                    }))
-                                }),
-                        )
-                        .child(
-                            h_flex()
-                                .child(language),
-                        )
-                        .child(format!("{line}:{column}")),
-                )
+                root.flex()
+                    .flex_col()
+                    .children(banner)
+                    .child(
+                        div().flex_1().min_h_0().child(
+                            Editor::new(&state)
+                                .size_full()
+                                .bordered(false)
+                                .font_family(family)
+                                .text_size(px(size)),
+                        ),
+                    )
+                    .child(
+                        h_flex()
+                            .h(px(24.))
+                            .px_2()
+                            .items_center()
+                            .justify_between()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().sidebar)
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                Button::new("project-diagnostics")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(diagnostic_label)
+                                    .when_some(diagnostic_line, |button, line| {
+                                        button.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.goto_line(line, cx);
+                                        }))
+                                    }),
+                            )
+                            .child(h_flex().child(language))
+                            .child(format!("{line}:{column}")),
+                    )
             }
         }
     }

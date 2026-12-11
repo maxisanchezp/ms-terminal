@@ -4,8 +4,6 @@ on:
   push:
     tags:
       - 'v*'
-  workflow_dispatch:
-
 permissions:
   contents: write
 
@@ -17,36 +15,54 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.98
       - uses: Swatinem/rust-cache@v2
       - name: Install packaging tools
-        run: sudo apt-get update && sudo apt-get install -y dpkg-dev fakeroot
+        run: sudo apt-get update && sudo apt-get install -y dpkg-dev fakeroot desktop-file-utils
       - name: Read release version
         id: version
-        run: echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Release tags must use a v-prefixed semantic version" >&2
+            exit 1
+          fi
+          echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
       - name: Build Linux executable
         run: cargo build --release --locked -p ms-app
       - name: Create package root
         run: |
           mkdir -p package-root/usr/bin package-root/usr/share/applications package-root/usr/share/icons/hicolor/512x512/apps
           install -m755 target/release/ms-terminal package-root/usr/bin/ms-terminal
+          install -m755 scripts/mst package-root/usr/bin/mst
           install -m644 packaging/linux/ms-terminal.desktop package-root/usr/share/applications/ms-terminal.desktop
           install -m644 packaging/linux/ms-terminal.png package-root/usr/share/icons/hicolor/512x512/apps/ms-terminal.png
+      - name: Validate desktop entry and linked libraries
+        run: |
+          desktop-file-validate package-root/usr/share/applications/ms-terminal.desktop
+          ! ldd target/release/ms-terminal | grep 'not found'
       - name: Build deb package
+        env:
+          PACKAGE_VERSION: ${{ steps.version.outputs.value }}
         run: |
           mkdir -p deb-root/DEBIAN
           cp -a package-root/usr deb-root/
           cat > deb-root/DEBIAN/control <<EOF
           Package: ms-terminal
-          Version: ${{ steps.version.outputs.value }}
+          Version: ${PACKAGE_VERSION}
           Section: x11
           Priority: optional
           Architecture: amd64
-          Depends: libfontconfig1, libxkbcommon0, libvulkan1
+          Depends: libxcb1, libxcb-xkb1, libx11-6, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libwayland-client0
           Maintainer: ms-terminal contributors
           Description: Graphical terminal emulator and code editor
           EOF
           dpkg-deb --build --root-owner-group deb-root ms-terminal-linux-amd64.deb
       - name: Build portable archive
         run: tar -czf ms-terminal-linux-x86_64.tar.gz -C package-root usr
+      - name: Create checksums
+        run: sha256sum ms-terminal-linux-amd64.deb ms-terminal-linux-x86_64.tar.gz > SHA256SUMS
       - name: Publish release assets
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${GITHUB_REF_NAME}" ms-terminal-linux-amd64.deb ms-terminal-linux-x86_64.tar.gz --clobber
+        run: |
+          if ! gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release create "${GITHUB_REF_NAME}" --title "MS Terminal ${GITHUB_REF_NAME}" --generate-notes
+          fi
+          gh release upload "${GITHUB_REF_NAME}" ms-terminal-linux-amd64.deb ms-terminal-linux-x86_64.tar.gz SHA256SUMS --clobber

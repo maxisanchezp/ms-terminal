@@ -46,6 +46,25 @@ already open, run `mst path/to/file` in one of its terminal tabs to open that
 file in the editor. Relative paths are resolved from the terminal's current
 directory. This command currently targets the running Linux instance.
 
+## Linux downloads
+
+Linux release builds target x86_64. Download the `.deb` for Debian or Ubuntu
+and install it with:
+
+```sh
+sudo apt install ./ms-terminal-linux-amd64.deb
+```
+
+The `.tar.gz` contains the same `/usr` directory layout for manual installation:
+
+```sh
+sudo tar -xzf ms-terminal-linux-x86_64.tar.gz -C /
+```
+
+Both packages include the `ms-terminal` desktop launcher and the `mst`
+terminal command. `mst` opens files in an already-running MST instance.
+Release checksums are published in `SHA256SUMS` alongside the downloads.
+
 ## Configuration
 
 Application settings and user themes are stored in the platform's standard configuration directory. User themes can be added to the `themes` subdirectory. The command palette and Settings window expose additional customization options.
@@ -57,3 +76,5 @@ MS Terminal is distributed under the MIT License. See [LICENSE](LICENSE).
 ## Contributing
 
 Bug reports, questions, and contributions are welcome. Please include your operating system, steps to reproduce the issue, and relevant logs when reporting a problem.
+
+For a high-level description of the codebase, see [Project overview](docs/project-overview.md).

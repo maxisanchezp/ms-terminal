@@ -118,16 +118,20 @@ fn main() {
             let workspace = workspace.downgrade();
             if let Some(requests) = open_requests {
                 let workspace = workspace.clone();
-                cx.spawn(async move |cx| loop {
-                    cx.background_executor().timer(cli::poll_interval()).await;
-                    let Ok(path) = requests.try_recv() else { continue };
-                    cx.update(|cx| {
-                        let _ = window.update(cx, |_, window, cx| {
-                            let _ = workspace.update(cx, |workspace, cx| {
-                                workspace.open_file(&path, None, window, cx);
+                cx.spawn(async move |cx| {
+                    loop {
+                        cx.background_executor().timer(cli::poll_interval()).await;
+                        let Ok(path) = requests.try_recv() else {
+                            continue;
+                        };
+                        cx.update(|cx| {
+                            let _ = window.update(cx, |_, window, cx| {
+                                let _ = workspace.update(cx, |workspace, cx| {
+                                    workspace.open_file(&path, None, window, cx);
+                                });
                             });
                         });
-                    });
+                    }
                 })
                 .detach();
             }
