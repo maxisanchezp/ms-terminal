@@ -15,6 +15,7 @@ use gpui_kit::component::input::{
     Editor, EditorState, Escape, InputEvent, Position, Redo, TabSize,
 };
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ms_config::EditorSettings;
 use ms_files::{Loaded, language_for};
@@ -92,6 +93,7 @@ pub struct EditorView {
     painted_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Subscription to the current editor state's changes.
     body_sub: Option<Subscription>,
+    status_sub: Option<Subscription>,
     pub(super) banner: Option<Banner>,
     pub(super) save_state: SaveState,
     /// Ctrl+S arrived while a save was running: save once more after it.
@@ -147,6 +149,7 @@ impl EditorView {
             _annotation_focus: annotation_focus,
             painted_bounds: Rc::new(Cell::new(Bounds::default())),
             body_sub: None,
+            status_sub: None,
             banner: None,
             save_state: SaveState::Idle,
             resave_queued: false,
@@ -212,6 +215,9 @@ impl EditorView {
                         }
                     },
                 ));
+                self.status_sub = Some(cx.observe(&state, |_, _, cx| {
+                    cx.notify();
+                }));
                 let meta = BufferMeta::new(path, line_ending, trailing_newline, disk, hash, &text);
                 self.annotations = Annotations::new(&state, cx);
                 self.body = Body::Text { state, meta };
@@ -238,6 +244,7 @@ impl EditorView {
     pub(super) fn show_notice(&mut self, message: String, cx: &mut Context<Self>) {
         self.body = Body::Notice(message.into());
         self.body_sub = None;
+        self.status_sub = None;
         self.annotations = Annotations::default();
         self.banner = None;
         self.set_dirty_flag(false, cx);
@@ -647,6 +654,30 @@ impl Render for EditorView {
                 let family = cached_mono_family(&family, window, cx);
                 let state = state.clone();
                 let banner = self.banner.clone().map(|b| banner::render(&b, cx));
+                let (line, column, diagnostic_count, language, diagnostic_summary) = {
+                    let editor = state.read(cx);
+                    let cursor = editor.selected_range().end;
+                    let position = editor.text().offset_to_position(cursor);
+                    let diagnostics = editor.diagnostics().map_or(0, |items| items.len());
+                    let diagnostic = editor.diagnostics().and_then(|items| {
+                        items.iter().next().map(|diagnostic| {
+                            let position = editor.text().offset_to_position(diagnostic.range.start);
+                            (diagnostic.message.clone(), position.line + 1)
+                        })
+                    });
+                    (
+                        position.line + 1,
+                        position.character + 1,
+                        diagnostics,
+                        language_for(&self.path, editor.value().lines().next()).to_uppercase(),
+                        diagnostic,
+                    )
+                };
+                let diagnostic_label = diagnostic_summary.as_ref().map_or_else(
+                    || format!("{diagnostic_count} project diagnostic{}", if diagnostic_count == 1 { "" } else { "s" }),
+                    |(message, _)| format!("{diagnostic_count} · {message}"),
+                );
+                let diagnostic_line = diagnostic_summary.map(|(_, line)| line);
                 root.flex().flex_col().children(banner).child(
                     div().flex_1().min_h_0().child(
                         Editor::new(&state)
@@ -655,6 +686,33 @@ impl Render for EditorView {
                             .font_family(family)
                             .text_size(px(size)),
                     ),
+                ).child(
+                    h_flex()
+                        .h(px(24.))
+                        .px_2()
+                        .items_center()
+                        .justify_between()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().sidebar)
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(
+                            Button::new("project-diagnostics")
+                                .ghost()
+                                .xsmall()
+                                .label(diagnostic_label)
+                                .when_some(diagnostic_line, |button, line| {
+                                    button.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.goto_line(line, cx);
+                                    }))
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .child(language),
+                        )
+                        .child(format!("{line}:{column}")),
                 )
             }
         }

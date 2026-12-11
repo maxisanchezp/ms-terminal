@@ -1,0 +1,25 @@
+pkgname=ms-terminal
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='A graphical terminal emulator and code editor'
+arch=('x86_64')
+url='https://github.com/maxisanchezp/ms-terminal'
+license=('MIT')
+depends=('fontconfig' 'libxkbcommon' 'vulkan-driver' 'wayland' 'libx11')
+makedepends=('cargo' 'rust')
+source=("ms-terminal-${pkgver}.tar.gz::https://github.com/maxisanchezp/ms-terminal/archive/refs/tags/v${pkgver}.tar.gz"
+        'LICENSE')
+sha256sums=('SKIP' 'SKIP')
+
+build() {
+  cd "$srcdir/ms-terminal-$pkgver"
+  cargo build --release --locked -p ms-app
+}
+
+package() {
+  cd "$srcdir/ms-terminal-$pkgver"
+  install -Dm755 target/release/ms-terminal "$pkgdir/usr/bin/ms-terminal"
+  install -Dm644 packaging/linux/ms-terminal.desktop "$pkgdir/usr/share/applications/ms-terminal.desktop"
+  install -Dm644 packaging/linux/ms-terminal.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/ms-terminal.png"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

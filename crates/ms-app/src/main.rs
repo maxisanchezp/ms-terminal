@@ -1,5 +1,6 @@
 mod actions;
 mod app_state;
+mod cli;
 mod dock_tabs;
 mod editor;
 mod explorer;
@@ -33,6 +34,21 @@ struct MainWindow(AnyWindowHandle);
 impl Global for MainWindow {}
 
 fn main() {
+    match cli::dispatch_cli() {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(message) => {
+            eprintln!("mst: {message}");
+            std::process::exit(2);
+        }
+    }
+    let open_requests = match cli::start_server() {
+        Ok(receiver) => Some(receiver),
+        Err(message) => {
+            eprintln!("ms-terminal: file command unavailable: {message}");
+            None
+        }
+    };
     let dir = config_dir();
     let (state, mut startup_notes) = AppState::load(dir.as_deref());
     let recovery = state_dir().and_then(|d| {
@@ -100,6 +116,21 @@ fn main() {
             // focus is elsewhere (a dialog). Deferred: the window is busy
             // dispatching the action right now.
             let workspace = workspace.downgrade();
+            if let Some(requests) = open_requests {
+                let workspace = workspace.clone();
+                cx.spawn(async move |cx| loop {
+                    cx.background_executor().timer(cli::poll_interval()).await;
+                    let Ok(path) = requests.try_recv() else { continue };
+                    cx.update(|cx| {
+                        let _ = window.update(cx, |_, window, cx| {
+                            let _ = workspace.update(cx, |workspace, cx| {
+                                workspace.open_file(&path, None, window, cx);
+                            });
+                        });
+                    });
+                })
+                .detach();
+            }
             let signal_workspace = workspace.clone();
             cx.on_action(move |_: &actions::workspace::Quit, cx| {
                 let workspace = workspace.clone();

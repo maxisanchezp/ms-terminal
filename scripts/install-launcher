@@ -6,5 +6,6 @@ cargo build --release --locked -p ms-app
 bin_dir="${DESTDIR:-}${HOME}/.local/bin"
 data_dir="${DESTDIR:-}${XDG_DATA_HOME:-$HOME/.local/share}"
 install -Dm755 "${CARGO_TARGET_DIR:-target}/release/ms-terminal" "$bin_dir/ms-terminal"
+install -Dm755 scripts/mst "$bin_dir/mst"
 install -Dm644 packaging/linux/ms-terminal.png "$data_dir/icons/hicolor/512x512/apps/ms-terminal.png"
 install -Dm644 packaging/linux/ms-terminal.desktop "$data_dir/applications/ms-terminal.desktop"

@@ -108,6 +108,9 @@ pub fn open(mode: Mode, window: &mut Window, cx: &mut App) {
         dialog
             .w(px(560.))
             .margin_top(px(80.))
+            .bg(cx.theme().tokens.background)
+            .border_color(cx.theme().border)
+            .rounded(px(10.))
             .close_button(false)
             // A backdrop click would dismiss without reverting a theme preview.
             .overlay_closable(mode == Mode::Commands)

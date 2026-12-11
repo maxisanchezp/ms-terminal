@@ -1,0 +1,52 @@
+name: Linux packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  packages:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98
+      - uses: Swatinem/rust-cache@v2
+      - name: Install packaging tools
+        run: sudo apt-get update && sudo apt-get install -y dpkg-dev fakeroot
+      - name: Read release version
+        id: version
+        run: echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - name: Build Linux executable
+        run: cargo build --release --locked -p ms-app
+      - name: Create package root
+        run: |
+          mkdir -p package-root/usr/bin package-root/usr/share/applications package-root/usr/share/icons/hicolor/512x512/apps
+          install -m755 target/release/ms-terminal package-root/usr/bin/ms-terminal
+          install -m644 packaging/linux/ms-terminal.desktop package-root/usr/share/applications/ms-terminal.desktop
+          install -m644 packaging/linux/ms-terminal.png package-root/usr/share/icons/hicolor/512x512/apps/ms-terminal.png
+      - name: Build deb package
+        run: |
+          mkdir -p deb-root/DEBIAN
+          cp -a package-root/usr deb-root/
+          cat > deb-root/DEBIAN/control <<EOF
+          Package: ms-terminal
+          Version: ${{ steps.version.outputs.value }}
+          Section: x11
+          Priority: optional
+          Architecture: amd64
+          Depends: libfontconfig1, libxkbcommon0, libvulkan1
+          Maintainer: ms-terminal contributors
+          Description: Graphical terminal emulator and code editor
+          EOF
+          dpkg-deb --build --root-owner-group deb-root ms-terminal-linux-amd64.deb
+      - name: Build portable archive
+        run: tar -czf ms-terminal-linux-x86_64.tar.gz -C package-root usr
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${GITHUB_REF_NAME}" ms-terminal-linux-amd64.deb ms-terminal-linux-x86_64.tar.gz --clobber
