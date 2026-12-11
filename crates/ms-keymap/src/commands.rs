@@ -236,6 +236,10 @@ mod tests {
                 );
             }
         }
+        assert_eq!(
+            km.resolve(&ks("ctrl-shift-r"), &["Workspace", "Terminal"]),
+            Some("terminal::RenameTab")
+        );
     }
 
     #[test]

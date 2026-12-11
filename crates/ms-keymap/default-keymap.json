@@ -40,7 +40,8 @@
     "bindings": {
       "ctrl-q": null,
       "ctrl-shift-c": "terminal::Copy",
-      "ctrl-shift-v": "terminal::Paste"
+      "ctrl-shift-v": "terminal::Paste",
+      "ctrl-shift-r": "terminal::RenameTab"
     }
   },
   {
