@@ -16,12 +16,6 @@ pub fn encode_key(k: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
     let m = 1 + u8::from(k.shift) + 2 * u8::from(k.alt) + 4 * u8::from(k.ctrl);
     let app_cursor = mode.contains(TermMode::APP_CURSOR);
 
-    // Ctrl+Enter in interactive terminal composers maps to Ctrl+J, the
-    // portable line-insertion key supported by Codex CLI and Claude Code.
-    if k.key == "enter" && k.ctrl && !k.shift && !k.alt {
-        return Some(vec![b'\n']);
-    }
-
     // Keys that carry the modifier as a CSI parameter (no ESC prefix).
     let csi_final = |c: char| -> Vec<u8> {
         if has_mod {
@@ -71,7 +65,7 @@ pub fn encode_key(k: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
         "f11" => return Some(tilde(23)),
         "f12" => return Some(tilde(24)),
         // Ctrl+J (LF) inserts a line break in multiline terminal prompts.
-        "enter" if k.ctrl && !k.shift && !k.alt => vec![b'\n'],
+        "enter" if k.shift && !k.ctrl && !k.alt => vec![b'\n'],
         "enter" => b"\r".to_vec(),
         "escape" => vec![0x1b],
         "backspace" => vec![if k.ctrl { 0x08 } else { 0x7f }],
@@ -232,7 +226,8 @@ mod tests {
     #[test]
     fn simple_named_keys() {
         assert_eq!(enc("enter"), b("\r"));
-        assert_eq!(enc("ctrl-enter"), b("\n"));
+        assert_eq!(enc("shift-enter"), b("\n"));
+        assert_eq!(enc("ctrl-enter"), b("\r"));
         assert_eq!(enc("backspace"), Some(vec![0x7f]));
         assert_eq!(enc("escape"), Some(vec![0x1b]));
         assert_eq!(enc("space"), b(" "));

@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{Icon, IconName, RopeExt as _, Sizable as _, h_flex};
 use ms_files::{DiskState, load_file_hashed};
 
@@ -607,38 +608,55 @@ impl gpui_kit::component::dock::Panel for EditorView {
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bounds = self.painted_bounds.clone();
-        let root =
-            div()
-                .id("editor")
-                .key_context("Editor")
-                .track_focus(&self.root_focus)
-                .on_action(cx.listener(|this, _: &actions::Save, w, cx| this.request_save(w, cx)))
-                .on_action(cx.listener(|this, _: &actions::Find, _, cx| this.find(cx)))
-                .on_action(cx.listener(|this, _: &actions::Redo, w, cx| this.redo(w, cx)))
-                .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, _| {
-                    if event.button == MouseButton::Left && event.click_count >= 2 {
-                        this.occurrences.reset();
-                    }
-                }))
-                // Capture runs before the kit's Escape handler collapses extra
-                // cursors; propagation continues so the kit still handles it.
-                .capture_action(cx.listener(|this, _: &Escape, _, _| this.occurrences.reset()))
-                .on_action(
-                    cx.listener(|this, _: &actions::SelectNextOccurrence, _, cx| {
-                        this.select_next_occurrence(cx)
-                    }),
-                )
-                .on_action(cx.listener(|this, _: &actions::ToggleSoftWrap, w, cx| {
+        let root = div()
+            .id("editor")
+            .key_context("Editor")
+            .track_focus(&self.root_focus)
+            .on_action(cx.listener(|this, _: &actions::Save, w, cx| this.request_save(w, cx)))
+            .on_action(cx.listener(|this, _: &actions::Find, _, cx| this.find(cx)))
+            .on_action(cx.listener(|this, _: &actions::Redo, w, cx| this.redo(w, cx)))
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, _| {
+                if event.button == MouseButton::Left && event.click_count >= 2 {
+                    this.occurrences.reset();
+                }
+            }))
+            // Capture runs before the kit's Escape handler collapses extra
+            // cursors; propagation continues so the kit still handles it.
+            .capture_action(cx.listener(|this, _: &Escape, _, _| this.occurrences.reset()))
+            .on_action(
+                cx.listener(|this, _: &actions::SelectNextOccurrence, _, cx| {
+                    this.select_next_occurrence(cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &actions::ToggleSoftWrap, w, cx| {
                     this.toggle_soft_wrap(w, cx)
-                }))
-                .size_full()
-                .relative()
-                .bg(cx.theme().background)
-                .child(
-                    canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
-                        .absolute()
-                        .size_full(),
-                );
+                }),
+            )
+            .context_menu({
+                let editor = cx.entity();
+                move |menu, _, _| {
+                    let find_editor = editor.clone();
+                    let wrap_editor = editor.clone();
+                    menu.item(PopupMenuItem::new("Find").on_click(move |_, _, cx| {
+                        let _ = find_editor.update(cx, |this, cx| this.find(cx));
+                    }))
+                    .item(
+                        PopupMenuItem::new("Toggle Soft Wrap").on_click(move |_, window, cx| {
+                            let _ = wrap_editor
+                                .update(cx, |this, cx| this.toggle_soft_wrap(window, cx));
+                        }),
+                    )
+                }
+            })
+            .size_full()
+            .relative()
+            .bg(cx.theme().background)
+            .child(
+                canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            );
         match &self.body {
             Body::Notice(text) => root
                 .flex()

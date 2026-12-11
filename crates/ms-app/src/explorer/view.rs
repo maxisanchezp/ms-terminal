@@ -37,6 +37,19 @@ const HEADER_HEIGHT: f32 = 38.0;
 /// Horizontal indent per tree level.
 const INDENT: f32 = 12.0;
 
+fn copy_path_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
+    if source.is_dir() {
+        std::fs::create_dir(destination)?;
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            copy_path_no_replace(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        std::fs::copy(source, destination).map(|_| ())
+    }
+}
+
 /// What the background work tells the view.
 enum Event {
     /// A directory listing finished.
@@ -151,6 +164,11 @@ impl ListDelegate for Rows {
         });
         let icon = entry_icon(&row.path, row.is_dir, row.expanded);
         let path = row.path.clone();
+        let paste_target = if row.is_dir {
+            path.clone()
+        } else {
+            path.parent().unwrap_or(&path).to_path_buf()
+        };
         let view = self.view.clone();
         Some(
             ListItem::new(("explorer-row", ix.row)).child(
@@ -209,6 +227,34 @@ impl ListDelegate for Rows {
                         }))
                         .item(entry("New Folder", |this, w, cx| {
                             this.start_new(NewKind::Folder, w, cx)
+                        }))
+                        .separator()
+                        .item(PopupMenuItem::new("Copy").on_click({
+                            let view = view.clone();
+                            let path = path.clone();
+                            move |_, _, cx| {
+                                let _ = view.update(cx, |this, _| {
+                                    this.file_clipboard = Some((path.clone(), false));
+                                });
+                            }
+                        }))
+                        .item(PopupMenuItem::new("Cut").on_click({
+                            let view = view.clone();
+                            let path = path.clone();
+                            move |_, _, cx| {
+                                let _ = view.update(cx, |this, _| {
+                                    this.file_clipboard = Some((path.clone(), true));
+                                });
+                            }
+                        }))
+                        .item(PopupMenuItem::new("Paste").on_click({
+                            let view = view.clone();
+                            let target = paste_target.clone();
+                            move |_, window, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.paste_path(&target, window, cx);
+                                });
+                            }
                         }))
                         .separator()
                         .item(entry("Rename", ExplorerView::start_rename))
@@ -289,9 +335,49 @@ pub struct ExplorerView {
     watches: HashMap<PathBuf, Watch>,
     _drain: Task<()>,
     _list_events: Subscription,
+    file_clipboard: Option<(PathBuf, bool)>,
 }
 
 impl ExplorerView {
+    fn paste_path(&mut self, target_dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((source, cut)) = self.file_clipboard.clone() else {
+            return;
+        };
+        let Some(name) = source.file_name() else {
+            return;
+        };
+        let destination = target_dir.join(name);
+        if source == destination || (source.is_dir() && destination.starts_with(&source)) {
+            window.push_notification(
+                Notification::warning("A folder cannot be pasted into itself"),
+                cx,
+            );
+            return;
+        }
+        let result = if cut {
+            rename_no_replace(&source, &destination)
+        } else {
+            copy_path_no_replace(&source, &destination)
+        };
+        match result {
+            Ok(()) => {
+                if cut {
+                    self.file_clipboard = None;
+                }
+                let _ = self
+                    .events
+                    .try_send(Event::Refresh(target_dir.to_path_buf()));
+                if let Some(parent) = source.parent() {
+                    let _ = self.events.try_send(Event::Refresh(parent.to_path_buf()));
+                }
+            }
+            Err(error) => window.push_notification(
+                Notification::error(format!("Could not paste item: {error}")),
+                cx,
+            ),
+        }
+    }
+
     pub fn new(
         root: PathBuf,
         workspace: WeakEntity<Workspace>,
@@ -340,6 +426,7 @@ impl ExplorerView {
             watches: HashMap::new(),
             _drain: drain,
             _list_events: list_events,
+            file_clipboard: None,
         };
         this.request_missing(cx);
         this

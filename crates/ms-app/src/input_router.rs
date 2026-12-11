@@ -211,16 +211,17 @@ pub fn route(
     let ours = context_stack(contexts);
     let ms = to_ms_keystroke(k);
     // Chat TUIs use Ctrl+J (LF) as their portable insert-newline key. Route
-    // Ctrl+Enter straight to the PTY as that byte before other key bindings
+    // Shift+Enter straight to the PTY as Ctrl+J before other key bindings
     // can consume it.
     if ours.last() == Some(&"Terminal")
         && ms.key == "enter"
-        && ms.ctrl
-        && !ms.shift
+        && ms.shift
+        && !ms.ctrl
         && !ms.alt
         && !ms.super_key
+        && !composing
     {
-        return Route::Write(vec![b'\n']);
+        return Route::Write(vec![0x0a]);
     }
     // Workspace-level bindings apply even if no Workspace element is on the path.
     let mut stack = ours.clone();
@@ -613,7 +614,8 @@ mod tests {
         assert_eq!(go(gk("c", "n", None), &c), write(&[0x0e]));
         assert_eq!(go(gk("c", "f", None), &c), write(&[0x06]));
         assert_eq!(go(gk("", "enter", None), &c), write(b"\r"));
-        assert_eq!(go(gk("c", "enter", None), &c), write(b"\n"));
+        assert_eq!(go(gk("s", "enter", None), &c), write(b"\n"));
+        assert_eq!(go(gk("c", "enter", None), &c), write(b"\r"));
         assert_eq!(go(gk("", "up", None), &c), write(b"\x1b[A"));
         assert_eq!(go(gk("a", "b", Some("b")), &c), write(b"\x1bb"));
         assert_eq!(go(gk("a", "f", Some("f")), &c), write(b"\x1bf"));

@@ -11,8 +11,9 @@ use crate::name_prompt::{self, NamePrompt, NameTarget};
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex};
-use gpui_kit::*;
+use gpui_kit::{component::WindowExt as _, *};
 use ms_term_core::{
     GridPoint, GridSize, MouseAction, MouseButton as TermButton, MouseEvent as TermMouse,
     SelectionKind, SpawnOptions, TermEvent, TerminalHandle, encode_mouse, encode_paste,
@@ -402,12 +403,13 @@ impl TerminalView {
         }));
     }
 
-    fn copy(&mut self, cx: &mut Context<Self>) {
+    fn copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self
             .handle()
             .and_then(|h| h.with_core(|c| c.selection_text()));
         if let Some(text) = text {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+            window.push_notification(Notification::info("Copied to clipboard"), cx);
         }
     }
 
@@ -983,7 +985,9 @@ impl Render for TerminalView {
             .key_context("Terminal")
             .relative()
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &term_actions::Copy, _, cx| this.copy(cx)))
+            .on_action(
+                cx.listener(|this, _: &term_actions::Copy, window, cx| this.copy(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &term_actions::Paste, _, cx| this.paste(cx)))
             .on_action(
                 cx.listener(|this, _: &term_actions::Clear, _, cx| this.clear_scrollback(cx)),
@@ -1013,6 +1017,19 @@ impl Render for TerminalView {
                 painted_bounds: self.painted_bounds.clone(),
             })
             .children(search_bar)
+            .context_menu({
+                let view = cx.entity();
+                move |menu, _, _| {
+                    let copy_view = view.clone();
+                    let paste_view = view.clone();
+                    menu.item(PopupMenuItem::new("Copy").on_click(move |_, window, cx| {
+                        let _ = copy_view.update(cx, |this, cx| this.copy(window, cx));
+                    }))
+                    .item(PopupMenuItem::new("Paste").on_click(move |_, _, cx| {
+                        let _ = paste_view.update(cx, |this, cx| this.paste(cx));
+                    }))
+                }
+            })
             .into_any_element()
     }
 }
