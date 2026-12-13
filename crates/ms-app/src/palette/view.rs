@@ -173,7 +173,13 @@ impl CommandPalette {
             .iter()
             .map(|r| (r.title.clone(), r.id.clone()))
             .collect();
-        let ranked = rank("", &haystack);
+        let mut ranked = rank("", &haystack);
+        if mode == Mode::Themes
+            && let Some(position) = ranked.iter().position(|&i| rows[i].id == config.theme.name)
+        {
+            let active = ranked.remove(position);
+            ranked.insert(0, active);
+        }
         Self {
             state,
             mode,
@@ -192,6 +198,9 @@ impl CommandPalette {
     }
 
     fn set_query(&mut self, query: &str, cx: &mut Context<Self>) {
+        if self.settled {
+            return;
+        }
         self.ranked = rank(query, &self.haystack);
         // The list resets its highlight to the first row on a query change, and
         // may not report it (row 0 before and after), so preview it here.
@@ -201,28 +210,30 @@ impl CommandPalette {
 
     /// Theme mode: the highlight moved; show that theme live.
     fn highlight(&mut self, position: usize, cx: &mut Context<Self>) {
-        if self.mode != Mode::Themes {
+        if self.mode != Mode::Themes || self.settled {
             return;
         }
-        if let Some(def) = self
+        let def = self
             .row_at(position)
             .map(|r| cx.global::<AppState>().themes.get_or_default(&r.id).clone())
-        {
-            set_theme(def, cx);
-        }
+            .unwrap_or_else(|| self.original_theme.clone());
+        set_theme(def, cx);
     }
 
     fn confirm(&mut self, position: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settled {
+            return;
+        }
         let Some(id) = self.row_at(position).map(|r| r.id.clone()) else {
             return;
         };
         let prev_focus = self.prev_focus.clone();
         let was_terminal = self.prev_was_terminal;
+        self.settled = true;
         match self.mode {
             Mode::Themes => {
                 let def = cx.global::<AppState>().themes.get_or_default(&id).clone();
                 cx.global_mut::<AppState>().set_theme_name(&def.name);
-                self.settled = true;
                 set_theme(def.clone(), cx);
                 if let Err(message) = persist_theme(&def.name) {
                     window.push_notification(Notification::error(message), cx);
@@ -266,9 +277,13 @@ fn persist_theme(name: &str) -> Result<(), String> {
 
 /// Apply `def` to the whole app and make terminals repaint with it.
 fn set_theme(def: ThemeDef, cx: &mut App) {
-    let settings = cx.global::<AppState>().settings.get().clone();
+    let state = cx.global_mut::<AppState>();
+    if state.theme == def {
+        return;
+    }
+    state.theme = def.clone();
+    let settings = state.settings.get().clone();
     apply_theme(&def, &settings, cx);
-    cx.global_mut::<AppState>().theme = def;
     TerminalRegistry::notify_all(cx);
 }
 
