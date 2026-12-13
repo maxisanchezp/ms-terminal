@@ -13,6 +13,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{component::WindowExt as _, *};
 use ms_term_core::{
     GridPoint, GridSize, MouseAction, MouseButton as TermButton, MouseEvent as TermMouse,
@@ -418,22 +419,46 @@ impl TerminalView {
             return;
         }
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.paste_text(&text);
+            self.paste_text(&text, cx);
         }
     }
 
-    fn paste_text(&mut self, text: &str) {
+    fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if let Some(handle) = self.handle() {
             let mode = handle.with_core(|c| c.mode());
-            handle.write(encode_paste(text, mode));
+            self.write_key_input(encode_paste(text, mode), cx);
+        }
+    }
+
+    pub(crate) fn write_key_input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if let Some(handle) = self.running() {
+            let did_scroll = handle.with_core(|core| {
+                if core.display_offset() == 0 {
+                    return false;
+                }
+                core.scroll_to_bottom();
+                true
+            });
+            if did_scroll {
+                cx.notify();
+            }
+            handle.write(bytes);
+        }
+    }
+
+    fn update_core(
+        &self,
+        update: impl FnOnce(&mut ms_term_core::TerminalCore),
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(handle) = self.handle() {
+            handle.with_core(update);
+            cx.notify();
         }
     }
 
     fn clear_scrollback(&mut self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.handle() {
-            handle.with_core(|c| c.clear_scrollback());
-            cx.notify();
-        }
+        self.update_core(|core| core.clear_scrollback(), cx);
     }
 
     /// Open the search bar, or focus it with its text selected if already open.
@@ -647,7 +672,7 @@ impl TerminalView {
                     self.drag = Some(Drag::Report(TermButton::Middle));
                     self.last_report_cell = Some(at);
                 } else if let Some(text) = cx.read_from_primary().and_then(|item| item.text()) {
-                    self.paste_text(&text);
+                    self.paste_text(&text, cx);
                 }
             }
             _ => {}
@@ -980,6 +1005,7 @@ impl Render for TerminalView {
             fg: readable_on(accent, palette.foreground, palette.background),
         };
         let search_bar = self.search.as_ref().map(|bar| bar.render(cx));
+        let scrolled_back = handle.with_core(|core| core.display_offset() != 0);
         div()
             .id("terminal")
             .key_context("Terminal")
@@ -988,6 +1014,18 @@ impl Render for TerminalView {
             .on_action(
                 cx.listener(|this, _: &term_actions::Copy, window, cx| this.copy(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &term_actions::PageUp, _, cx| {
+                this.update_core(|core| core.scroll_page(true), cx)
+            }))
+            .on_action(cx.listener(|this, _: &term_actions::PageDown, _, cx| {
+                this.update_core(|core| core.scroll_page(false), cx)
+            }))
+            .on_action(cx.listener(|this, _: &term_actions::ScrollTop, _, cx| {
+                this.update_core(|core| core.scroll_to_top(), cx)
+            }))
+            .on_action(cx.listener(|this, _: &term_actions::ScrollBottom, _, cx| {
+                this.update_core(|core| core.scroll_to_bottom(), cx)
+            }))
             .on_action(cx.listener(|this, _: &term_actions::Paste, _, cx| this.paste(cx)))
             .on_action(
                 cx.listener(|this, _: &term_actions::Clear, _, cx| this.clear_scrollback(cx)),
@@ -1017,6 +1055,21 @@ impl Render for TerminalView {
                 painted_bounds: self.painted_bounds.clone(),
             })
             .children(search_bar)
+            .when(scrolled_back, |this| {
+                this.child(
+                    div().absolute().bottom_3().right_3().child(
+                        Button::new("terminal-scroll-bottom")
+                            .small()
+                            .primary()
+                            .icon(IconName::ArrowDown)
+                            .tooltip("Scroll to bottom")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                window.focus(&this.focus, cx);
+                                this.update_core(|core| core.scroll_to_bottom(), cx);
+                            })),
+                    ),
+                )
+            })
             .context_menu({
                 let view = cx.entity();
                 move |menu, _, _| {
@@ -1110,10 +1163,8 @@ impl EntityInputHandler for TerminalView {
         if self.preedit.take().is_some() {
             cx.notify();
         }
-        if !text.is_empty()
-            && let Some(handle) = self.handle()
-        {
-            handle.write(text.as_bytes().to_vec());
+        if !text.is_empty() {
+            self.write_key_input(text.as_bytes().to_vec(), cx);
         }
     }
 
@@ -1125,6 +1176,9 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !new_text.is_empty() {
+            self.update_core(|core| core.scroll_to_bottom(), cx);
+        }
         self.preedit = (!new_text.is_empty()).then(|| new_text.to_string());
         cx.notify();
     }

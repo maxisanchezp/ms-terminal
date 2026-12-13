@@ -228,6 +228,15 @@ impl TerminalCore {
         self.term.scroll_display(Scroll::Delta(delta_lines));
     }
 
+    pub fn scroll_page(&mut self, up: bool) {
+        self.term
+            .scroll_display(if up { Scroll::PageUp } else { Scroll::PageDown });
+    }
+
+    pub fn scroll_to_top(&mut self) {
+        self.term.scroll_display(Scroll::Top);
+    }
+
     /// Show the live bottom of the screen (display offset 0).
     pub fn scroll_to_bottom(&mut self) {
         self.term.scroll_display(Scroll::Bottom);

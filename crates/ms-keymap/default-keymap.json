@@ -42,8 +42,21 @@
     "bindings": {
       "ctrl-q": null,
       "ctrl-shift-c": "terminal::Copy",
+      "shift-pageup": "terminal::PageUp",
+      "shift-pagedown": "terminal::PageDown",
+      "shift-home": "terminal::ScrollTop",
+      "shift-end": "terminal::ScrollBottom",
       "ctrl-shift-v": "terminal::Paste",
       "ctrl-shift-r": "terminal::RenameTab"
+    }
+  },
+  {
+    "context": "TerminalSearch",
+    "bindings": {
+      "shift-pageup": null,
+      "shift-pagedown": null,
+      "shift-home": null,
+      "shift-end": null
     }
   },
   {

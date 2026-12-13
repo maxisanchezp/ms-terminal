@@ -419,8 +419,8 @@ fn on_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
         }
         Route::Write(bytes) => {
             // No PTY (failed spawn): nothing to write to, leave the key alone.
-            if let Some(handle) = terminal.as_ref().and_then(|t| t.read(cx).handle()) {
-                handle.write(bytes);
+            if let Some(terminal) = terminal.filter(|t| t.read(cx).handle().is_some()) {
+                terminal.update(cx, |view, cx| view.write_key_input(bytes, cx));
                 cx.stop_propagation();
             }
         }
