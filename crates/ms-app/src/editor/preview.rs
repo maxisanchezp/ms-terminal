@@ -18,11 +18,11 @@ pub(super) enum Opened {
         hash: Option<u64>,
     },
     Preview(Preview),
+    Image(Arc<Image>),
 }
 
 pub(super) enum Preview {
     Message(SharedString),
-    Image(Arc<Image>),
     File {
         title: &'static str,
         detail: SharedString,
@@ -46,9 +46,7 @@ pub(super) fn open(path: &Path) -> std::io::Result<Opened> {
     if let Some(format) = format {
         let (bytes, len) = read_file_prefix(path, IMAGE_LIMIT + 1)?;
         if len <= IMAGE_LIMIT && bytes.len() as u64 <= IMAGE_LIMIT {
-            return Ok(Opened::Preview(Preview::Image(Arc::new(
-                Image::from_bytes(format, bytes),
-            ))));
+            return Ok(Opened::Image(Arc::new(Image::from_bytes(format, bytes))));
         }
         return Ok(Opened::Preview(Preview::Message(
             "Image exceeds the 16 MiB preview limit.".into(),
@@ -130,16 +128,6 @@ impl Preview {
                 .justify_center()
                 .text_color(theme.muted_foreground)
                 .child(message.clone())
-                .into_any_element(),
-            Self::Image(image) => div()
-                .size_full()
-                .overflow_hidden()
-                .child(
-                    img(image.clone())
-                        .id("image-preview")
-                        .size_full()
-                        .object_fit(ObjectFit::Contain),
-                )
                 .into_any_element(),
             Self::File {
                 title,

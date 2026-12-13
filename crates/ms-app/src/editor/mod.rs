@@ -4,6 +4,7 @@ mod annotations;
 mod banner;
 mod buffer;
 mod conflict;
+mod image_viewer;
 mod occurrence;
 mod preview;
 pub mod prompt;

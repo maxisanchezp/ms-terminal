@@ -25,6 +25,7 @@ use super::annotations::Annotations;
 use super::banner::{self, Banner};
 use super::buffer::BufferMeta;
 use super::conflict::ProbeGate;
+use super::image_viewer::ImageViewer;
 use super::occurrence::{OccurrenceTracker, Occurrences, next_selectable, word_range_at};
 use super::preview::{self, Opened, Preview};
 use super::sync::SaveState;
@@ -62,6 +63,7 @@ pub(super) enum Body {
     },
     /// A read-only message in place of the file.
     Notice(Preview),
+    Image(Entity<ImageViewer>),
 }
 
 enum PendingNavigation {
@@ -115,6 +117,7 @@ impl Focusable for EditorView {
         match &self.body {
             Body::Text { state, .. } => state.focus_handle(cx),
             Body::Notice(_) => self.root_focus.clone(),
+            Body::Image(viewer) => viewer.focus_handle(cx),
         }
     }
 }
@@ -176,6 +179,10 @@ impl EditorView {
         match loaded {
             Err(e) => self.show_notice(format!("Couldn't open {}: {e}", file_name(&path)), cx),
             Ok(Opened::Preview(preview)) => self.show_readonly(Body::Notice(preview), cx),
+            Ok(Opened::Image(image)) => {
+                let viewer = cx.new(|cx| ImageViewer::new(image, cx));
+                self.show_readonly(Body::Image(viewer), cx);
+            }
             Ok(Opened::Text {
                 text,
                 line_ending,
@@ -288,7 +295,7 @@ impl EditorView {
     pub fn is_dirty(&self, cx: &App) -> bool {
         match &self.body {
             Body::Text { state, meta } => meta.is_dirty(&state.read(cx).value()),
-            Body::Notice(_) => false,
+            Body::Notice(_) | Body::Image(_) => false,
         }
     }
 
@@ -296,7 +303,7 @@ impl EditorView {
     pub fn text(&self, cx: &App) -> Option<SharedString> {
         match &self.body {
             Body::Text { state, .. } => Some(state.read(cx).value()),
-            Body::Notice(_) => None,
+            Body::Notice(_) | Body::Image(_) => None,
         }
     }
 
@@ -308,7 +315,7 @@ impl EditorView {
 
     /// True while the tab shows a read-only message in place of the file.
     pub fn is_notice(&self) -> bool {
-        matches!(self.body, Body::Notice(_))
+        matches!(self.body, Body::Notice(_) | Body::Image(_))
     }
 
     /// File name for prompts and notifications.
@@ -346,7 +353,7 @@ impl EditorView {
             Body::Text { state, .. } => {
                 crate::project_search::usable_selection(&state.read(cx).selected_value())
             }
-            Body::Notice(_) => None,
+            Body::Notice(_) | Body::Image(_) => None,
         }
     }
 
@@ -634,7 +641,7 @@ impl Render for EditorView {
             .context_menu({
                 let editor = cx.entity();
                 let is_preview = self.is_notice();
-                let is_svg = matches!(&self.body, Body::Notice(Preview::Image(image)) if image.format() == ImageFormat::Svg);
+                let is_svg = matches!(&self.body, Body::Image(viewer) if viewer.read(cx).is_svg());
                 move |menu, _, _| {
                     if is_preview {
                         let reload = editor.clone();
@@ -690,6 +697,7 @@ impl Render for EditorView {
             );
         match &self.body {
             Body::Notice(preview) => root.child(preview.render(cx)),
+            Body::Image(viewer) => root.child(viewer.clone()),
             Body::Text { state, .. } => {
                 let (family, size) = {
                     let s = cx.global::<AppState>().settings.get();
