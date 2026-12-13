@@ -9,7 +9,6 @@ use std::time::Duration;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{Icon, IconName, RopeExt as _, Sizable as _, h_flex};
-use ms_files::{DiskState, load_file_hashed};
 
 use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::base::dock::PanelEvent;
@@ -20,13 +19,14 @@ use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ms_config::EditorSettings;
-use ms_files::{Loaded, language_for};
+use ms_files::language_for;
 
 use super::annotations::Annotations;
 use super::banner::{self, Banner};
 use super::buffer::BufferMeta;
 use super::conflict::ProbeGate;
 use super::occurrence::{OccurrenceTracker, Occurrences, next_selectable, word_range_at};
+use super::preview::{self, Opened, Preview};
 use super::sync::SaveState;
 use super::watch::WatchHandle;
 use crate::actions::editor as actions;
@@ -37,10 +37,6 @@ use crate::metrics::cached_mono_family;
 const DIRTY_DEBOUNCE: Duration = Duration::from_millis(150);
 
 const AUTO_SAVE_DELAY: Duration = Duration::from_secs(1);
-
-const BINARY_NOTICE: &str = "Binary file — not shown";
-const TOO_LARGE_NOTICE: &str = "File is larger than 4 MB — open it in a terminal";
-const NOT_UTF8_NOTICE: &str = "Not UTF-8 — not shown";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EditorViewEvent {
@@ -65,7 +61,7 @@ pub(super) enum Body {
         meta: BufferMeta,
     },
     /// A read-only message in place of the file.
-    Notice(SharedString),
+    Notice(Preview),
 }
 
 enum PendingNavigation {
@@ -139,7 +135,7 @@ impl EditorView {
         let mut this = Self {
             pending_navigation: None,
             path: path.clone(),
-            body: Body::Notice(SharedString::default()),
+            body: Body::Notice(Preview::Message(SharedString::default())),
             root_focus,
             dirty: false,
             soft_wrap: settings.soft_wrap,
@@ -162,34 +158,31 @@ impl EditorView {
             watch: None,
             watch_task: None,
         };
-        this.install(load_file_hashed(&path), window, cx);
+        this.install(preview::open(&path), window, cx);
         this
     }
 
     /// Make the tab show what a load returned: an editor, or a notice.
     pub(super) fn install(
         &mut self,
-        loaded: std::io::Result<(Loaded, DiskState, Option<u64>)>,
+        loaded: std::io::Result<Opened>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let restore_focus = self.root_focus.contains_focused(window, cx);
         self.auto_save_task = None;
         let path = self.path.clone();
         self.banner = None;
         match loaded {
             Err(e) => self.show_notice(format!("Couldn't open {}: {e}", file_name(&path)), cx),
-            Ok((Loaded::Binary, ..)) => self.show_notice(BINARY_NOTICE.to_string(), cx),
-            Ok((Loaded::TooLarge { .. }, ..)) => self.show_notice(TOO_LARGE_NOTICE.to_string(), cx),
-            Ok((Loaded::NotUtf8, ..)) => self.show_notice(NOT_UTF8_NOTICE.to_string(), cx),
-            Ok((
-                Loaded::Text {
-                    text,
-                    line_ending,
-                    trailing_newline,
-                },
+            Ok(Opened::Preview(preview)) => self.show_readonly(Body::Notice(preview), cx),
+            Ok(Opened::Text {
+                text,
+                line_ending,
+                trailing_newline,
                 disk,
                 hash,
-            )) => {
+            }) => {
                 let settings = self.applied;
                 let wrap = self.soft_wrap;
                 let language = language_for(&path, text.lines().next());
@@ -225,9 +218,6 @@ impl EditorView {
                 self.body = Body::Text { state, meta };
                 self.refresh_annotations(cx);
                 self.set_dirty_flag(false, cx);
-                if self.root_focus.is_focused(window) {
-                    window.focus(&self.focus_handle(cx), cx);
-                }
                 match self.pending_navigation.take() {
                     Some(PendingNavigation::Line(line)) => self.goto_line(line, cx),
                     Some(PendingNavigation::Match(line, col, matched)) => {
@@ -238,13 +228,20 @@ impl EditorView {
                 }
             }
         }
+        if restore_focus {
+            window.focus(&self.focus_handle(cx), cx);
+        }
         self.ensure_watch(window, cx);
         cx.notify();
     }
 
     /// Replace the tab's content with a read-only message.
     pub(super) fn show_notice(&mut self, message: String, cx: &mut Context<Self>) {
-        self.body = Body::Notice(message.into());
+        self.show_readonly(Body::Notice(Preview::Message(message.into())), cx);
+    }
+
+    fn show_readonly(&mut self, body: Body, cx: &mut Context<Self>) {
+        self.body = body;
         self.body_sub = None;
         self.status_sub = None;
         self.annotations = Annotations::default();
@@ -636,7 +633,35 @@ impl Render for EditorView {
             )
             .context_menu({
                 let editor = cx.entity();
+                let is_preview = self.is_notice();
+                let is_svg = matches!(&self.body, Body::Notice(Preview::Image(image)) if image.format() == ImageFormat::Svg);
                 move |menu, _, _| {
+                    if is_preview {
+                        let reload = editor.clone();
+                        let menu = menu.min_w(px(180.)).item(
+                            PopupMenuItem::new("Reload Preview")
+                                .icon(Glyph::RotateCcw)
+                                .on_click(move |_, window, cx| {
+                                    reload.update(cx, |this, cx| this.retry_if_notice(window, cx));
+                                }),
+                        );
+                        return if is_svg {
+                            let editor = editor.clone();
+                            menu.item(
+                                PopupMenuItem::new("Open SVG Source")
+                                    .icon(Glyph::Code)
+                                    .on_click(move |_, window, cx| {
+                                        editor.update(cx, |this, cx| {
+                                            let loaded = preview::open_file(this.path());
+                                            this.install(loaded, window, cx);
+                                            window.focus(&this.focus_handle(cx), cx);
+                                        });
+                                    }),
+                            )
+                        } else {
+                            menu
+                        };
+                    }
                     let find_editor = editor.clone();
                     let wrap_editor = editor.clone();
                     menu.min_w(px(180.))
@@ -664,12 +689,7 @@ impl Render for EditorView {
                     .size_full(),
             );
         match &self.body {
-            Body::Notice(text) => root
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(cx.theme().muted_foreground)
-                .child(text.clone()),
+            Body::Notice(preview) => root.child(preview.render(cx)),
             Body::Text { state, .. } => {
                 let (family, size) = {
                     let s = cx.global::<AppState>().settings.get();

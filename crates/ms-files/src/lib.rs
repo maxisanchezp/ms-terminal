@@ -15,7 +15,7 @@ pub use disk::{DiskState, hash_bytes};
 pub use language::language_for;
 pub use load::{
     LineEnding, Loaded, MAX_EDIT_BYTES, Observed, classify, load_file, load_file_hashed, observe,
-    to_disk_text,
+    read_file_prefix, to_disk_text,
 };
 pub use ops::{NameError, create_dir, create_file, rename_no_replace, validate_name};
 pub use recovery::{RecoveryEntry, RecoveryStore};

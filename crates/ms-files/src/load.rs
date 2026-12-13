@@ -135,6 +135,14 @@ fn open_regular(path: &Path) -> io::Result<(File, DiskState)> {
     Ok((file, state))
 }
 
+/// Read a bounded prefix of a regular file and report its full size.
+pub fn read_file_prefix(path: &Path, limit: u64) -> io::Result<(Vec<u8>, u64)> {
+    let (file, state) = open_regular(path)?;
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    Ok((bytes, state.len))
+}
+
 /// Read at most `limit + 1` bytes of the already validated file.
 fn read_capped(file: File, limit: u64) -> io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();

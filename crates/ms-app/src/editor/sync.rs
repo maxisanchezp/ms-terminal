@@ -406,7 +406,7 @@ impl EditorView {
         self.reload_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { load_file_hashed(&path) })
+                .spawn(async move { super::preview::open(&path) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.is_notice() {

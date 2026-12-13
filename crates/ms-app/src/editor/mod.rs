@@ -5,6 +5,7 @@ mod banner;
 mod buffer;
 mod conflict;
 mod occurrence;
+mod preview;
 pub mod prompt;
 mod sync;
 mod view;
