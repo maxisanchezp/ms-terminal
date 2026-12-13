@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
@@ -209,95 +210,118 @@ impl ListDelegate for Rows {
                     }))
                     .context_menu(move |menu, _, _| {
                         let entry = |label: &'static str,
+                                     icon: Glyph,
                                      run: fn(
                             &mut ExplorerView,
                             &mut Window,
                             &mut Context<ExplorerView>,
                         )| {
                             let (view, path) = (view.clone(), path.clone());
-                            PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                                let _ = view.update(cx, |this, cx| {
-                                    this.select_path(path.clone(), window, cx);
-                                    run(this, window, cx);
-                                });
-                            })
-                        };
-                        menu.item(entry("New File", |this, w, cx| {
-                            this.start_new(NewKind::File, w, cx)
-                        }))
-                        .item(entry("New Folder", |this, w, cx| {
-                            this.start_new(NewKind::Folder, w, cx)
-                        }))
-                        .separator()
-                        .item(PopupMenuItem::new("Copy").on_click({
-                            let view = view.clone();
-                            let path = path.clone();
-                            move |_, _, cx| {
-                                let _ = view.update(cx, |this, _| {
-                                    this.file_clipboard = Some((path.clone(), false));
-                                });
-                            }
-                        }))
-                        .item(PopupMenuItem::new("Cut").on_click({
-                            let view = view.clone();
-                            let path = path.clone();
-                            move |_, _, cx| {
-                                let _ = view.update(cx, |this, _| {
-                                    this.file_clipboard = Some((path.clone(), true));
-                                });
-                            }
-                        }))
-                        .item(PopupMenuItem::new("Paste").on_click({
-                            let view = view.clone();
-                            let target = paste_target.clone();
-                            move |_, window, cx| {
-                                let _ = view.update(cx, |this, cx| {
-                                    this.paste_path(&target, window, cx);
-                                });
-                            }
-                        }))
-                        .separator()
-                        .item(entry("Rename", ExplorerView::start_rename))
-                        .item(entry("Move to Trash", ExplorerView::start_trash))
-                        .separator()
-                        .item(PopupMenuItem::new("Toggle hidden files").on_click({
-                            let view = view.clone();
-                            move |_, window, cx| {
-                                let _ = view
-                                    .update(cx, |this, cx| this.toggle_hidden_persist(window, cx));
-                            }
-                        }))
-                        .separator()
-                        .item(PopupMenuItem::new("Move sidebar to left").on_click({
-                            let view = view.clone();
-                            move |_, _, cx| {
-                                let _ = view.update(cx, |this, cx| {
-                                    let workspace = this.workspace.clone();
-                                    let _ = workspace.update(cx, |ws, cx| {
-                                        ws.set_sidebar_position(
-                                            ms_config::SidebarPosition::Left,
-                                            cx,
-                                        )
-                                    });
-                                });
-                            }
-                        }))
-                        .item(
-                            PopupMenuItem::new("Move sidebar to right").on_click({
-                                let view = view.clone();
-                                move |_, _, cx| {
+                            PopupMenuItem::new(label)
+                                .icon(icon)
+                                .on_click(move |_, window, cx| {
                                     let _ = view.update(cx, |this, cx| {
-                                        let workspace = this.workspace.clone();
-                                        let _ = workspace.update(cx, |ws, cx| {
-                                            ws.set_sidebar_position(
-                                                ms_config::SidebarPosition::Right,
-                                                cx,
-                                            )
-                                        });
+                                        this.select_path(path.clone(), window, cx);
+                                        run(this, window, cx);
+                                    });
+                                })
+                        };
+                        menu.min_w(px(190.))
+                            .item(entry("New File", Glyph::FilePlus, |this, w, cx| {
+                                this.start_new(NewKind::File, w, cx)
+                            }))
+                            .item(entry("New Folder", Glyph::FolderPlus, |this, w, cx| {
+                                this.start_new(NewKind::Folder, w, cx)
+                            }))
+                            .separator()
+                            .item(PopupMenuItem::new("Copy").icon(Glyph::Copy).on_click({
+                                let view = view.clone();
+                                let path = path.clone();
+                                move |_, _, cx| {
+                                    let _ = view.update(cx, |this, _| {
+                                        this.file_clipboard = Some((path.clone(), false));
                                     });
                                 }
-                            }),
-                        )
+                            }))
+                            .item(PopupMenuItem::new("Cut").icon(Glyph::Scissors).on_click({
+                                let view = view.clone();
+                                let path = path.clone();
+                                move |_, _, cx| {
+                                    let _ = view.update(cx, |this, _| {
+                                        this.file_clipboard = Some((path.clone(), true));
+                                    });
+                                }
+                            }))
+                            .item(
+                                PopupMenuItem::new("Paste")
+                                    .icon(Glyph::ClipboardPaste)
+                                    .on_click({
+                                        let view = view.clone();
+                                        let target = paste_target.clone();
+                                        move |_, window, cx| {
+                                            let _ = view.update(cx, |this, cx| {
+                                                this.paste_path(&target, window, cx);
+                                            });
+                                        }
+                                    }),
+                            )
+                            .separator()
+                            .item(entry("Rename", Glyph::Pencil, ExplorerView::start_rename))
+                            .item(entry(
+                                "Move to Trash",
+                                Glyph::Trash,
+                                ExplorerView::start_trash,
+                            ))
+                            .separator()
+                            .item(
+                                PopupMenuItem::new("Toggle hidden files")
+                                    .icon(Glyph::Eye)
+                                    .on_click({
+                                        let view = view.clone();
+                                        move |_, window, cx| {
+                                            let _ = view.update(cx, |this, cx| {
+                                                this.toggle_hidden_persist(window, cx)
+                                            });
+                                        }
+                                    }),
+                            )
+                            .separator()
+                            .item(
+                                PopupMenuItem::new("Move sidebar to left")
+                                    .icon(Glyph::PanelLeft)
+                                    .on_click({
+                                        let view = view.clone();
+                                        move |_, _, cx| {
+                                            let _ = view.update(cx, |this, cx| {
+                                                let workspace = this.workspace.clone();
+                                                let _ = workspace.update(cx, |ws, cx| {
+                                                    ws.set_sidebar_position(
+                                                        ms_config::SidebarPosition::Left,
+                                                        cx,
+                                                    )
+                                                });
+                                            });
+                                        }
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Move sidebar to right")
+                                    .icon(Glyph::PanelRight)
+                                    .on_click({
+                                        let view = view.clone();
+                                        move |_, _, cx| {
+                                            let _ = view.update(cx, |this, cx| {
+                                                let workspace = this.workspace.clone();
+                                                let _ = workspace.update(cx, |ws, cx| {
+                                                    ws.set_sidebar_position(
+                                                        ms_config::SidebarPosition::Right,
+                                                        cx,
+                                                    )
+                                                });
+                                            });
+                                        }
+                                    }),
+                            )
                     }),
             ),
         )
@@ -1050,39 +1074,50 @@ impl Render for ExplorerView {
                         let view = cx.entity().downgrade();
                         let workspace = self.workspace.clone();
                         move |menu, _, _| {
-                            menu.item(PopupMenuItem::new("Toggle hidden files").on_click({
-                                let view = view.clone();
-                                move |_, window, cx| {
-                                    let _ = view.update(cx, |this, cx| {
-                                        this.toggle_hidden_persist(window, cx)
-                                    });
-                                }
-                            }))
-                            .separator()
-                            .item(PopupMenuItem::new("Move sidebar to left").on_click({
-                                let workspace = workspace.clone();
-                                move |_, _, cx| {
-                                    let _ = workspace.update(cx, |ws, cx| {
-                                        ws.set_sidebar_position(
-                                            ms_config::SidebarPosition::Left,
-                                            cx,
-                                        )
-                                    });
-                                }
-                            }))
-                            .item(
-                                PopupMenuItem::new("Move sidebar to right").on_click({
-                                    let workspace = workspace.clone();
-                                    move |_, _, cx| {
-                                        let _ = workspace.update(cx, |ws, cx| {
-                                            ws.set_sidebar_position(
-                                                ms_config::SidebarPosition::Right,
-                                                cx,
-                                            )
-                                        });
-                                    }
-                                }),
-                            )
+                            menu.min_w(px(190.))
+                                .item(
+                                    PopupMenuItem::new("Toggle hidden files")
+                                        .icon(Glyph::Eye)
+                                        .on_click({
+                                            let view = view.clone();
+                                            move |_, window, cx| {
+                                                let _ = view.update(cx, |this, cx| {
+                                                    this.toggle_hidden_persist(window, cx)
+                                                });
+                                            }
+                                        }),
+                                )
+                                .separator()
+                                .item(
+                                    PopupMenuItem::new("Move sidebar to left")
+                                        .icon(Glyph::PanelLeft)
+                                        .on_click({
+                                            let workspace = workspace.clone();
+                                            move |_, _, cx| {
+                                                let _ = workspace.update(cx, |ws, cx| {
+                                                    ws.set_sidebar_position(
+                                                        ms_config::SidebarPosition::Left,
+                                                        cx,
+                                                    )
+                                                });
+                                            }
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("Move sidebar to right")
+                                        .icon(Glyph::PanelRight)
+                                        .on_click({
+                                            let workspace = workspace.clone();
+                                            move |_, _, cx| {
+                                                let _ = workspace.update(cx, |ws, cx| {
+                                                    ws.set_sidebar_position(
+                                                        ms_config::SidebarPosition::Right,
+                                                        cx,
+                                                    )
+                                                });
+                                            }
+                                        }),
+                                )
                         }
                     })
                     .child(List::new(&self.list).size_full()),

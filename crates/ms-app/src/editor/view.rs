@@ -11,6 +11,7 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{Icon, IconName, RopeExt as _, Sizable as _, h_flex};
 use ms_files::{DiskState, load_file_hashed};
 
+use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::input::{
     Editor, EditorState, Escape, InputEvent, Position, Redo, TabSize,
@@ -638,15 +639,20 @@ impl Render for EditorView {
                 move |menu, _, _| {
                     let find_editor = editor.clone();
                     let wrap_editor = editor.clone();
-                    menu.item(PopupMenuItem::new("Find").on_click(move |_, _, cx| {
-                        let _ = find_editor.update(cx, |this, cx| this.find(cx));
-                    }))
-                    .item(
-                        PopupMenuItem::new("Toggle Soft Wrap").on_click(move |_, window, cx| {
-                            let _ = wrap_editor
-                                .update(cx, |this, cx| this.toggle_soft_wrap(window, cx));
-                        }),
-                    )
+                    menu.min_w(px(180.))
+                        .item(PopupMenuItem::new("Find").icon(Glyph::Search).on_click(
+                            move |_, _, cx| {
+                                let _ = find_editor.update(cx, |this, cx| this.find(cx));
+                            },
+                        ))
+                        .item(
+                            PopupMenuItem::new("Toggle Soft Wrap")
+                                .icon(Glyph::TextWrap)
+                                .on_click(move |_, window, cx| {
+                                    let _ = wrap_editor
+                                        .update(cx, |this, cx| this.toggle_soft_wrap(window, cx));
+                                }),
+                        )
                 }
             })
             .size_full()

@@ -92,20 +92,25 @@ impl Render for Sidebar {
             .context_menu(move |menu, _, _| {
                 let left = workspace.clone();
                 let right = workspace.clone();
-                menu.item(
-                    PopupMenuItem::new("Move sidebar to left").on_click(move |_, _, cx| {
-                        let _ = left.update(cx, |ws, cx| {
-                            ws.set_sidebar_position(ms_config::SidebarPosition::Left, cx)
-                        });
-                    }),
-                )
-                .item(
-                    PopupMenuItem::new("Move sidebar to right").on_click(move |_, _, cx| {
-                        let _ = right.update(cx, |ws, cx| {
-                            ws.set_sidebar_position(ms_config::SidebarPosition::Right, cx)
-                        });
-                    }),
-                )
+                menu.min_w(px(190.))
+                    .item(
+                        PopupMenuItem::new("Move sidebar to left")
+                            .icon(Glyph::PanelLeft)
+                            .on_click(move |_, _, cx| {
+                                let _ = left.update(cx, |ws, cx| {
+                                    ws.set_sidebar_position(ms_config::SidebarPosition::Left, cx)
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Move sidebar to right")
+                            .icon(Glyph::PanelRight)
+                            .on_click(move |_, _, cx| {
+                                let _ = right.update(cx, |ws, cx| {
+                                    ws.set_sidebar_position(ms_config::SidebarPosition::Right, cx)
+                                });
+                            }),
+                    )
             })
             .child(div().flex_1().min_h_0().overflow_hidden().child(body))
             .child(
