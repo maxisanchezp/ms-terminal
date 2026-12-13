@@ -42,6 +42,7 @@
     "bindings": {
       "ctrl-q": null,
       "ctrl-shift-c": "terminal::Copy",
+      "ctrl-shift-a": "terminal::SelectAll",
       "shift-pageup": "terminal::PageUp",
       "shift-pagedown": "terminal::PageDown",
       "shift-home": "terminal::ScrollTop",
@@ -53,6 +54,7 @@
   {
     "context": "TerminalSearch",
     "bindings": {
+      "ctrl-shift-a": null,
       "shift-pageup": null,
       "shift-pagedown": null,
       "shift-home": null,

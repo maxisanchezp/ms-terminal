@@ -6,7 +6,7 @@ use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Flags, LineLength};
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{
     ClearMode, Color, Handler, NamedColor, Processor, StdSyncHandler,
@@ -91,6 +91,7 @@ pub struct TerminalCore {
     osc7: Osc7Scanner,
     events: EventQueue,
     pub(crate) search: SearchState,
+    select_all: bool,
 }
 
 impl TerminalCore {
@@ -114,6 +115,7 @@ impl TerminalCore {
             osc7: Osc7Scanner::new(),
             events,
             search: SearchState::default(),
+            select_all: false,
         }
     }
 
@@ -177,6 +179,7 @@ impl TerminalCore {
             SelectionKind::Word => (SelectionType::Semantic, Side::Right),
             SelectionKind::Line => (SelectionType::Lines, Side::Right),
         };
+        self.select_all = false;
         self.term.selection = Some(Selection::new(ty, point, side));
     }
 
@@ -187,7 +190,30 @@ impl TerminalCore {
         }
     }
 
+    pub fn select_all(&mut self) {
+        let grid = self.term.grid();
+        let lines = grid.topmost_line().0..=grid.bottommost_line().0;
+        let Some(first_line) = lines
+            .clone()
+            .find(|&line| grid[Line(line)].line_length().0 > 0)
+        else {
+            self.clear_selection();
+            return;
+        };
+        let last_line = lines
+            .rev()
+            .find(|&line| grid[Line(line)].line_length().0 > 0)
+            .unwrap_or(first_line);
+        let first = Point::new(Line(first_line), Column(0));
+        let last = Point::new(Line(last_line), Column(grid.columns() - 1));
+        self.select_all = true;
+        let mut selection = Selection::new(SelectionType::Simple, first, Side::Left);
+        selection.update(last, Side::Right);
+        self.term.selection = Some(selection);
+    }
+
     pub fn clear_selection(&mut self) {
+        self.select_all = false;
         self.term.selection = None;
     }
 
@@ -300,8 +326,12 @@ impl TerminalCore {
                             wide: cell.flags.contains(Flags::WIDE_CHAR),
                             wide_spacer: cell.flags.contains(Flags::WIDE_CHAR_SPACER),
                             hyperlink: cell.hyperlink().map(|h| h.uri().to_string()),
-                            selected: selection
-                                .is_some_and(|s| s.contains(Point::new(line, Column(c)))),
+                            selected: (!self.select_all
+                                || !cell.c.is_whitespace()
+                                || cell.zerowidth().is_some_and(|chars| !chars.is_empty())
+                                || cell.flags.contains(Flags::WIDE_CHAR_SPACER))
+                                && selection
+                                    .is_some_and(|s| s.contains(Point::new(line, Column(c)))),
                             search_match: self.search.contains(line.0, c),
                         }
                     })
@@ -352,6 +382,33 @@ mod tests {
         let after = t.snapshot(&dark());
         assert_eq!(after.display_offset, 0, "no history left to scroll into");
         assert_eq!(after.row_text(0), before, "visible screen is untouched");
+    }
+
+    #[test]
+    fn select_all_keeps_both_history_and_live_output_selected() {
+        let mut t = core();
+        for i in 0..30 {
+            t.feed(format!("line{i}\r\n").as_bytes());
+        }
+        t.scroll_to_top();
+        t.select_all();
+        let text = t.selection_text().unwrap();
+        assert!(text.starts_with("line0\n"));
+        assert!(text.contains("\nline29"));
+        assert!(t.display_offset() > 0);
+    }
+
+    #[test]
+    fn select_all_does_not_highlight_empty_rows_or_trailing_padding() {
+        let mut t = core();
+        t.feed("hi界\r\n\r\n  there".as_bytes());
+        t.select_all();
+        let snapshot = t.snapshot(&dark());
+        let highlighted = |row: usize| snapshot.cells[row].iter().filter(|c| c.selected).count();
+        assert_eq!(highlighted(0), 4);
+        assert_eq!(highlighted(1), 0);
+        assert_eq!(highlighted(2), 5);
+        assert_eq!(highlighted(3), 0);
     }
 
     #[test]

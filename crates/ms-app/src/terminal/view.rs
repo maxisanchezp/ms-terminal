@@ -1014,6 +1014,9 @@ impl Render for TerminalView {
             .on_action(
                 cx.listener(|this, _: &term_actions::Copy, window, cx| this.copy(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &term_actions::SelectAll, _, cx| {
+                this.update_core(|core| core.select_all(), cx)
+            }))
             .on_action(cx.listener(|this, _: &term_actions::PageUp, _, cx| {
                 this.update_core(|core| core.scroll_page(true), cx)
             }))

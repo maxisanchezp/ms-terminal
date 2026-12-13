@@ -31,7 +31,7 @@ define_actions! {
     git: [Commit, Fetch, Pull, Push, Refresh],
     usage: [Open],
     editor: [Find, Save, Redo, ToggleSoftWrap, SelectNextOccurrence],
-    terminal: [Copy, Paste, Clear, PageUp, PageDown, ScrollTop, ScrollBottom, RenameTab, SearchScrollback],
+    terminal: [Copy, Paste, SelectAll, Clear, PageUp, PageDown, ScrollTop, ScrollBottom, RenameTab, SearchScrollback],
     command_palette: [Toggle],
     file_finder: [Toggle],
     theme: [Select],

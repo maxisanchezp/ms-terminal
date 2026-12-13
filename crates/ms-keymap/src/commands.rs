@@ -52,6 +52,7 @@ impl CommandRegistry {
             ("terminal::SearchScrollback", "Search Terminal Scrollback"),
             ("terminal::Copy", "Copy"),
             ("terminal::Paste", "Paste"),
+            ("terminal::SelectAll", "Select All Terminal Output"),
             ("terminal::PageUp", "Scroll Terminal Up One Page"),
             ("terminal::PageDown", "Scroll Terminal Down One Page"),
             ("terminal::ScrollTop", "Scroll to Top of Terminal"),
