@@ -23,11 +23,31 @@ fn socket_path() -> Result<PathBuf, String> {
     Ok(runtime.join("ms-terminal.sock"))
 }
 
-pub fn dispatch_cli() -> Result<bool, String> {
+pub enum Launch {
+    Primary,
+    NewWindow,
+    Forwarded,
+}
+
+pub fn spawn_window(directory: &std::path::Path) -> std::io::Result<()> {
+    let mut child = std::process::Command::new(std::env::current_exe()?)
+        .arg("--new-window")
+        .current_dir(directory)
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+pub fn dispatch_cli() -> Result<Launch, String> {
     let mut args = std::env::args_os().skip(1);
     let Some(first) = args.next() else {
-        return Ok(false);
+        return Ok(Launch::Primary);
     };
+    if first == "--new-window" && args.next().is_none() {
+        return Ok(Launch::NewWindow);
+    }
     if first != "--open" {
         return Err("Usage: mst <file>".into());
     }
@@ -50,7 +70,7 @@ pub fn dispatch_cli() -> Result<bool, String> {
     stream
         .shutdown(std::net::Shutdown::Write)
         .map_err(|error| error.to_string())?;
-    Ok(true)
+    Ok(Launch::Forwarded)
 }
 
 pub fn start_server() -> Result<Receiver<PathBuf>, String> {

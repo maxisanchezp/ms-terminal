@@ -22,7 +22,7 @@ macro_rules! define_actions {
 define_actions! {
     workspace: [
         SearchAllFiles, FocusSidebar, ToggleAutoSave, ShowPreferences, EditTheme, DuplicateTheme, ToggleExplorer, ToggleGitPanel, OpenKeymap, OpenSettings,
-        NewTerminal, CloseTab, SplitRight, SplitDown, NextTab, PrevTab,
+        NewWindow, NewTerminal, CloseTab, SplitRight, SplitDown, NextTab, PrevTab,
         FocusPaneLeft, FocusPaneRight, FocusPaneUp, FocusPaneDown,
         FontLarger, FontSmaller, FontReset, Quit,
         OpenFolder,

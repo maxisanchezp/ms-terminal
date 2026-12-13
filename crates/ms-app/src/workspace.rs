@@ -1670,6 +1670,16 @@ impl Render for Workspace {
                 }),
             )
             .on_action(cx.listener(|this, _: &act::OpenFolder, w, cx| this.open_folder(w, cx)))
+            .on_action(cx.listener(|this, _: &act::NewWindow, w, cx| {
+                let focused = this.focused(w, cx);
+                let cwd = this.new_terminal_cwd(focused.as_ref(), cx);
+                if let Err(error) = crate::cli::spawn_window(&cwd) {
+                    w.push_notification(
+                        Notification::error(format!("Could not open a new window: {error}")),
+                        cx,
+                    );
+                }
+            }))
             .on_action(cx.listener(|this, _: &act::NewTerminal, w, cx| this.new_terminal(w, cx)))
             .on_action(cx.listener(|this, _: &act::CloseTab, w, cx| this.close_tab(w, cx)))
             .on_action(cx.listener(|this, _: &act::Quit, w, cx| this.quit_requested(w, cx)))

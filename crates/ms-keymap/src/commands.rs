@@ -52,6 +52,7 @@ impl CommandRegistry {
             ("terminal::SearchScrollback", "Search Terminal Scrollback"),
             ("terminal::Copy", "Copy"),
             ("terminal::Paste", "Paste"),
+            ("workspace::NewWindow", "New Window"),
             ("workspace::OpenKeymap", "Open Keymap File"),
             ("workspace::ToggleAutoSave", "Toggle AutoSave"),
             ("workspace::ShowPreferences", "Open Settings"),

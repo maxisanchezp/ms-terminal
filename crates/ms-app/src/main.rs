@@ -34,21 +34,24 @@ struct MainWindow(AnyWindowHandle);
 impl Global for MainWindow {}
 
 fn main() {
-    match cli::dispatch_cli() {
-        Ok(true) => return,
-        Ok(false) => {}
+    let primary = match cli::dispatch_cli() {
+        Ok(cli::Launch::Forwarded) => return,
+        Ok(cli::Launch::Primary) => true,
+        Ok(cli::Launch::NewWindow) => false,
         Err(message) => {
             eprintln!("mst: {message}");
             std::process::exit(2);
         }
-    }
-    let open_requests = match cli::start_server() {
-        Ok(receiver) => Some(receiver),
-        Err(message) => {
-            eprintln!("ms-terminal: file command unavailable: {message}");
-            None
-        }
     };
+    let open_requests = primary
+        .then(|| cli::start_server())
+        .and_then(|result| match result {
+            Ok(receiver) => Some(receiver),
+            Err(message) => {
+                eprintln!("ms-terminal: file command unavailable: {message}");
+                None
+            }
+        });
     let dir = config_dir();
     let (state, mut startup_notes) = AppState::load(dir.as_deref());
     let recovery = state_dir().and_then(|d| {
