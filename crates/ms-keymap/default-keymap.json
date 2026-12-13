@@ -42,7 +42,11 @@
     "bindings": {
       "ctrl-q": null,
       "ctrl-shift-c": "terminal::Copy",
+      "ctrl-insert": "terminal::Copy",
+      "ctrl-shift-x": "terminal::Cut",
+      "shift-insert": "terminal::Paste",
       "ctrl-shift-a": "terminal::SelectAll",
+      "ctrl-shift-k": "terminal::Clear",
       "shift-pageup": "terminal::PageUp",
       "shift-pagedown": "terminal::PageDown",
       "shift-home": "terminal::ScrollTop",
@@ -54,6 +58,7 @@
   {
     "context": "TerminalSearch",
     "bindings": {
+      "ctrl-shift-x": null,
       "ctrl-shift-a": null,
       "shift-pageup": null,
       "shift-pagedown": null,

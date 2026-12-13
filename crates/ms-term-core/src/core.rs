@@ -263,6 +263,14 @@ impl TerminalCore {
         self.term.scroll_display(Scroll::Top);
     }
 
+    pub fn reset(&mut self) {
+        self.flush_sync();
+        self.parser = Processor::new();
+        self.osc7 = Osc7Scanner::new();
+        self.term.reset_state();
+        self.clear_search();
+    }
+
     /// Show the live bottom of the screen (display offset 0).
     pub fn scroll_to_bottom(&mut self) {
         self.term.scroll_display(Scroll::Bottom);
@@ -409,6 +417,21 @@ mod tests {
         assert_eq!(highlighted(1), 0);
         assert_eq!(highlighted(2), 5);
         assert_eq!(highlighted(3), 0);
+    }
+
+    #[test]
+    fn reset_clears_output_and_leaves_alternate_screen() {
+        let mut t = core();
+        t.feed(b"old output\x1b[?1049h\x1b[?2004hnew output");
+        t.select_all();
+        t.reset();
+        assert!(
+            !t.mode()
+                .intersects(TermMode::ALT_SCREEN | TermMode::BRACKETED_PASTE)
+        );
+        assert!(t.selection_text().is_none());
+        assert_eq!(t.snapshot(&dark()).row_text(0).trim(), "");
+        assert_eq!(t.display_offset(), 0);
     }
 
     #[test]

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::name_prompt::{self, NamePrompt, NameTarget};
+use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
@@ -27,7 +28,7 @@ use super::pointer::{
 };
 use super::runs::{SearchColors, readable_on};
 use super::search::{SearchBar, SearchStatus, status_after};
-use crate::actions::terminal as term_actions;
+use crate::actions::{terminal as term_actions, workspace as workspace_actions};
 use crate::app_state::AppState;
 use crate::input_router::TerminalRegistry;
 use crate::metrics::{CellMetrics, cached_mono_family, measure_resolved};
@@ -455,6 +456,17 @@ impl TerminalView {
             handle.with_core(update);
             cx.notify();
         }
+    }
+
+    fn cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.copy(window, cx);
+        self.update_core(|core| core.clear_selection(), cx);
+    }
+
+    fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_search(window, cx);
+        self.clear_preedit(cx);
+        self.update_core(|core| core.reset(), cx);
     }
 
     fn clear_scrollback(&mut self, cx: &mut Context<Self>) {
@@ -885,6 +897,12 @@ impl TerminalView {
 
 /// Open a link with `xdg-open`: web and file URLs only, passed as one argument
 /// (no shell), detached, errors ignored.
+fn menu_action(label: &'static str, icon: Glyph, action: impl Action) -> PopupMenuItem {
+    PopupMenuItem::new(label)
+        .icon(icon)
+        .action(Box::new(action))
+}
+
 fn open_link(url: &str) {
     if !is_openable_url(url) {
         return;
@@ -954,14 +972,16 @@ impl gpui_kit::component::dock::Panel for TerminalView {
             )
             .context_menu(move |menu, _, _| {
                 let view = view.clone();
-                menu.item(PopupMenuItem::new("Rename Terminal Tab").on_click(
-                    move |_, window, cx| {
-                        let view = view.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = view.update(cx, |this, cx| this.rename_tab(window, cx));
-                        });
-                    },
-                ))
+                menu.item(
+                    PopupMenuItem::new("Rename Terminal Tab")
+                        .icon(Glyph::Pencil)
+                        .on_click(move |_, window, cx| {
+                            let view = view.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = view.update(cx, |this, cx| this.rename_tab(window, cx));
+                            });
+                        }),
+                )
             })
     }
 
@@ -1014,9 +1034,13 @@ impl Render for TerminalView {
             .on_action(
                 cx.listener(|this, _: &term_actions::Copy, window, cx| this.copy(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &term_actions::Cut, window, cx| this.cut(window, cx)))
             .on_action(cx.listener(|this, _: &term_actions::SelectAll, _, cx| {
                 this.update_core(|core| core.select_all(), cx)
             }))
+            .on_action(
+                cx.listener(|this, _: &term_actions::Reset, window, cx| this.reset(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &term_actions::PageUp, _, cx| {
                 this.update_core(|core| core.scroll_page(true), cx)
             }))
@@ -1074,16 +1098,131 @@ impl Render for TerminalView {
                 )
             })
             .context_menu({
-                let view = cx.entity();
-                move |menu, _, _| {
-                    let copy_view = view.clone();
-                    let paste_view = view.clone();
-                    menu.item(PopupMenuItem::new("Copy").on_click(move |_, window, cx| {
-                        let _ = copy_view.update(cx, |this, cx| this.copy(window, cx));
-                    }))
-                    .item(PopupMenuItem::new("Paste").on_click(move |_, _, cx| {
-                        let _ = paste_view.update(cx, |this, cx| this.paste(cx));
-                    }))
+                let focus = self.focus.clone();
+                move |menu, window, cx| {
+                    menu.min_w(px(200.))
+                        .action_context(focus.clone())
+                        .item(menu_action("Copy", Glyph::Copy, term_actions::Copy))
+                        .item(menu_action("Cut", Glyph::Scissors, term_actions::Cut))
+                        .item(menu_action(
+                            "Paste",
+                            Glyph::ClipboardPaste,
+                            term_actions::Paste,
+                        ))
+                        .item(menu_action(
+                            "Select All",
+                            Glyph::SquareDashed,
+                            term_actions::SelectAll,
+                        ))
+                        .separator()
+                        .item(menu_action(
+                            "Clear Scrollback",
+                            Glyph::ListMinus,
+                            term_actions::Clear,
+                        ))
+                        .item(menu_action(
+                            "Reset Terminal",
+                            Glyph::RotateCcw,
+                            term_actions::Reset,
+                        ))
+                        .separator()
+                        .submenu_with_icon(
+                            Some(Glyph::Columns2.into()),
+                            "Split",
+                            window,
+                            cx,
+                            |menu, _, _| {
+                                menu.item(menu_action(
+                                    "Split Right",
+                                    Glyph::Columns2,
+                                    workspace_actions::SplitRight,
+                                ))
+                                .item(menu_action(
+                                    "Split Down",
+                                    Glyph::Rows2,
+                                    workspace_actions::SplitDown,
+                                ))
+                                .separator()
+                                .item(menu_action(
+                                    "Focus Left Pane",
+                                    Glyph::ArrowLeft,
+                                    workspace_actions::FocusPaneLeft,
+                                ))
+                                .item(menu_action(
+                                    "Focus Right Pane",
+                                    Glyph::ArrowRight,
+                                    workspace_actions::FocusPaneRight,
+                                ))
+                                .item(menu_action(
+                                    "Focus Upper Pane",
+                                    Glyph::ArrowUp,
+                                    workspace_actions::FocusPaneUp,
+                                ))
+                                .item(menu_action(
+                                    "Focus Lower Pane",
+                                    Glyph::ArrowDown,
+                                    workspace_actions::FocusPaneDown,
+                                ))
+                            },
+                        )
+                        .submenu_with_icon(
+                            Some(Glyph::PanelsTopLeft.into()),
+                            "Tab",
+                            window,
+                            cx,
+                            |menu, _, _| {
+                                menu.item(menu_action(
+                                    "New Terminal Tab",
+                                    Glyph::SquarePlus,
+                                    workspace_actions::NewTerminal,
+                                ))
+                                .item(menu_action(
+                                    "Rename Tab",
+                                    Glyph::Pencil,
+                                    term_actions::RenameTab,
+                                ))
+                                .item(menu_action(
+                                    "Close Tab",
+                                    Glyph::X,
+                                    workspace_actions::CloseTab,
+                                ))
+                                .separator()
+                                .item(menu_action(
+                                    "Next Tab",
+                                    Glyph::ArrowRight,
+                                    workspace_actions::NextTab,
+                                ))
+                                .item(menu_action(
+                                    "Previous Tab",
+                                    Glyph::ArrowLeft,
+                                    workspace_actions::PrevTab,
+                                ))
+                            },
+                        )
+                        .submenu_with_icon(
+                            Some(Glyph::AppWindow.into()),
+                            "Window",
+                            window,
+                            cx,
+                            |menu, _, _| {
+                                menu.item(menu_action(
+                                    "New Window",
+                                    Glyph::AppWindow,
+                                    workspace_actions::NewWindow,
+                                ))
+                                .item(menu_action(
+                                    "Close Window",
+                                    Glyph::X,
+                                    workspace_actions::Quit,
+                                ))
+                            },
+                        )
+                        .separator()
+                        .item(menu_action(
+                            "Settings",
+                            Glyph::Settings2,
+                            workspace_actions::ShowPreferences,
+                        ))
                 }
             })
             .into_any_element()

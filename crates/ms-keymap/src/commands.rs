@@ -52,7 +52,9 @@ impl CommandRegistry {
             ("terminal::SearchScrollback", "Search Terminal Scrollback"),
             ("terminal::Copy", "Copy"),
             ("terminal::Paste", "Paste"),
+            ("terminal::Cut", "Cut Terminal Selection"),
             ("terminal::SelectAll", "Select All Terminal Output"),
+            ("terminal::Reset", "Reset Terminal"),
             ("terminal::PageUp", "Scroll Terminal Up One Page"),
             ("terminal::PageDown", "Scroll Terminal Down One Page"),
             ("terminal::ScrollTop", "Scroll to Top of Terminal"),
@@ -259,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn palette_only_commands_are_registered_but_unbound() {
+    fn theme_selection_is_palette_only_and_clear_has_a_terminal_shortcut() {
         let reg = CommandRegistry::with_builtin_commands();
         assert_eq!(reg.get("theme::Select").unwrap().title, "Select Theme");
         assert_eq!(
@@ -271,9 +273,9 @@ mod tests {
             km.keystrokes_for("theme::Select", &["Workspace"])
                 .is_empty()
         );
-        assert!(
-            km.keystrokes_for("terminal::Clear", &["Workspace", "Terminal"])
-                .is_empty()
+        assert_eq!(
+            km.resolve(&ks("ctrl-shift-k"), &["Workspace", "Terminal"]),
+            Some("terminal::Clear")
         );
     }
 
