@@ -41,7 +41,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           scripts/package-macos 0.1.0 "$RUNNER_TEMP/staging" target/release/ms-terminal
-          lipo -verify_arch "$ARCH" "$RUNNER_TEMP/staging/MS Terminal.app/Contents/MacOS/ms-terminal"
+          lipo "$RUNNER_TEMP/staging/MS Terminal.app/Contents/MacOS/ms-terminal" -verify_arch "$ARCH"
           scripts/smoke-mst "$RUNNER_TEMP/staging/MS Terminal.app/Contents/MacOS"
           mkdir -p dist
           install -m755 packaging/macos/mst "$RUNNER_TEMP/staging/mst"
