@@ -39,10 +39,29 @@ struct Session {
 impl Drop for Session {
     fn drop(&mut self) {
         drop(self.lock.take());
+        // The lock file is the marker `visit_leftovers` needs to see a session
+        // directory, so it may only go away together with the directory.
+        #[cfg(windows)]
+        if !holds_only_the_lock(&self.dir) {
+            return;
+        }
         #[cfg(windows)]
         let _ = std::fs::remove_file(self.dir.join(SESSION_LOCK));
         // Only empty sessions can be removed. Keep every leftover backup.
         let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+/// Whether the session directory holds nothing but its (unlocked) lock file.
+/// Anything else is a backup that the next start must still find, which only
+/// works while the lock file stays behind to mark the directory as a session.
+#[cfg(windows)]
+fn holds_only_the_lock(dir: &Path) -> bool {
+    match std::fs::read_dir(dir) {
+        Ok(rd) => rd
+            .flatten()
+            .all(|e| e.file_name().as_encoded_bytes() == SESSION_LOCK.as_bytes()),
+        Err(_) => false,
     }
 }
 
@@ -652,7 +671,11 @@ mod tests {
         let aside: Vec<_> = std::fs::read_dir(s.dir())
             .unwrap()
             .map(|e| e.unwrap().path())
-            .filter(|p| p.to_string_lossy().contains('~'))
+            // Only the file name: the temp dir itself may contain `~` (8.3 names).
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().contains('~'))
+            })
             .collect();
         assert_eq!(aside.len(), 1);
         assert_eq!(std::fs::read_to_string(&aside[0]).unwrap(), "old");
