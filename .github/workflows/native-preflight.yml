@@ -7,6 +7,7 @@ on:
     paths:
       - .github/workflows/native-preflight.yml
       - packaging/macos/**
+      - packaging/windows/**
       - scripts/package-macos
       - scripts/smoke-mst
       - crates/**
@@ -80,6 +81,60 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Compress-Archive -Force -DestinationPath dist/ms-terminal-windows-x86_64-preview.zip -Path target/release/ms-terminal.exe, target/release/mst.exe
+      - name: Build Windows installer
+        if: github.ref_name == 'release/windows-pty'
+        shell: pwsh
+        run: |
+          choco install nsis --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "NSIS installation failed ($LASTEXITCODE)" }
+          $makensis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          $redist = Join-Path $env:RUNNER_TEMP 'vc_redist.x64.exe'
+          Invoke-WebRequest https://aka.ms/vc14/vc_redist.x64.exe -OutFile $redist
+          $signature = Get-AuthenticodeSignature $redist
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|, )CN=Microsoft Corporation(,|$)') {
+            throw 'The Visual C++ Redistributable must have a valid Microsoft signature'
+          }
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed ($LASTEXITCODE)" }
+          $version = ($metadata.packages | Where-Object name -eq 'ms-app').version -replace '[-+].*$'
+          $bin = Join-Path $PWD 'target\release'
+          $setup = Join-Path $PWD 'dist\ms-terminal-windows-x86_64-setup.exe'
+          & $makensis /WX "/DPRODUCT_VERSION=$version" "/DBIN_DIR=$bin" "/DVC_REDIST=$redist" "/DOUTPUT_FILE=$setup" packaging/windows/ms-terminal.nsi
+          if ($LASTEXITCODE -ne 0) { throw "Installer build failed ($LASTEXITCODE)" }
+      - name: Test Windows installer
+        if: github.ref_name == 'release/windows-pty'
+        shell: pwsh
+        run: |
+          $setup = Join-Path $PWD 'dist\ms-terminal-windows-x86_64-setup.exe'
+          $install = Start-Process $setup -ArgumentList '/S' -PassThru -Wait
+          if ($install.ExitCode -ne 0) { throw "Silent install failed ($($install.ExitCode))" }
+
+          $app = Join-Path $env:ProgramFiles 'MS Terminal'
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MS Terminal'
+          $shortcut = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\MS Terminal.lnk'
+          if ((Get-ItemPropertyValue $key InstallLocation) -ne $app -or -not (Test-Path $shortcut)) {
+            throw 'MS Terminal installation is missing its registration or Start menu shortcut'
+          }
+          $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+          if ($link.TargetPath -ne "$app\ms-terminal.exe" -or
+              [Environment]::ExpandEnvironmentVariables($link.WorkingDirectory) -ne $env:USERPROFILE) {
+            throw 'The Start menu shortcut must open MS Terminal in the user profile'
+          }
+          foreach ($exe in 'ms-terminal.exe', 'mst.exe') {
+            if ((Get-FileHash "$app\$exe").Hash -ne (Get-FileHash "target\release\$exe").Hash) {
+              throw "Installed $exe differs from the release build"
+            }
+          }
+          $stderr = Join-Path $env:RUNNER_TEMP 'mst-usage.txt'
+          $mst = Start-Process "$app\mst.exe" -RedirectStandardError $stderr -PassThru -Wait
+          if ($mst.ExitCode -ne 2 -or (Get-Content $stderr -Raw) -notmatch 'Usage: mst <file>') {
+            throw 'Installed mst.exe failed its command-line smoke test'
+          }
+
+          Start-Process "$app\uninstall.exe" -ArgumentList '/S' -Wait
+          foreach ($path in $app, $key, $shortcut) {
+            if (Test-Path $path) { throw "Uninstall left $path behind" }
+          }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: github.ref_name == 'release/windows-pty'
         with:

@@ -1,0 +1,28 @@
+pkgbase = ms-terminal-bin
+	pkgdesc = A graphical terminal emulator and code editor
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/maxisanchezp/ms-terminal
+	arch = x86_64
+	license = MIT
+	depends = bash
+	depends = fontconfig
+	depends = glibc
+	depends = hicolor-icon-theme
+	depends = libgcc
+	depends = libxcb
+	depends = libxkbcommon
+	depends = libxkbcommon-x11
+	depends = vulkan-driver
+	depends = wayland
+	optdepends = git: Git integration
+	provides = ms-terminal=0.1.0
+	conflicts = ms-terminal
+	options = !strip
+	options = !debug
+	source = ms-terminal-0.1.0-linux-x86_64.tar.gz::https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.0/ms-terminal-linux-x86_64.tar.gz
+	source = ms-terminal-0.1.0-LICENSE::https://raw.githubusercontent.com/maxisanchezp/ms-terminal/v0.1.0/LICENSE
+	sha256sums = 80a21e238af7a18d68fe1ac45f7565aa23cda5148f130a352d891827bbf3f4b4
+	sha256sums = 0633f7e9549975acbd9ce66100dbe8ce7d24140abe1ce6d009058a332c962216
+
+pkgname = ms-terminal-bin

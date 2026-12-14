@@ -1,0 +1,107 @@
+Unicode true
+
+!include "LogicLib.nsh"
+!include "MUI2.nsh"
+!include "x64.nsh"
+
+!define PRODUCT "MS Terminal"
+!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MS Terminal"
+
+Name "${PRODUCT}"
+OutFile "${OUTPUT_FILE}"
+InstallDir "$PROGRAMFILES64\${PRODUCT}"
+RequestExecutionLevel admin
+SetCompressor /SOLID lzma
+AllowSkipFiles off
+
+VIProductVersion "${PRODUCT_VERSION}.0"
+VIAddVersionKey "ProductName" "${PRODUCT}"
+VIAddVersionKey "ProductVersion" "${PRODUCT_VERSION}"
+VIAddVersionKey "FileVersion" "${PRODUCT_VERSION}"
+VIAddVersionKey "FileDescription" "MS Terminal x64 Setup"
+VIAddVersionKey "LegalCopyright" "MS Terminal contributors"
+
+!define MUI_ABORTWARNING
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "English"
+
+Function .onInit
+  ${IfNot} ${RunningX64}
+    MessageBox MB_OK|MB_ICONSTOP "This installer requires Windows with x64 support." /SD IDOK
+    Abort
+  ${EndIf}
+  SetShellVarContext all
+  SetRegView 64
+  ReadRegStr $0 HKLM "${UNINSTALL_KEY}" "InstallLocation"
+  ${If} $0 != ""
+    StrCpy $INSTDIR $0
+  ${EndIf}
+FunctionEnd
+
+Section "MS Terminal"
+  DetailPrint "Installing Microsoft Visual C++ Runtime (x64)"
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  File /oname=vc_redist.x64.exe "${VC_REDIST}"
+  ClearErrors
+  ExecWait '"$PLUGINSDIR\vc_redist.x64.exe" /install /quiet /norestart' $0
+  ${If} ${Errors}
+    Abort "Could not start the Microsoft Visual C++ Redistributable."
+  ${EndIf}
+  ${Switch} $0
+    ${Case} 3010
+      SetRebootFlag true
+      ${Break}
+    ${Case} 0
+    ${Case} 1638
+    ${Case} -2147023258 ; HRESULT for 1638 (a newer runtime is installed)
+      ${Break}
+    ${Default}
+      Abort "Microsoft Visual C++ Redistributable setup failed (exit code $0)."
+  ${EndSwitch}
+
+  SetOutPath "$INSTDIR"
+  File /oname=ms-terminal.exe "${BIN_DIR}/ms-terminal.exe"
+  File /oname=mst.exe "${BIN_DIR}/mst.exe"
+  File /oname=LICENSE "../../LICENSE"
+  ClearErrors
+  WriteUninstaller "$INSTDIR\uninstall.exe"
+  ; Keep the variable in the shared shortcut so it resolves for the user launching it.
+  StrCpy $OUTDIR "%USERPROFILE%"
+  CreateShortCut "$SMPROGRAMS\${PRODUCT}.lnk" "$INSTDIR\ms-terminal.exe"
+  ${If} ${Errors}
+    Abort "Could not create the uninstaller or Start menu shortcut."
+  ${EndIf}
+
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "${PRODUCT}"
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayVersion" "${PRODUCT_VERSION}"
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayIcon" '"$INSTDIR\ms-terminal.exe",0'
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
+  WriteRegDWORD HKLM "${UNINSTALL_KEY}" "NoModify" 1
+  WriteRegDWORD HKLM "${UNINSTALL_KEY}" "NoRepair" 1
+  ${If} ${Errors}
+    Abort "Could not register MS Terminal in Windows Settings."
+  ${EndIf}
+SectionEnd
+
+Section "Uninstall"
+  SetShellVarContext all
+  SetRegView 64
+  ClearErrors
+  Delete "$INSTDIR\ms-terminal.exe"
+  Delete "$INSTDIR\mst.exe"
+  ${If} ${Errors}
+    Abort "Close MS Terminal and mst, then run the uninstaller again."
+  ${EndIf}
+  Delete "$INSTDIR\LICENSE"
+  Delete "$SMPROGRAMS\${PRODUCT}.lnk"
+  Delete "$INSTDIR\uninstall.exe"
+  RMDir "$INSTDIR"
+  DeleteRegKey HKLM "${UNINSTALL_KEY}"
+SectionEnd

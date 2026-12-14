@@ -9,6 +9,58 @@ MS Terminal is an open-source desktop workspace that combines a terminal emulato
 
 The project is under active development. Features and platform support may change as the application matures.
 
+## Download and install
+
+Linux and macOS packages are available in the [v0.1.0 prerelease](https://github.com/maxisanchezp/ms-terminal/releases/tag/v0.1.0), alongside [SHA256SUMS](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.0/SHA256SUMS). Windows x64 is available as a preview through GitHub Actions.
+
+### Linux x86_64
+
+On Debian, Ubuntu, and their derivatives, download the [`.deb` package](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.0/ms-terminal-linux-amd64.deb). Run `apt` from the directory where you saved it.
+
+```sh
+sudo apt install ./ms-terminal-linux-amd64.deb
+```
+
+On other distributions, download the [Linux tarball](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.0/ms-terminal-linux-x86_64.tar.gz). Use these commands from a graphical desktop session to extract and run it.
+
+```sh
+mkdir -p ms-terminal
+tar -xzf ms-terminal-linux-x86_64.tar.gz -C ms-terminal
+./ms-terminal/usr/bin/ms-terminal
+```
+
+The `.deb` installs the desktop launcher and `mst`. If you use the tarball, add its `usr/bin` directory to your `PATH` to use `mst`.
+
+#### Arch Linux and Omarchy
+
+The [`ms-terminal-bin` recipe](packaging/aur/ms-terminal-bin/PKGBUILD) packages the published Linux binary with its desktop launcher, icons, and `mst`. While AUR publication is pending, you can build and install the package from this repository with `makepkg`.
+
+```sh
+sudo pacman -S --needed base-devel git
+git clone https://github.com/maxisanchezp/ms-terminal.git
+cd ms-terminal/packaging/aur/ms-terminal-bin
+makepkg -si
+```
+
+### macOS
+
+1. Download the ZIP for [Apple Silicon](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.0/ms-terminal-macos-arm64.zip) or [Intel](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.0/ms-terminal-macos-x86_64.zip). **About This Mac** shows which chip or processor you have.
+2. Unzip it, move `MS Terminal.app` to **Applications**, and open it from Finder.
+3. The prerelease uses an ad hoc signature. If Gatekeeper blocks the first launch, verify the ZIP against `SHA256SUMS`, then use **System Settings → Privacy & Security → Open Anyway**. [Apple's first-launch instructions](https://support.apple.com/en-us/102445)
+
+The ZIP also includes a standalone `mst` launcher. Place it in a directory on your shell's `PATH` to use it with the app in Applications.
+
+### Windows x64 preview
+
+Sign in to GitHub, open the [Windows preflight runs](https://github.com/maxisanchezp/ms-terminal/actions/workflows/native-preflight.yml?query=branch%3Arelease%2Fwindows-pty), and select a successful run. Download and extract the `windows-x86_64-preview` artifact.
+
+- **Portable ZIP.** Extract `ms-terminal-windows-x86_64-preview.zip`, keep `ms-terminal.exe` and `mst.exe` together, and open `ms-terminal.exe`. If Windows reports a missing `VCRUNTIME140.dll`, install the [Microsoft Visual C++ Redistributable for x64](https://aka.ms/vc14/vc_redist.x64.exe).
+- **Installer.** If your run includes `ms-terminal-windows-x86_64-setup.exe`, run it and approve the administrator prompt. Setup adds MS Terminal to the Start menu, includes the Microsoft Visual C++ runtime, and registers the app for removal in Windows Settings.
+
+## Open a file from the terminal
+
+With MS Terminal running, use `mst path/to/file` to open a file in the editor. Relative paths resolve from the shell's current directory. With several windows open, `mst` sends the file to the primary instance. On Windows, shells opened inside MS Terminal can use `mst` directly.
+
 ## Features
 
 - Multiple terminal and editor tabs, with split panes.
@@ -32,10 +84,10 @@ cd ms-terminal
 cargo build --release --locked -p ms-app
 ```
 
-The executable is created at `target/release/ms-terminal`. Run it from a graphical desktop session:
+Use `cargo run` from a graphical desktop session to launch the app.
 
 ```sh
-cargo run --release --locked -p ms-app
+cargo run --release --locked -p ms-app --bin ms-terminal
 ```
 
 MS Terminal uses GPUI for its desktop window and rendering. A working system graphics stack and the platform libraries required by GPUI must be available. Linux builds include X11 and Wayland support through the selected dependencies.
@@ -46,36 +98,7 @@ To install the built application and its desktop launcher on Linux, run:
 ./scripts/install-launcher
 ```
 
-The installer also adds the `mst` command to `~/.local/bin`. With MS Terminal
-already open, run `mst path/to/file` in one of its terminal tabs to open that
-file in the editor. Relative paths are resolved from the terminal's current
-directory. This command currently targets the running Linux instance.
-
-## Linux downloads
-
-Linux release builds target x86_64. Download the `.deb` for Debian or Ubuntu
-and install it with:
-
-```sh
-sudo apt install ./ms-terminal-linux-amd64.deb
-```
-
-The `.tar.gz` contains the same `/usr` directory layout for manual installation:
-
-```sh
-sudo tar -xzf ms-terminal-linux-x86_64.tar.gz -C /
-```
-
-Both packages include the `ms-terminal` desktop launcher and the `mst`
-terminal command. The Arch package recipe also installs `mst`. With multiple
-windows open, the command opens the file in the primary instance and waits
-for that instance to acknowledge the request. If the app is closed, the file
-is unavailable, or the request queue is full, the command reports an error.
-
-Release checksums are published in `SHA256SUMS` alongside the downloads.
-The Linux packages workflow can be run manually to generate and verify
-downloadable Actions artifacts. Tagged builds publish only after formatting,
-lint, tests, and the packaged `mst` smoke test pass.
+The script installs `ms-terminal` and `mst` in `~/.local/bin`.
 
 ## Configuration
 
