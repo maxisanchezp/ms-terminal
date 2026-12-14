@@ -9,6 +9,14 @@ pub struct Row {
     pub tokens: Tokens,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelRow {
+    pub name: String,
+    pub today: Tokens,
+    pub last_7_days: Tokens,
+    pub tokens: Tokens,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DayPoint {
     pub date: NaiveDate,
@@ -19,10 +27,41 @@ pub struct DayPoint {
 pub struct Summary {
     pub today: Tokens,
     pub last_7_days: Tokens,
+    pub previous_7_days: Tokens,
     pub last_30_days: Tokens,
-    pub by_model: Vec<Row>,
+    pub by_model: Vec<ModelRow>,
     pub by_project: Vec<Row>,
     pub daily: Vec<DayPoint>,
+}
+
+pub struct Activity<'a> {
+    pub active_days: usize,
+    pub average_fresh_tokens: u64,
+    pub peak: Option<&'a DayPoint>,
+}
+
+impl Summary {
+    pub fn activity(&self) -> Activity<'_> {
+        let active_days = self
+            .daily
+            .iter()
+            .filter(|day| !day.tokens.is_zero())
+            .count();
+        let peak = self
+            .daily
+            .iter()
+            .filter(|day| day.tokens.fresh() > 0)
+            .max_by_key(|day| day.tokens.fresh());
+        Activity {
+            active_days,
+            average_fresh_tokens: self
+                .last_30_days
+                .fresh()
+                .checked_div(active_days as u64)
+                .unwrap_or(0),
+            peak,
+        }
+    }
 }
 
 const DAYS: usize = 30;
@@ -60,7 +99,7 @@ pub fn summarize<Tz: TimeZone>(records: &[UsageRecord], now_ms: i64, tz: &Tz) ->
         })
         .collect();
     let mut summary = Summary::default();
-    let mut by_model: HashMap<String, Tokens> = HashMap::new();
+    let mut by_model: HashMap<&str, ModelRow> = HashMap::new();
     let mut by_project: HashMap<String, Tokens> = HashMap::new();
 
     for r in records {
@@ -77,19 +116,41 @@ pub fn summarize<Tz: TimeZone>(records: &[UsageRecord], now_ms: i64, tz: &Tz) ->
         }
         if back < 7 {
             summary.last_7_days.add(&r.tokens);
+        } else if back < 14 {
+            summary.previous_7_days.add(&r.tokens);
         }
         summary.last_30_days.add(&r.tokens);
         if let Some(point) = daily.get_mut(DAYS - 1 - back as usize) {
             point.tokens.add(&r.tokens);
         }
-        by_model.entry(r.model.clone()).or_default().add(&r.tokens);
+        let model = by_model.entry(&r.model).or_default();
+        model.tokens.add(&r.tokens);
+        if back == 0 {
+            model.today.add(&r.tokens);
+        }
+        if back < 7 {
+            model.last_7_days.add(&r.tokens);
+        }
         let project = r
             .project
             .clone()
             .unwrap_or_else(|| UNKNOWN_PROJECT.to_string());
         by_project.entry(project).or_default().add(&r.tokens);
     }
-    summary.by_model = into_rows(by_model);
+    summary.by_model = by_model
+        .into_iter()
+        .filter(|(_, model)| !model.tokens.is_zero())
+        .map(|(name, mut model)| {
+            model.name = name.to_owned();
+            model
+        })
+        .collect();
+    summary.by_model.sort_by(|a, b| {
+        b.tokens
+            .fresh()
+            .cmp(&a.tokens.fresh())
+            .then_with(|| a.name.cmp(&b.name))
+    });
     summary.by_project = into_rows(by_project);
     summary.daily = daily;
     summary
@@ -147,12 +208,15 @@ mod tests {
         let records = [
             rec(days_back(6), "m", None, 1),
             rec(days_back(7), "m", None, 10),
+            rec(days_back(13), "m", None, 20),
+            rec(days_back(14), "m", None, 40),
             rec(days_back(29), "m", None, 100),
             rec(days_back(30), "m", None, 1000),
         ];
         let s = summarize(&records, now(), &tz());
         assert_eq!(s.last_7_days.input, 1);
-        assert_eq!(s.last_30_days.input, 111);
+        assert_eq!(s.previous_7_days.input, 30);
+        assert_eq!(s.last_30_days.input, 171);
     }
 
     #[test]
@@ -174,6 +238,32 @@ mod tests {
     }
 
     #[test]
+    fn activity_counts_usage_days_and_breaks_peak_ties_by_recency() {
+        let mut cached = rec(days_back(3), "m", None, 0);
+        cached.tokens.cache_read = 20;
+        let s = summarize(
+            &[
+                rec(days_back(2), "m", None, 12),
+                rec(days_back(1), "m", None, 12),
+                rec(days_back(30), "m", None, 1000),
+                cached,
+            ],
+            now(),
+            &tz(),
+        );
+        let activity = s.activity();
+        assert_eq!(activity.active_days, 3);
+        assert_eq!(activity.average_fresh_tokens, 8);
+        assert_eq!(
+            activity.peak.unwrap().date,
+            local_date(days_back(1), &tz()).unwrap()
+        );
+        let empty = Summary::default();
+        assert_eq!(empty.activity().average_fresh_tokens, 0);
+        assert!(empty.activity().peak.is_none());
+    }
+
+    #[test]
     fn rows_sorted_by_fresh_then_name_and_unknown_project() {
         let records = [
             rec(now(), "b", Some("/p/x"), 5),
@@ -187,6 +277,28 @@ mod tests {
         let projects: Vec<_> = s.by_project.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(projects, ["/p/x", "(unknown)"]);
         assert_eq!(s.by_project[0].tokens.input, 10);
+    }
+
+    #[test]
+    fn model_windows_count_only_the_matching_model_and_dates() {
+        let s = summarize(
+            &[
+                rec(now(), "a", None, 10),
+                rec(days_back(6), "a", None, 20),
+                rec(days_back(7), "a", None, 40),
+                rec(days_back(30), "a", None, 1000),
+                rec(now(), "b", None, 5),
+            ],
+            now(),
+            &tz(),
+        );
+        let a = &s.by_model[0];
+        assert_eq!(a.name, "a");
+        assert_eq!(
+            [a.today.input, a.last_7_days.input, a.tokens.input],
+            [10, 30, 70]
+        );
+        assert_eq!(s.by_model[1].today.input, 5);
     }
 
     #[test]

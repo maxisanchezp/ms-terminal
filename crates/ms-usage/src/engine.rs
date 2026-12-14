@@ -105,10 +105,21 @@ impl UsageEngine {
         tz: &Tz,
         opts: RefreshOptions,
     ) -> Vec<ToolReport> {
+        self.refresh_tools(now_ms, tz, opts, &Tool::ALL)
+    }
+
+    pub fn refresh_tools<Tz: TimeZone>(
+        &mut self,
+        now_ms: i64,
+        tz: &Tz,
+        opts: RefreshOptions,
+        tools: &[Tool],
+    ) -> Vec<ToolReport> {
         self.apply_claude_opt_in(opts);
         let mut reports: Vec<ToolReport> = self
             .providers
             .iter_mut()
+            .filter(|p| tools.contains(&p.tool()))
             .map(|p| {
                 let tool = p.tool();
                 let availability = p.refresh();
