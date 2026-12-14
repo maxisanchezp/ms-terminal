@@ -5,36 +5,25 @@
   <img alt="MS Terminal" width="285" src="assets/branding/ms-terminal-wordmark-light.svg">
 </picture>
 
-MS Terminal is an open-source desktop workspace that combines a terminal emulator with a lightweight code editor. It is built in Rust and is intended for people who want a focused place to work with shell sessions, project files, and Git changes.
-
-The project is under active development. Features and platform support may change as the application matures.
+MS Terminal is an open-source terminal emulator and lightweight code editor built in Rust. It brings shell sessions, project files, and Git changes into one workspace.
 
 ## Download and install
 
-Linux and macOS packages are available in the [v0.1.0 prerelease](https://github.com/maxisanchezp/ms-terminal/releases/tag/v0.1.0), alongside [SHA256SUMS](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.0/SHA256SUMS). Windows x64 is available as a preview through GitHub Actions.
+Download Linux and macOS packages from [GitHub Releases](https://github.com/maxisanchezp/ms-terminal/releases). Each release includes a `SHA256SUMS` file.
 
 ### Linux
 
-#### Debian, Ubuntu,etc.
-Download the [`.deb` package](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.0/ms-terminal-linux-amd64.deb). Run `apt` from the directory where you saved it.
+#### Debian and Ubuntu
+
+Download the `.deb` and install it from your downloads folder.
 
 ```sh
 sudo apt install ./ms-terminal-linux-amd64.deb
 ```
 
-On other distributions, download the [Linux tarball](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.0/ms-terminal-linux-x86_64.tar.gz). Use these commands from a graphical desktop session to extract and run it.
+#### Arch
 
-```sh
-mkdir -p ms-terminal
-tar -xzf ms-terminal-linux-x86_64.tar.gz -C ms-terminal
-./ms-terminal/usr/bin/ms-terminal
-```
-
-The `.deb` installs the desktop launcher and `mst`. If you use the tarball, add its `usr/bin` directory to your `PATH` to use `mst`.
-
-#### Arch Linux
-
-The [`ms-terminal-bin` recipe](packaging/aur/ms-terminal-bin/PKGBUILD) packages the published Linux binary with its desktop launcher, icons, and `mst`. While AUR publication is pending, you can build and install the package from this repository with `makepkg`.
+The AUR has temporarily paused new account registration, so publication is pending. Install from the [package recipe](packaging/aur/ms-terminal-bin/PKGBUILD) in this repository.
 
 ```sh
 sudo pacman -S --needed base-devel git
@@ -43,24 +32,26 @@ cd ms-terminal/packaging/aur/ms-terminal-bin
 makepkg -si
 ```
 
+#### Other distributions
+
+Download the Linux `.tar.gz`, extract it, and run `usr/bin/ms-terminal` from the extracted folder.
+
 ### macOS
 
-1. Download the ZIP for [Apple Silicon](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.0/ms-terminal-macos-arm64.zip) or [Intel](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.0/ms-terminal-macos-x86_64.zip). **About This Mac** shows which chip or processor you have.
+1. Download the ZIP for your Mac. Choose `arm64` for Apple Silicon or `x86_64` for Intel.
 2. Unzip it, move `MS Terminal.app` to **Applications**, and open it from Finder.
-3. The prerelease uses an ad hoc signature. If Gatekeeper blocks the first launch, verify the ZIP against `SHA256SUMS`, then use **System Settings → Privacy & Security → Open Anyway**. [Apple's first-launch instructions](https://support.apple.com/en-us/102445)
+3. If Gatekeeper blocks the first launch, verify the download and follow [Apple's first-launch instructions](https://support.apple.com/en-us/102445).
 
-The ZIP also includes a standalone `mst` launcher. Place it in a directory on your shell's `PATH` to use it with the app in Applications.
+### Windows preview
 
-### Windows x64 preview
+Sign in to GitHub and download the `windows-x86_64-preview` artifact from a successful [Windows build](https://github.com/maxisanchezp/ms-terminal/actions/workflows/native-preflight.yml?query=branch%3Arelease%2Fwindows-pty).
 
-Sign in to GitHub, open the [Windows preflight runs](https://github.com/maxisanchezp/ms-terminal/actions/workflows/native-preflight.yml?query=branch%3Arelease%2Fwindows-pty), and select a successful run. Download and extract the `windows-x86_64-preview` artifact.
-
-- **Portable ZIP.** Extract `ms-terminal-windows-x86_64-preview.zip`, keep `ms-terminal.exe` and `mst.exe` together, and open `ms-terminal.exe`. If Windows reports a missing `VCRUNTIME140.dll`, install the [Microsoft Visual C++ Redistributable for x64](https://aka.ms/vc14/vc_redist.x64.exe).
-- **Installer.** If your run includes `ms-terminal-windows-x86_64-setup.exe`, run it and approve the administrator prompt. Setup adds MS Terminal to the Start menu, includes the Microsoft Visual C++ runtime, and registers the app for removal in Windows Settings.
+- **Portable ZIP.** Extract it and run `ms-terminal.exe`. If Windows reports a missing runtime, install the [Visual C++ Redistributable](https://aka.ms/vc14/vc_redist.x64.exe).
+- **Installer.** If included in the artifact, run the setup executable.
 
 ## Open a file from the terminal
 
-With MS Terminal running, use `mst path/to/file` to open a file in the editor. Relative paths resolve from the shell's current directory. With several windows open, `mst` sends the file to the primary instance. On Windows, shells opened inside MS Terminal can use `mst` directly.
+With MS Terminal running, use `mst path/to/file` to open a file in the editor. If you downloaded an archive, add the folder containing `mst` to your `PATH`.
 
 ## Features
 
@@ -73,41 +64,21 @@ With MS Terminal running, use `mst path/to/file` to open a file in the editor. R
 - Command palette, file finder, and configurable keyboard shortcuts.
 - Recovery backups for unsaved editor buffers.
 
-The editor currently reports syntax diagnostics generated by Tree-sitter. It does not yet integrate with language servers such as Pyright, rust-analyzer, or gopls, so it does not provide their project-wide type checking or language features.
-
 ## Building from source
 
-The workspace uses Rust 1.98, as specified in `rust-toolchain.toml`.
+The repository pins its Rust toolchain in `rust-toolchain.toml`.
 
 ```sh
 git clone https://github.com/maxisanchezp/ms-terminal.git
 cd ms-terminal
-cargo build --release --locked -p ms-app
-```
-
-Use `cargo run` from a graphical desktop session to launch the app.
-
-```sh
 cargo run --release --locked -p ms-app --bin ms-terminal
 ```
 
-MS Terminal uses GPUI for its desktop window and rendering. A working system graphics stack and the platform libraries required by GPUI must be available. Linux builds include X11 and Wayland support through the selected dependencies.
-
-To install the built application and its desktop launcher on Linux, run:
-
-```sh
-./scripts/install-launcher
-```
-
-The script installs `ms-terminal` and `mst` in `~/.local/bin`.
+On Linux, `./scripts/install-launcher` builds and installs the app, desktop launcher, and `mst`.
 
 ## Configuration
 
-Application settings and user themes are stored in the platform's standard configuration directory. User themes can be added to the `themes` subdirectory. The command palette and Settings window expose additional customization options.
-
-Terminal programs can write to the desktop clipboard through OSC 52 only when
-**Allow programs to write to the clipboard (OSC 52)** is enabled in Terminal
-settings. Clipboard reads through OSC 52 are disabled.
+Use **Settings** or the command palette to customize the app. Add user themes in the `themes` subdirectory of the configuration folder.
 
 ## License
 
