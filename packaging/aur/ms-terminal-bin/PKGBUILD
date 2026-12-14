@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: 0BSD
 pkgname=ms-terminal-bin
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='A graphical terminal emulator and code editor'
 arch=('x86_64')
 url='https://github.com/maxisanchezp/ms-terminal'
@@ -21,5 +21,7 @@ sha256sums=('80a21e238af7a18d68fe1ac45f7565aa23cda5148f130a352d891827bbf3f4b4'
 package() {
   install -dm755 "$pkgdir/usr"
   cp -a "$srcdir/usr/." "$pkgdir/usr/"
+  sed -i 's|^Icon=ms-terminal$|Icon=/usr/share/icons/hicolor/128x128/apps/ms-terminal.png|' \
+    "$pkgdir/usr/share/applications/ms-terminal.desktop"
   install -Dm644 "$srcdir/ms-terminal-$pkgver-LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

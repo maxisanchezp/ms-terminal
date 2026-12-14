@@ -49,6 +49,16 @@ Sign in to GitHub and [download the Windows x64 preview](https://github.com/maxi
 - **Installer.** Run `ms-terminal-windows-x86_64-setup.exe`.
 - **Portable ZIP.** Extract it and run `ms-terminal.exe`. If Windows reports a missing runtime, install the [Visual C++ Redistributable](https://aka.ms/vc14/vc_redist.x64.exe).
 
+## Update MS Terminal
+
+Updates are manual. Close MS Terminal and use the same installation method as before.
+
+- **Debian and Ubuntu.** Download the new `.deb` from [GitHub Releases](https://github.com/maxisanchezp/ms-terminal/releases) and run `sudo apt install ./ms-terminal-linux-amd64.deb`.
+- **Arch.** In the existing repository checkout, run `git pull --ff-only`, then run `makepkg -si` from `packaging/aur/ms-terminal-bin`.
+- **macOS.** Download the new ZIP and replace `MS Terminal.app` in **Applications**.
+- **Windows.** Download a newer preview and run the installer again. If you use the portable ZIP, extract the new build into a fresh folder.
+- **Linux tarball.** Download the new archive and extract it into a fresh folder.
+
 ## Open a file from the terminal
 
 With MS Terminal running, use `mst path/to/file` to open a file in the editor. If you downloaded an archive, add the folder containing `mst` to your `PATH`.
