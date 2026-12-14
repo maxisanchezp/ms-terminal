@@ -85,19 +85,44 @@ fn windows_default_shell() -> (String, Vec<String>) {
     )
 }
 
+/// `PATH` with `dir` in front, or `None` if it cannot be represented.
+#[cfg(any(windows, test))]
+fn path_with_first(dir: &std::path::Path, existing: Option<&std::ffi::OsStr>) -> Option<String> {
+    let rest = existing.map(std::env::split_paths).into_iter().flatten();
+    let joined = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(rest)).ok()?;
+    joined.into_string().ok()
+}
+
+/// The directory holding `mst.exe` next to this executable, if it is there.
+/// Windows packages are not installed on a system path, so shells started
+/// here get it in front of their `PATH` and `mst` works without setup.
+#[cfg(windows)]
+fn windows_mst_dir() -> Option<PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    dir.join("mst.exe").is_file().then_some(dir)
+}
+
 fn tty_options(opts: &SpawnOptions) -> Options {
     let shell = opts.shell.clone();
     #[cfg(windows)]
     let shell = shell.or_else(|| Some(windows_default_shell()));
+    #[allow(unused_mut)]
+    let mut env = HashMap::from([
+        ("TERM".into(), "xterm-256color".into()),
+        ("COLORTERM".into(), "truecolor".into()),
+        ("TERM_PROGRAM".into(), "ms-terminal".into()),
+    ]);
+    #[cfg(windows)]
+    if let Some(path) =
+        windows_mst_dir().and_then(|dir| path_with_first(&dir, std::env::var_os("PATH").as_deref()))
+    {
+        env.insert("PATH".into(), path);
+    }
     Options {
         shell: shell.map(|(program, args)| Shell::new(program, args)),
         working_directory: opts.cwd.clone(),
         drain_on_exit: false,
-        env: HashMap::from([
-            ("TERM".into(), "xterm-256color".into()),
-            ("COLORTERM".into(), "truecolor".into()),
-            ("TERM_PROGRAM".into(), "ms-terminal".into()),
-        ]),
+        env,
         #[cfg(windows)]
         escape_args: true,
     }
@@ -468,6 +493,26 @@ fn observe_exit_code(pid: libc::pid_t) -> Option<i32> {
         if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
             return None;
         }
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn the_directory_goes_first_and_the_rest_is_kept() {
+        let existing = std::env::join_paths([Path::new("/a"), Path::new("/b")]).unwrap();
+        let joined = path_with_first(Path::new("/app"), Some(&existing)).unwrap();
+        let parts: Vec<_> = std::env::split_paths(&joined).collect();
+        assert_eq!(parts, [Path::new("/app"), Path::new("/a"), Path::new("/b")]);
+    }
+
+    #[test]
+    fn an_unset_path_holds_only_the_directory() {
+        let joined = path_with_first(Path::new("/app"), None).unwrap();
+        assert_eq!(joined, "/app");
     }
 }
 
