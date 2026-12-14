@@ -65,13 +65,14 @@ fn window_size(size: GridSize) -> WindowSize {
 /// the shell report its directory. PowerShell's `cd` changes only its own
 /// location, never the process cwd, and it emits no OSC 7, so the file explorer
 /// could not follow it. The snippet wraps the current `prompt` function (so
-/// custom prompts such as oh-my-posh keep working) and, before every prompt,
+/// custom prompts such as oh-my-posh keep working). It runs the original prompt
+/// first, so that prompt still sees the last command's `$?`, then
 /// writes `ESC ] 7 ; file://<COMPUTERNAME>/<C%3A/percent/encoded/path> BEL` when
 /// the current location is on the `FileSystem` provider. Windows PowerShell 5.1
 /// compatible (no `` `e ``) and free of double quotes so `escape_args` leaves
 /// it intact; `[Console]::Write` keeps it out of the pipeline output.
 #[cfg(any(windows, test))]
-const POWERSHELL_OSC7_SCRIPT: &str = "$global:__ms_prompt=$function:prompt; function global:prompt { $l=$executionContext.SessionState.Path.CurrentLocation; if($l.Provider.Name -eq 'FileSystem'){ [Console]::Write(([char]27)+']7;file://'+$env:COMPUTERNAME+'/'+[uri]::EscapeDataString($l.ProviderPath).Replace('%5C','/')+([char]7)) }; & $global:__ms_prompt }";
+const POWERSHELL_OSC7_SCRIPT: &str = "$global:__ms_prompt=$function:prompt; function global:prompt { $p=& $global:__ms_prompt; $l=$executionContext.SessionState.Path.CurrentLocation; if($l.Provider.Name -eq 'FileSystem'){ [Console]::Write(([char]27)+']7;file://'+$env:COMPUTERNAME+'/'+[uri]::EscapeDataString($l.ProviderPath).Replace('%5C','/')+([char]7)) }; $p }";
 
 /// Default Windows shell: Windows PowerShell with the OSC 7 integration above.
 #[cfg(any(windows, test))]
