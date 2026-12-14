@@ -7,6 +7,7 @@ mod conflict;
 mod image_decode;
 mod image_viewer;
 mod lines;
+mod minimap;
 mod occurrence;
 mod preview;
 pub mod prompt;

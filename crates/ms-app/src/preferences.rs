@@ -339,6 +339,13 @@ impl Preferences {
                 );
                 setting!(
                     toggle,
+                    "Minimap",
+                    Some("editor"),
+                    "minimap",
+                    s.editor.minimap,
+                );
+                setting!(
+                    toggle,
                     "Blink text caret",
                     None,
                     "cursor_blink",
