@@ -12,11 +12,19 @@ pub struct CellMetrics {
     pub ascent: Pixels,
 }
 
-const MONO_FALLBACKS: [&str; 5] = [
+/// Linux families first, then the system monospace fonts of Windows
+/// (Cascadia Mono since Windows 11, Consolas since Vista) and macOS (Menlo
+/// since 10.6, SF Mono since 10.15). Only fontconfig knows the generic
+/// "monospace", so on Windows and macOS this list is what finds a font.
+const MONO_FALLBACKS: [&str; 9] = [
     "JetBrains Mono",
     "DejaVu Sans Mono",
     "Liberation Mono",
     "Noto Sans Mono",
+    "Cascadia Mono",
+    "Consolas",
+    "Menlo",
+    "SF Mono",
     "Lilex",
 ];
 
@@ -61,6 +69,9 @@ fn mono_candidates(requested: &str, fontconfig: Option<String>) -> Vec<String> {
 
 /// The family fontconfig picks for `pattern`, if `fc-match` works.
 fn fontconfig_family(pattern: &str) -> Option<String> {
+    if cfg!(any(windows, target_os = "macos")) {
+        return None;
+    }
     let out = std::process::Command::new("fc-match")
         .arg("-f")
         .arg("%{family[0]}")
@@ -220,6 +231,17 @@ mod tests {
         let c = mono_candidates("Fira Code", Some("Iosevka".into()));
         assert_eq!(&c[..3], ["Fira Code", "Iosevka", "JetBrains Mono"]);
         assert_eq!(c.last().map(String::as_str), Some(".ZedMono"));
+    }
+
+    #[test]
+    fn candidates_include_the_windows_and_macos_system_monospace_fonts() {
+        // Without fontconfig the request falls through to these: the
+        // monospace fonts every Windows and macOS install ships.
+        let c = mono_candidates("monospace", None);
+        let at = |name: &str| c.iter().position(|n| n == name).unwrap();
+        for system in ["Cascadia Mono", "Consolas", "Menlo", "SF Mono"] {
+            assert!(at(system) < at(".ZedMono"), "{system} missing or late");
+        }
     }
 
     #[test]
