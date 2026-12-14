@@ -9,7 +9,7 @@ use ms_config::Settings;
 use ms_term_core::Rgb8;
 use ms_theme::ThemeDef;
 
-fn hsla(c: Rgb8) -> Hsla {
+pub(crate) fn hsla(c: Rgb8) -> Hsla {
     rgb((u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b)).into()
 }
 

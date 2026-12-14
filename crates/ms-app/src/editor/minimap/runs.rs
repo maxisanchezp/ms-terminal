@@ -13,7 +13,7 @@ pub(super) const MAX_COLS: usize = 120;
 pub(super) const TAB_COLS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Bucket {
+pub(in crate::editor) enum Bucket {
     Keyword,
     String,
     Comment,
@@ -32,7 +32,7 @@ pub(super) enum Bucket {
 
 /// Columns `start..end` of one line drawn in one colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Run {
+pub(in crate::editor) struct Run {
     pub start: u16,
     pub end: u16,
     pub bucket: Bucket,

@@ -12,14 +12,14 @@ pub(super) const HIGHLIGHT_MAX_BYTES: usize = 1024 * 1024;
 
 /// A git change over buffer lines `first..=last` (0-based).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct LineMark {
+pub(in crate::editor) struct LineMark {
     pub first: u32,
     pub last: u32,
     pub change: Change,
 }
 
 #[derive(Clone, Debug, Default)]
-pub(super) struct MinimapData {
+pub(in crate::editor) struct MinimapData {
     pub runs: Vec<Vec<Run>>,
     pub marks: Vec<LineMark>,
     /// 0-based lines touched by a syntax error, sorted and unique.
@@ -82,7 +82,7 @@ pub(super) fn error_lines(text: &str, errors: &[(Range<usize>, String)]) -> Vec<
 
 /// Everything the minimap paints for `text`, from the git marks and syntax
 /// errors the gutter already computed.
-pub(super) fn build(
+pub(in crate::editor) fn build(
     language: &str,
     text: &str,
     marks: &[(Range<usize>, Change)],
