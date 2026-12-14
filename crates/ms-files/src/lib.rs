@@ -8,6 +8,10 @@ mod load;
 mod ops;
 mod recovery;
 mod save;
+#[cfg(unix)]
+mod trash;
+#[cfg(windows)]
+#[path = "trash_windows.rs"]
 mod trash;
 
 pub use dir::{DirEntryInfo, EntryKind, list_dir};
@@ -20,4 +24,7 @@ pub use load::{
 pub use ops::{NameError, create_dir, create_file, rename_no_replace, validate_name};
 pub use recovery::{RecoveryEntry, RecoveryStore};
 pub use save::{atomic_write, atomic_write_checked};
+#[cfg(unix)]
 pub use trash::{TopTrash, TrashDir, TrashError, find_topdir, move_to_trash, top_trash};
+#[cfg(windows)]
+pub use trash::{TrashDir, TrashError, move_to_trash};

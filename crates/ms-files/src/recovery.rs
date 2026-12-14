@@ -1,13 +1,12 @@
 //! Private, crash-safe backups of unsaved editor buffers.
 //!
-//! Each backup is a content file plus a `.origin` sidecar holding the raw
-//! bytes of the original path. Both are written via temp file + rename.
+//! Each backup is a content file plus a `.origin` sidecar holding the original
+//! path: the raw bytes on Unix, UTF-8 on Windows (see `encode_original`). Both
+//! are written via temp file + rename.
 
 use std::ffi::OsString;
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +17,9 @@ use crate::ops::rename_no_replace;
 const ORIGIN_SUFFIX: &str = ".origin";
 const FAILURE_LOG: &str = "backup-errors.txt";
 const MAX_NAME_BYTES: usize = 100;
+/// Windows cannot lock a directory handle, so a session locks this file in it.
+#[cfg(windows)]
+const SESSION_LOCK: &str = ".lock";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -30,12 +32,15 @@ pub struct RecoveryStore {
 #[derive(Debug)]
 struct Session {
     dir: PathBuf,
-    // The kernel releases the directory lock even on abrupt process exit.
-    _lock: File,
+    // The kernel releases the lock even on abrupt process exit.
+    lock: Option<File>,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
+        drop(self.lock.take());
+        #[cfg(windows)]
+        let _ = std::fs::remove_file(self.dir.join(SESSION_LOCK));
         // Only empty sessions can be removed. Keep every leftover backup.
         let _ = std::fs::remove_dir(&self.dir);
     }
@@ -53,12 +58,54 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     })
 }
 
+/// The `.origin` sidecar bytes. Unix keeps the exact raw path bytes.
+#[cfg(unix)]
+fn encode_original(path: &Path) -> io::Result<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(path.as_os_str().as_bytes().to_vec())
+}
+
+#[cfg(unix)]
+fn decode_original(raw: Vec<u8>) -> io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    Ok(PathBuf::from(OsString::from_vec(raw)))
+}
+
+/// Windows paths are UTF-16 that may be ill-formed; only valid Unicode is
+/// stored (as UTF-8) so reading it back never builds a path from guessed bytes.
+#[cfg(windows)]
+fn encode_original(path: &Path) -> io::Result<Vec<u8>> {
+    path.to_str().map(|s| s.as_bytes().to_vec()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "path is not valid Unicode and cannot be recorded",
+        )
+    })
+}
+
+#[cfg(windows)]
+fn decode_original(raw: Vec<u8>) -> io::Result<PathBuf> {
+    String::from_utf8(raw)
+        .map(PathBuf::from)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// A directory only the current user can use. Unix: mode 0700. Windows: the
+/// per-user data directory is already private, so no mode is set.
+fn create_private_dir(dir: &Path, recursive: bool) -> io::Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(recursive);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
 fn entry_name(original: &Path) -> String {
-    let hash = fnv1a64(original.as_os_str().as_bytes());
+    let hash = fnv1a64(original.as_os_str().as_encoded_bytes());
     let mut name: String = original
         .file_name()
         .map(|n| {
-            n.as_bytes()
+            n.as_encoded_bytes()
                 .iter()
                 .map(|&b| {
                     if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
@@ -91,11 +138,12 @@ fn write_private(target: &Path, bytes: &[u8]) -> io::Result<()> {
         TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let tmp = dir.join(tmp_name);
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    // Mode 0600 on Unix; on Windows the private directory is the protection.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut f = options.open(&tmp)?;
     let result = (|| {
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -114,6 +162,39 @@ fn ignore_not_found(r: io::Result<()>) -> io::Result<()> {
     }
 }
 
+/// The handle a session holds exclusively for its lifetime.
+#[cfg(unix)]
+fn open_session_lock(dir: &Path) -> io::Result<File> {
+    File::open(dir)
+}
+
+#[cfg(windows)]
+fn open_session_lock(dir: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(SESSION_LOCK))
+}
+
+/// Opens the lock of a session directory found on disk, for a shared lock.
+/// `NotFound`/`NotADirectory` mean it is gone or not a session directory.
+#[cfg(unix)]
+fn open_leftover_lock(dir: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+}
+
+#[cfg(windows)]
+fn open_leftover_lock(dir: &Path) -> io::Result<File> {
+    // Never creates the lock: a directory without one holds no live session.
+    OpenOptions::new().read(true).open(dir.join(SESSION_LOCK))
+}
+
 impl RecoveryStore {
     /// Nothing touches the disk until the first write.
     pub fn new(dir: PathBuf) -> RecoveryStore {
@@ -125,20 +206,20 @@ impl RecoveryStore {
 
     /// Allocate a private directory for one running instance.
     pub fn session(root: &Path) -> io::Result<Self> {
-        DirBuilder::new().recursive(true).mode(0o700).create(root)?;
+        create_private_dir(root, true)?;
         loop {
             let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let dir = root.join(format!("session-{}-{sequence}", std::process::id()));
-            match DirBuilder::new().mode(0o700).create(&dir) {
+            match create_private_dir(&dir, false) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 result => result?,
             }
-            let lock = File::open(&dir)?;
+            let lock = open_session_lock(&dir)?;
             lock.lock()?;
             return Ok(Self {
                 _session: Some(Arc::new(Session {
                     dir: dir.clone(),
-                    _lock: lock,
+                    lock: Some(lock),
                 })),
                 dir,
             });
@@ -168,15 +249,15 @@ impl RecoveryStore {
         };
         for child in children {
             let child = child?;
-            if !child.file_name().as_bytes().starts_with(b"session-") {
+            if !child
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(b"session-")
+            {
                 continue;
             }
             let dir = child.path();
-            let lock = match OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(&dir)
-            {
+            let lock = match open_leftover_lock(&dir) {
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -211,14 +292,11 @@ impl RecoveryStore {
     }
 
     pub fn write(&self, original: &Path, text: &str) -> io::Result<PathBuf> {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.dir)?;
+        create_private_dir(&self.dir, true)?;
         let content = self.dir.join(entry_name(original));
         // The sidecar first: a crash in between leaves an `.origin` without
         // content (skipped by `list`), never content nobody can attribute.
-        write_private(&origin_path(&content), original.as_os_str().as_bytes())?;
+        write_private(&origin_path(&content), &encode_original(original)?)?;
         write_private(&content, text.as_bytes())?;
         Ok(content)
     }
@@ -289,16 +367,17 @@ impl RecoveryStore {
         names.sort();
         let mut out = Vec::new();
         for name in names {
-            let bytes = name.as_bytes();
-            if bytes.starts_with(b".") {
+            if name.as_encoded_bytes().starts_with(b".") {
                 continue;
             }
             let file = self.dir.join(&name);
             match std::fs::read(origin_path(&file)) {
-                Ok(raw) => out.push(RecoveryEntry {
-                    file,
-                    original: PathBuf::from(OsString::from_vec(raw)),
-                }),
+                Ok(raw) => match decode_original(raw) {
+                    Ok(original) => out.push(RecoveryEntry { file, original }),
+                    // Unattributable on this platform: the backup stays on disk.
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => {}
+                    Err(e) => return Err(e),
+                },
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
@@ -310,7 +389,6 @@ impl RecoveryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn simultaneous_sessions_keep_independent_backups() {
@@ -329,8 +407,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&entries[0].file).unwrap(), "first");
     }
 
+    #[cfg(unix)]
     #[test]
     fn leftovers_include_legacy_entries_and_keep_raw_path_bytes() {
+        use std::os::unix::ffi::OsStringExt;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("recovery");
         assert!(RecoveryStore::leftovers(&root).unwrap().is_empty());
@@ -449,8 +529,47 @@ mod tests {
         assert_eq!(texts, ["one", "three", "two"]);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn non_ascii_path_round_trips_through_the_origin_record() {
+        let (_t, s) = store();
+        let orig = Path::new(r"C:\Usuarios\José\proyecto\señal-日本語.rs");
+        let file = s.write(orig, "texto\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "texto\n");
+        let list = s.list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].file, file);
+        assert_eq!(list[0].original, orig);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_that_is_not_unicode_is_refused_with_a_clear_error() {
+        use std::os::windows::ffi::OsStringExt;
+        let (_t, s) = store();
+        let bad = PathBuf::from(OsString::from_wide(&[0x43, 0x3a, 0x5c, 0xd800]));
+        let err = s.write(&bad, "x").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(s.list().unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn session_lock_hides_a_live_session_and_cleans_up_when_dropped() {
+        let root = tempfile::tempdir().unwrap();
+        let session = RecoveryStore::session(root.path()).unwrap();
+        let dir = session.dir().to_owned();
+        session.write(Path::new(r"C:\a.txt"), "x").unwrap();
+        assert!(RecoveryStore::leftovers(root.path()).unwrap().is_empty());
+        session.remove(Path::new(r"C:\a.txt")).unwrap();
+        drop(session);
+        assert!(!dir.exists());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn dir_is_0700_and_files_0600() {
+        use std::os::unix::fs::PermissionsExt;
         let (_t, s) = store();
         let f = s.write(Path::new("/work/a.txt"), "x").unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
@@ -494,7 +613,7 @@ mod tests {
         let fail_origin = |from: &Path, to: &Path| {
             if from
                 .as_os_str()
-                .as_bytes()
+                .as_encoded_bytes()
                 .ends_with(ORIGIN_SUFFIX.as_bytes())
             {
                 Err(io::Error::other("injected"))
@@ -518,7 +637,7 @@ mod tests {
         let fail_after_first = |from: &Path, to: &Path| {
             if from
                 .as_os_str()
-                .as_bytes()
+                .as_encoded_bytes()
                 .ends_with(ORIGIN_SUFFIX.as_bytes())
                 || to == content
             {

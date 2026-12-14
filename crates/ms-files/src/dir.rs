@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,13 +64,13 @@ pub fn list_dir(dir: &Path) -> io::Result<Vec<DirEntryInfo>> {
         is_dir_like(b.kind)
             .cmp(&is_dir_like(a.kind))
             .then_with(|| folded(&a.name).cmp(&folded(&b.name)))
-            .then_with(|| a.name.as_bytes().cmp(b.name.as_bytes()))
+            .then_with(|| a.name.as_encoded_bytes().cmp(b.name.as_encoded_bytes()))
     });
     Ok(entries)
 }
 
 fn is_hidden_by_us(name: &OsStr) -> bool {
-    let bytes = name.as_bytes();
+    let bytes = name.as_encoded_bytes();
     bytes == b".git" || (bytes.starts_with(b".") && contains(bytes, b".ms-tmp-"))
 }
 
@@ -106,7 +105,6 @@ fn not_ignored_names(dir: &Path) -> HashSet<OsString> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::symlink;
 
     fn names(v: &[DirEntryInfo]) -> Vec<String> {
         v.iter()
@@ -163,8 +161,10 @@ mod tests {
         assert!(!ign("src"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn list_dir_symlink_to_dir_sorts_as_dir_and_is_not_followed_for_kind() {
+        use std::os::unix::fs::symlink;
         let d = tempfile::tempdir().unwrap();
         fs::create_dir(d.path().join("real")).unwrap();
         fs::write(d.path().join("a.txt"), "").unwrap();

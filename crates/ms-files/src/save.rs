@@ -1,6 +1,5 @@
-use std::fs::{self, File, Permissions};
+use std::fs::{self, Permissions};
 use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 /// Write through symlinks, including a chain whose final file does not exist.
@@ -22,7 +21,10 @@ fn save_target(path: &Path) -> io::Result<PathBuf> {
             Err(e) => return Err(e),
         }
     }
-    Err(io::Error::from_raw_os_error(libc::ELOOP))
+    #[cfg(unix)]
+    return Err(io::Error::from_raw_os_error(libc::ELOOP));
+    #[cfg(windows)]
+    Err(io::Error::other("too many levels of symbolic links"))
 }
 
 /// Replace a file atomically and sync the containing directory after the rename.
@@ -41,10 +43,9 @@ pub fn atomic_write_checked(
     let parent = target
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent directory"))?;
-    let dir = File::open(parent)?;
-    dir.lock()?;
+    let dir = lock_dir(parent)?;
     let permissions = match fs::metadata(&target) {
-        Ok(meta) => Some(meta.permissions()),
+        Ok(meta) => kept_permissions(&meta),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
@@ -61,18 +62,66 @@ pub fn atomic_write_checked(
         return Ok(false);
     }
     tmp.persist(target)?;
-    dir.sync_all()?;
+    sync_dir(&dir)?;
     Ok(true)
+}
+
+/// Held for the duration of one save in a directory.
+#[cfg(unix)]
+type DirGuard = std::fs::File;
+
+#[cfg(unix)]
+fn lock_dir(parent: &Path) -> io::Result<DirGuard> {
+    let dir = std::fs::File::open(parent)?;
+    dir.lock()?;
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &DirGuard) -> io::Result<()> {
+    dir.sync_all()
+}
+
+/// Windows cannot open a directory like a file (no `File::open`, no
+/// `FlushFileBuffers`), so saves are serialized by one process-wide lock
+/// instead of a per-directory advisory lock, and the directory is not synced.
+#[cfg(windows)]
+type DirGuard = std::sync::MutexGuard<'static, ()>;
+
+#[cfg(windows)]
+fn lock_dir(_parent: &Path) -> io::Result<DirGuard> {
+    static SAVES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    Ok(SAVES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()))
+}
+
+#[cfg(windows)]
+fn sync_dir(_dir: &DirGuard) -> io::Result<()> {
+    Ok(())
+}
+
+/// The mode a saved file inherits from the one it replaces. Windows carries no
+/// mode (only a read-only flag, which would also make the final rename onto
+/// the target fail), so none is copied there.
+fn kept_permissions(meta: &fs::Metadata) -> Option<Permissions> {
+    cfg!(unix).then(|| meta.permissions())
 }
 
 fn create_temp(
     parent: &Path,
     permissions: Option<Permissions>,
 ) -> io::Result<tempfile::NamedTempFile> {
-    tempfile::Builder::new()
-        .prefix(".ms-tmp-")
-        .permissions(permissions.unwrap_or_else(|| Permissions::from_mode(0o666)))
-        .tempfile_in(parent)
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".ms-tmp-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(permissions.unwrap_or_else(|| Permissions::from_mode(0o666)));
+    }
+    #[cfg(windows)]
+    let _ = permissions;
+    builder.tempfile_in(parent)
 }
 
 #[cfg(test)]
@@ -104,6 +153,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn temp_file_is_created_with_the_target_mode() {
         use std::os::unix::fs::PermissionsExt;
@@ -121,6 +171,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn dangling_relative_links_keep_the_chain_and_create_the_target() {
         let d = tempfile::tempdir().unwrap();

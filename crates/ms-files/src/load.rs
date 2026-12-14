@@ -1,7 +1,6 @@
 use crate::disk::{DiskState, hash_bytes};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 /// Files larger than this open as a read-only notice.
@@ -127,10 +126,16 @@ fn regular_state(metadata: &Metadata) -> io::Result<DiskState> {
 
 fn open_regular(path: &Path) -> io::Result<(File, DiskState)> {
     // The entry may have changed since the early size/type check.
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // O_NONBLOCK | O_NOCTTY: opening a FIFO or terminal must not block. Windows
+    // has no FIFOs in the file system, so it needs no equivalent.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NONBLOCK | libc::O_NOCTTY,
+    );
+    let file = options.open(path)?;
     let state = regular_state(&file.metadata()?)?;
     Ok((file, state))
 }
