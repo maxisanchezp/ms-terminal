@@ -479,6 +479,9 @@ mod tests {
         let (_d, dir) = tmp();
         let hub = Hub::new();
         let (_h, rx) = hub.subscribe_dir(&dir).unwrap();
+        // FSEvents may still report the directory's own creation after the
+        // watch starts; only events caused by the temp file matter here.
+        while next(&rx, Duration::from_millis(500)) {}
         let t = dir.join(".x.ms-tmp-1");
         fs::write(&t, "x").unwrap();
         fs::remove_file(&t).unwrap();
