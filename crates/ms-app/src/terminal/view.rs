@@ -70,6 +70,28 @@ enum Session {
     Failed(SharedString),
 }
 
+/// Copies a finished selection to the X11/Wayland primary selection.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn write_primary(cx: &App, text: String) {
+    cx.write_to_primary(ClipboardItem::new_string(text));
+}
+
+/// macOS and Windows have no primary selection.
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+fn write_primary(_cx: &App, _text: String) {}
+
+/// The primary selection's text, pasted by a middle click.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn read_primary(cx: &App) -> Option<String> {
+    cx.read_from_primary().and_then(|item| item.text())
+}
+
+/// macOS and Windows have no primary selection.
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+fn read_primary(_cx: &App) -> Option<String> {
+    None
+}
+
 /// The in-tab message for a failed spawn.
 fn spawn_failure_message(error: &std::io::Error) -> String {
     format!("Couldn't start a shell: {error}")
@@ -690,7 +712,7 @@ impl TerminalView {
                     self.report(TermButton::Middle, MouseAction::Press, at, &e.modifiers);
                     self.drag = Some(Drag::Report(TermButton::Middle));
                     self.last_report_cell = Some(at);
-                } else if let Some(text) = cx.read_from_primary().and_then(|item| item.text()) {
+                } else if let Some(text) = read_primary(cx) {
                     self.paste_text(&text, cx);
                 }
             }
@@ -722,7 +744,7 @@ impl TerminalView {
             if matches!(drag, Drag::Select)
                 && let Some(text) = handle.with_core(|c| c.selection_text())
             {
-                cx.write_to_primary(ClipboardItem::new_string(text));
+                write_primary(cx, text);
             }
             return;
         }
@@ -854,7 +876,7 @@ impl TerminalView {
                 self.drag = None;
                 self.stop_autoscroll();
                 if let Some(text) = handle.with_core(|c| c.selection_text()) {
-                    cx.write_to_primary(ClipboardItem::new_string(text));
+                    write_primary(cx, text);
                 }
             }
             (Some(Drag::Pending(_)), MouseButton::Left) => self.drag = None,
