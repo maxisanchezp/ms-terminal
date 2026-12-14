@@ -32,14 +32,21 @@ const ERROR_LANE: f32 = 2.0;
 /// Block height: slightly under `LINE_H` so consecutive lines stay distinct.
 const BLOCK_H: f32 = LINE_H - 0.5;
 
+/// A drag in progress: where the pointer and the editor were when it began.
+/// Movement is applied relative to these, so nothing jumps when it starts.
+#[derive(Clone, Copy)]
+struct Drag {
+    start_pointer_y: f32,
+    start_scroll_y: f32,
+}
+
 pub(super) struct Minimap {
     state: Entity<EditorState>,
     data: Rc<MinimapData>,
     /// Where the minimap was last painted, in window coordinates.
     bounds: Rc<Cell<Bounds<Pixels>>>,
     hovered: bool,
-    /// Pixels between the slider's top and the pointer while it is dragged.
-    drag: Option<f32>,
+    drag: Option<Drag>,
     _observe: Subscription,
 }
 
@@ -84,28 +91,40 @@ impl Minimap {
         f32::from(window_y - self.bounds.get().origin.y)
     }
 
-    /// Mouse down: grab the slider, or jump so the clicked line is centred and
-    /// carry on dragging from the slider's middle.
+    /// Mouse down: grab the slider, or jump so the clicked line is centred.
+    /// Either way the pointer then drags relative to where the editor now is.
     fn press(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let (lines, view_h, editor_h, scroll_y) = self.metrics(cx);
         let y = self.local_y(position.y);
         let current = layout(lines, view_h, editor_h, scroll_y);
-        if y >= current.slider_top && y <= current.slider_top + current.slider_h {
-            self.drag = Some(y - current.slider_top);
-        } else {
-            let target = scroll_for_click(lines, view_h, editor_h, current.scroll_top, y);
-            self.set_scroll(target, cx);
-            self.drag = Some(current.slider_h / 2.0);
-        }
+        let start_scroll_y =
+            if y >= current.slider_top && y <= current.slider_top + current.slider_h {
+                scroll_y
+            } else {
+                let target = scroll_for_click(lines, view_h, editor_h, current.scroll_top, y);
+                self.set_scroll(target, cx);
+                target
+            };
+        self.drag = Some(Drag {
+            start_pointer_y: y,
+            start_scroll_y,
+        });
         cx.notify();
     }
 
     fn drag_to(&mut self, window_y: Pixels, cx: &mut Context<Self>) {
-        let Some(grab) = self.drag else {
+        let Some(drag) = self.drag else {
             return;
         };
         let (lines, view_h, editor_h, _) = self.metrics(cx);
-        let target = scroll_for_drag(lines, view_h, editor_h, grab, self.local_y(window_y));
+        let target = scroll_for_drag(
+            lines,
+            view_h,
+            editor_h,
+            drag.start_scroll_y,
+            drag.start_pointer_y,
+            self.local_y(window_y),
+        );
         self.set_scroll(target, cx);
     }
 
@@ -225,9 +244,19 @@ impl Render for Minimap {
                     cx.stop_propagation();
                 }),
             )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.release(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.release(cx)),
+            )
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
-                let delta = event.delta.pixel_delta(px(36.));
+                // Same scale as the editor's own wheel handling.
                 this.state.update(cx, |editor, cx| {
+                    let line_height = editor.line_height().unwrap_or(px(20.));
+                    let delta = event.delta.pixel_delta(line_height);
                     editor.scroll_by_y_f64(f64::from(f32::from(delta.y)), cx)
                 });
                 cx.stop_propagation();
@@ -245,9 +274,19 @@ impl Render for Minimap {
                             // when the pointer has left the minimap.
                             let moved = entity.clone();
                             window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                                if phase == DispatchPhase::Bubble {
-                                    moved.update(cx, |this, cx| this.drag_to(event.position.y, cx));
+                                if phase != DispatchPhase::Bubble {
+                                    return;
                                 }
+                                moved.update(cx, |this, cx| {
+                                    // A release we never saw (it happened before
+                                    // this listener existed) must not leave the
+                                    // minimap following a button-less pointer.
+                                    if event.pressed_button == Some(MouseButton::Left) {
+                                        this.drag_to(event.position.y, cx);
+                                    } else {
+                                        this.release(cx);
+                                    }
+                                });
                             });
                             let released = entity.clone();
                             window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {

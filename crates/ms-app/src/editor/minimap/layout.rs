@@ -88,21 +88,33 @@ pub(super) fn scroll_for_click(
     -target.clamp(0.0, (editor_h - view_h).max(0.0))
 }
 
-/// The editor scroll offset for a slider dragged by `pointer_y`, grabbed
-/// `grab` pixels below its top.
+/// How far the slider can move on screen: its top at the end of the file.
+/// Not `V - slider_h`: when the whole minimap fits in the viewport the slider
+/// covers only the part of the panel the file occupies.
+fn slider_travel(lines: usize, view_h: f32, editor_h: f32) -> f32 {
+    layout(lines, view_h, editor_h, -(editor_h - view_h).max(0.0)).slider_top
+}
+
+/// The editor scroll offset after the pointer moved from `start_pointer_y` to
+/// `pointer_y` while the editor was at `start_scroll_y` when the drag began.
+/// Relative, so the editor never jumps when a drag starts, and the slider
+/// follows the pointer pixel for pixel.
 pub(super) fn scroll_for_drag(
     lines: usize,
     view_h: f32,
     editor_h: f32,
-    grab: f32,
+    start_scroll_y: f32,
+    start_pointer_y: f32,
     pointer_y: f32,
 ) -> f32 {
-    let travel = view_h - slider_height(lines, view_h, editor_h);
-    if travel <= 0.0 {
+    let travel = slider_travel(lines, view_h, editor_h);
+    let range = (editor_h - view_h).max(0.0);
+    if travel <= 0.0 || range <= 0.0 {
         return 0.0;
     }
-    let frac = ((pointer_y - grab) / travel).clamp(0.0, 1.0);
-    -frac * (editor_h - view_h).max(0.0)
+    let start = scroll_fraction(view_h, editor_h, start_scroll_y);
+    let frac = (start + (pointer_y - start_pointer_y) / travel).clamp(0.0, 1.0);
+    -frac * range
 }
 
 #[cfg(test)]
@@ -169,10 +181,48 @@ mod tests {
     }
 
     #[test]
-    fn drag_maps_slider_travel_to_full_scroll() {
-        assert_eq!(scroll_for_drag(1000, 800., 20000., 10., 730.), -19200.);
-        assert_eq!(scroll_for_drag(1000, 800., 20000., 10., 10.), 0.);
-        assert_eq!(scroll_for_drag(1000, 800., 20000., 10., 5000.), -19200.);
+    fn dragging_the_full_slider_travel_scrolls_the_whole_file() {
+        // Tall file: the slider travels 720 px.
+        assert_eq!(scroll_for_drag(1000, 800., 20000., 0., 10., 730.), -19200.);
+        assert_eq!(scroll_for_drag(1000, 800., 20000., 0., 10., 10.), 0.);
+        assert_eq!(scroll_for_drag(1000, 800., 20000., 0., 10., 5000.), -19200.);
+        assert_eq!(
+            scroll_for_drag(1000, 800., 20000., -9600., 400., 760.),
+            -19200.
+        );
+        assert_eq!(scroll_for_drag(1000, 800., 20000., -9600., 400., 40.), 0.);
+    }
+
+    #[test]
+    fn dragging_a_short_file_uses_the_travel_the_slider_really_has() {
+        // 100 lines in an 800 px panel: the slider only travels 120 px
+        // (not 720), so 120 px of pointer movement must reach the end.
+        assert_eq!(scroll_for_drag(100, 800., 2000., 0., 50., 170.), -1200.);
+        assert_eq!(scroll_for_drag(100, 800., 2000., 0., 50., 110.), -600.);
+        assert_eq!(scroll_for_drag(100, 800., 2000., 0., 50., 50.), 0.);
+    }
+
+    #[test]
+    fn the_slider_follows_the_pointer_one_to_one() {
+        for (lines, editor_h) in [(1000, 20000.), (100, 2000.), (300, 6000.)] {
+            let before = layout(lines, 800., editor_h, -300.);
+            let after_y = scroll_for_drag(lines, 800., editor_h, -300., 100., 130.);
+            let after = layout(lines, 800., editor_h, after_y);
+            assert!(
+                (after.slider_top - before.slider_top - 30.).abs() < 0.01,
+                "{lines} lines: slider moved {}",
+                after.slider_top - before.slider_top
+            );
+        }
+    }
+
+    #[test]
+    fn dragging_never_produces_nan() {
+        for (lines, editor_h) in [(0, 800.), (10, 800.), (10, 0.)] {
+            let y = scroll_for_drag(lines, 800., editor_h, 0., 0., 300.);
+            assert!(y.is_finite());
+            assert_eq!(y, 0.);
+        }
     }
 
     #[test]
