@@ -99,7 +99,10 @@ jobs:
           $version = ($metadata.packages | Where-Object name -eq 'ms-app').version -replace '[-+].*$'
           $bin = Join-Path $PWD 'target\release'
           $setup = Join-Path $PWD 'dist\ms-terminal-windows-x86_64-setup.exe'
-          & $makensis /WX "/DPRODUCT_VERSION=$version" "/DBIN_DIR=$bin" "/DVC_REDIST=$redist" "/DOUTPUT_FILE=$setup" packaging/windows/ms-terminal.nsi
+          $appExe = Join-Path $bin 'ms-terminal.exe'
+          $mstExe = Join-Path $bin 'mst.exe'
+          $license = Join-Path $PWD 'LICENSE'
+          & $makensis /WX "/DPRODUCT_VERSION=$version" "/DAPP_EXE=$appExe" "/DMST_EXE=$mstExe" "/DLICENSE_FILE=$license" "/DVC_REDIST=$redist" "/DOUTPUT_FILE=$setup" packaging/windows/ms-terminal.nsi
           if ($LASTEXITCODE -ne 0) { throw "Installer build failed ($LASTEXITCODE)" }
       - name: Test Windows installer
         if: github.ref_name == 'release/windows-pty'
