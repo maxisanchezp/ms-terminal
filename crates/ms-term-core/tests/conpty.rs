@@ -1,0 +1,56 @@
+#![cfg(windows)]
+
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ms_term_core::{Palette, SpawnOptions, TermEvent, TerminalHandle};
+
+fn cmd(args: &[&str]) -> TerminalHandle {
+    TerminalHandle::spawn(
+        SpawnOptions {
+            cwd: None,
+            shell: Some((
+                "cmd.exe".into(),
+                args.iter().map(|arg| (*arg).into()).collect(),
+            )),
+            cols: 80,
+            rows: 24,
+            scrollback: 100,
+        },
+        || {},
+    )
+    .unwrap()
+}
+
+fn wait_until(mut predicate: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if predicate() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("ConPTY did not produce the expected result");
+}
+
+#[test]
+fn reports_the_shell_exit_status() {
+    let terminal = cmd(&["/d", "/c", "exit", "7"]);
+    wait_until(|| {
+        terminal
+            .poll_events()
+            .contains(&TermEvent::ChildExit(Some(7)))
+    });
+}
+
+#[test]
+fn interactive_shell_receives_input_and_renders_its_output() {
+    let terminal = cmd(&["/d", "/q"]);
+    terminal.write(b"echo mst-conpty-check\r".to_vec());
+    wait_until(|| {
+        terminal.with_core(|core| {
+            let snapshot = core.snapshot(&Palette::default_dark());
+            (0..24).any(|row| snapshot.row_text(row) == "mst-conpty-check")
+        })
+    });
+}

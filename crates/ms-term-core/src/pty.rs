@@ -1,18 +1,34 @@
 //! PTY session handle: spawns a shell, runs reader/writer threads feeding a `TerminalCore`.
 
 use std::collections::{HashMap, VecDeque};
+#[cfg(unix)]
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io;
+#[cfg(unix)]
+use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(unix)]
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::Instant;
 
-use alacritty_terminal::event::{OnResize, WindowSize};
-use alacritty_terminal::tty::{self, Options, Pty, Shell};
+#[cfg(unix)]
+use alacritty_terminal::event::OnResize;
+use alacritty_terminal::event::WindowSize;
+#[cfg(unix)]
+use alacritty_terminal::tty::{self, Pty};
+use alacritty_terminal::tty::{Options, Shell};
+
+#[cfg(windows)]
+mod windows;
 
 use crate::GridSize;
 use crate::core::{TermEvent, TerminalCore};
@@ -45,35 +61,52 @@ fn window_size(size: GridSize) -> WindowSize {
     }
 }
 
+fn tty_options(opts: &SpawnOptions) -> Options {
+    Options {
+        shell: opts
+            .shell
+            .clone()
+            .map(|(program, args)| Shell::new(program, args)),
+        working_directory: opts.cwd.clone(),
+        drain_on_exit: false,
+        env: HashMap::from([
+            ("TERM".into(), "xterm-256color".into()),
+            ("COLORTERM".into(), "truecolor".into()),
+            ("TERM_PROGRAM".into(), "ms-terminal".into()),
+        ]),
+        #[cfg(windows)]
+        escape_args: true,
+    }
+}
+
 pub struct TerminalHandle {
     core: Arc<Mutex<TerminalCore>>,
+    #[cfg(windows)]
+    session: windows::Session,
+    #[cfg(unix)]
     pty: Arc<Mutex<Option<Pty>>>,
+    #[cfg(unix)]
     reaped: Arc<AtomicBool>,
+    #[cfg(unix)]
     pid: libc::pid_t,
     events: Arc<Mutex<VecDeque<TermEvent>>>,
+    #[cfg(unix)]
     tx: Option<Sender<Vec<u8>>>,
+    #[cfg(unix)]
     reader: Option<JoinHandle<()>>,
+    #[cfg(unix)]
     writer: Option<JoinHandle<()>>,
+    #[cfg(unix)]
     waiter: Option<JoinHandle<()>>,
 }
 
 impl TerminalHandle {
+    #[cfg(unix)]
     pub fn spawn(
         opts: SpawnOptions,
         on_wakeup: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<TerminalHandle> {
-        // alacritty additionally injects ALACRITTY_WINDOW_ID, WINDOWID, USER and HOME.
-        let env = HashMap::from([
-            ("TERM".to_string(), "xterm-256color".to_string()),
-            ("COLORTERM".to_string(), "truecolor".to_string()),
-            ("TERM_PROGRAM".to_string(), "ms-terminal".to_string()),
-        ]);
-        let options = Options {
-            shell: opts.shell.map(|(p, a)| Shell::new(p, a)),
-            working_directory: opts.cwd,
-            drain_on_exit: false,
-            env,
-        };
+        let options = tty_options(&opts);
         let pty = tty::new(
             &options,
             window_size(GridSize::new(opts.cols, opts.rows, 1, 1)),
@@ -184,6 +217,7 @@ impl TerminalHandle {
         })
     }
 
+    #[cfg(unix)]
     pub fn write(&self, bytes: Vec<u8>) {
         if let Some(tx) = &self.tx {
             let _ = tx.send(bytes);
@@ -191,6 +225,7 @@ impl TerminalHandle {
     }
 
     /// Current working directory of the local shell when the OS reports it.
+    #[cfg(unix)]
     pub fn shell_cwd(&self) -> Option<PathBuf> {
         if self.reaped.load(Ordering::Acquire) {
             return None;
@@ -199,6 +234,7 @@ impl TerminalHandle {
         (!self.reaped.load(Ordering::Acquire)).then_some(path)
     }
 
+    #[cfg(unix)]
     pub fn resize(&self, size: GridSize) {
         let size = GridSize::new(size.cols, size.rows, size.cell_width, size.cell_height);
         lock(&self.core).resize(size.cols, size.rows);
@@ -290,6 +326,7 @@ fn process_cwd(pid: libc::pid_t) -> Option<PathBuf> {
     Path::new(path).is_absolute().then(|| PathBuf::from(path))
 }
 
+#[cfg(unix)]
 impl Drop for TerminalHandle {
     /// Returns immediately: the shutdown (SIGHUP, up to 500 ms grace, SIGKILL,
     /// join) runs on a detached "pty-reaper" thread, so closing a tab never
@@ -316,6 +353,7 @@ impl Drop for TerminalHandle {
     }
 }
 
+#[cfg(unix)]
 fn signal_child(pty: &Mutex<Option<Pty>>, pid: libc::pid_t, signal: libc::c_int) {
     let child = lock(pty);
     if child.is_some() {
@@ -325,6 +363,7 @@ fn signal_child(pty: &Mutex<Option<Pty>>, pid: libc::pid_t, signal: libc::c_int)
 }
 
 /// SIGHUP, then SIGKILL after 500 ms, then join the helper threads.
+#[cfg(unix)]
 fn reap(
     pid: libc::pid_t,
     pty: &Mutex<Option<Pty>>,
@@ -353,6 +392,7 @@ fn reap(
     }
 }
 
+#[cfg(unix)]
 fn wait_finished(h: &JoinHandle<()>, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while !h.is_finished() && Instant::now() < deadline {
@@ -369,6 +409,7 @@ fn push_event(q: &Mutex<VecDeque<TermEvent>>, ev: TermEvent) {
     q.push_back(ev);
 }
 
+#[cfg(unix)]
 fn write_all_retry(f: &mut File, mut bytes: &[u8]) -> io::Result<()> {
     while !bytes.is_empty() {
         match f.write(bytes) {
@@ -382,6 +423,7 @@ fn write_all_retry(f: &mut File, mut bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Observe exit without releasing the PID. Pty::drop owns the actual reap.
+#[cfg(unix)]
 fn observe_exit_code(pid: libc::pid_t) -> Option<i32> {
     loop {
         let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
