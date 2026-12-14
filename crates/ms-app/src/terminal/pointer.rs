@@ -52,7 +52,7 @@ pub fn selection_kind(click_count: usize) -> SelectionKind {
     }
 }
 
-/// Only web and file links are ever handed to `xdg-open`.
+/// Only web and file links are ever handed to the platform URL opener.
 pub fn is_openable_url(url: &str) -> bool {
     url.split_once("://").is_some_and(|(scheme, _)| {
         ["http", "https", "file"]

@@ -25,7 +25,7 @@ pub fn config_dir_from(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) ->
 /// Config directory for the current process environment.
 pub fn config_dir() -> Option<PathBuf> {
     config_dir_from(
-        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        platform_base("XDG_CONFIG_HOME", "Library/Application Support").as_deref(),
         std::env::var_os("HOME").as_deref(),
     )
 }
@@ -47,9 +47,20 @@ pub fn state_dir_from(xdg_state_home: Option<&OsStr>, home: Option<&OsStr>) -> O
 /// State directory for the current process environment.
 pub fn state_dir() -> Option<PathBuf> {
     state_dir_from(
-        std::env::var_os("XDG_STATE_HOME").as_deref(),
+        platform_base("XDG_STATE_HOME", "Library/Application Support").as_deref(),
         std::env::var_os("HOME").as_deref(),
     )
+}
+
+fn platform_base(variable: &str, macos_base: &str) -> Option<std::ffi::OsString> {
+    let override_path = std::env::var_os(variable).filter(|path| Path::new(path).is_absolute());
+    if cfg!(target_os = "macos") && override_path.is_none() {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        return home
+            .is_absolute()
+            .then(|| home.join(macos_base).into_os_string());
+    }
+    override_path
 }
 
 #[cfg(test)]

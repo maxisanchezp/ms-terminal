@@ -51,13 +51,14 @@ pub fn create_dir(path: &Path) -> io::Result<()> {
 }
 
 /// Renames `from` to `to` atomically, failing with `AlreadyExists` when `to`
-/// exists (`renameat2` with `RENAME_NOREPLACE`).
+/// exists. The platform operation performs the existence check and rename together.
 pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     let from = CString::new(from.as_os_str().as_bytes())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let to = CString::new(to.as_os_str().as_bytes())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     // SAFETY: both pointers are valid NUL-terminated strings that outlive the call.
+    #[cfg(target_os = "linux")]
     let rc = unsafe {
         libc::renameat2(
             libc::AT_FDCWD,
@@ -67,6 +68,9 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
             libc::RENAME_NOREPLACE,
         )
     };
+    // SAFETY: both pointers are valid NUL-terminated strings that outlive the call.
+    #[cfg(target_os = "macos")]
+    let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
     if rc == 0 {
         Ok(())
     } else {

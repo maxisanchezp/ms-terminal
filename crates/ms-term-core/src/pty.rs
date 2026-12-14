@@ -190,12 +190,12 @@ impl TerminalHandle {
         }
     }
 
-    /// Current working directory of the local shell when procfs is available.
+    /// Current working directory of the local shell when the OS reports it.
     pub fn shell_cwd(&self) -> Option<PathBuf> {
         if self.reaped.load(Ordering::Acquire) {
             return None;
         }
-        let path = std::fs::read_link(format!("/proc/{}/cwd", self.pid)).ok()?;
+        let path = process_cwd(self.pid)?;
         (!self.reaped.load(Ordering::Acquire)).then_some(path)
     }
 
@@ -253,6 +253,41 @@ impl TerminalHandle {
     pub fn poll_events(&self) -> Vec<TermEvent> {
         lock(&self.events).drain(..).collect()
     }
+}
+
+#[cfg(target_os = "linux")]
+fn process_cwd(pid: libc::pid_t) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn process_cwd(pid: libc::pid_t) -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Path;
+
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: the buffer has the correct size and alignment for this libproc flavor.
+    let received = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if received != size {
+        return None;
+    }
+    // SAFETY: libproc supplied a full proc_vnodepathinfo.
+    let info = unsafe { info.assume_init() };
+    let chars = info.pvi_cdir.vip_path.as_flattened();
+    // SAFETY: c_char and u8 occupy one byte and the slice is valid for chars.len().
+    let bytes = unsafe { std::slice::from_raw_parts(chars.as_ptr().cast(), chars.len()) };
+    let path = std::ffi::OsStr::from_bytes(CStr::from_bytes_until_nul(bytes).ok()?.to_bytes());
+    Path::new(path).is_absolute().then(|| PathBuf::from(path))
 }
 
 impl Drop for TerminalHandle {

@@ -119,11 +119,11 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         fs::create_dir(d.path().join("b")).unwrap();
         fs::create_dir(d.path().join("C")).unwrap();
-        fs::write(d.path().join("A.txt"), "").unwrap();
+        fs::write(d.path().join("B.txt"), "").unwrap();
         fs::write(d.path().join("a.txt"), "").unwrap();
         fs::write(d.path().join("z.txt"), "").unwrap();
         let got = list_dir(d.path()).unwrap();
-        assert_eq!(names(&got), ["b", "C", "A.txt", "a.txt", "z.txt"]);
+        assert_eq!(names(&got), ["b", "C", "a.txt", "B.txt", "z.txt"]);
     }
 
     #[test]

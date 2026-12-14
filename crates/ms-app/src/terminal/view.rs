@@ -668,7 +668,9 @@ impl TerminalView {
                 if e.modifiers.control
                     && let Some(url) = self.hyperlink_at(at, cx)
                 {
-                    open_link(&url);
+                    if is_openable_url(&url) {
+                        cx.open_url(&url);
+                    }
                 } else if self.program_owns_mouse(&e.modifiers) {
                     self.report(TermButton::Left, MouseAction::Press, at, &e.modifiers);
                     self.drag = Some(Drag::Report(TermButton::Left));
@@ -900,30 +902,10 @@ impl TerminalView {
     }
 }
 
-/// Open a link with `xdg-open`: web and file URLs only, passed as one argument
-/// (no shell), detached, errors ignored.
 fn menu_action(label: &'static str, icon: Glyph, action: impl Action) -> PopupMenuItem {
     PopupMenuItem::new(label)
         .icon(icon)
         .action(Box::new(action))
-}
-
-fn open_link(url: &str) {
-    if !is_openable_url(url) {
-        return;
-    }
-    let child = std::process::Command::new("xdg-open")
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    if let Ok(mut child) = child {
-        // Reap it so it does not linger as a zombie.
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-    }
 }
 
 impl gpui_kit::base::dock::Panel for TerminalView {

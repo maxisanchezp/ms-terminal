@@ -25,18 +25,31 @@ impl OpenRequest {
 }
 
 fn socket_path() -> Result<PathBuf, String> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .ok_or("XDG_RUNTIME_DIR is not set. Start MST from your desktop session.")?;
-    let runtime = PathBuf::from(runtime);
+    let runtime: PathBuf = runtime_directory()?.components().collect();
     let metadata = std::fs::symlink_metadata(&runtime).map_err(|error| error.to_string())?;
     if !runtime.is_absolute() || !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err("XDG_RUNTIME_DIR must be a real directory".into());
+        return Err("MST runtime path must be an absolute, real directory".into());
     }
     // SAFETY: geteuid has no arguments and returns the process effective UID.
     if metadata.uid() != unsafe { libc::geteuid() } || metadata.permissions().mode() & 0o077 != 0 {
-        return Err("XDG_RUNTIME_DIR must not be accessible to other users".into());
+        return Err("MST runtime directory must be owned by you and private".into());
     }
     Ok(runtime.join("ms-terminal.sock"))
+}
+
+fn runtime_directory() -> Result<PathBuf, String> {
+    if let Some(directory) = std::env::var_os("XDG_RUNTIME_DIR").filter(|path| !path.is_empty()) {
+        return Ok(directory.into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return std::env::var_os("TMPDIR")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| "TMPDIR is not set. Start MST from your desktop session.".into());
+    }
+    #[cfg(not(target_os = "macos"))]
+    Err("XDG_RUNTIME_DIR is not set. Start MST from your desktop session.".into())
 }
 
 pub enum Launch {
