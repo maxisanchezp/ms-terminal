@@ -21,6 +21,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex,
     v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ms_files::{TrashDir, TrashError, move_to_trash};
 use ms_git::{DiffSide, Entry, Git, GitError, Repo, Status, needs_editor};
@@ -35,7 +36,7 @@ use crate::workspace::Workspace;
 /// How often the status is read while the panel is shown.
 const POLL: Duration = Duration::from_secs(2);
 const ROW_HEIGHT: f32 = 36.0;
-const HEADER_HEIGHT: f32 = 38.0;
+const GIT_DOWNLOAD_URL: &str = "https://git-scm.com/downloads/";
 
 /// A git command the palette (or the commit shortcut) can run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,7 +161,7 @@ impl GitPanel {
         let message = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(3, 10)
-                .placeholder("Commit message (Ctrl+Enter to commit)")
+                .placeholder("Commit message")
         });
         let error_text = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 12));
         // The Commit button follows the message.
@@ -802,13 +803,25 @@ impl GitPanel {
         let header = |label: &str, count: usize| {
             h_flex()
                 .id(("git-header", ix))
+                .w_full()
                 .h(px(ROW_HEIGHT))
                 .px_3()
+                .gap_2()
                 .items_center()
+                .bg(theme.sidebar)
+                .border_b_1()
+                .border_color(theme.border)
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.muted_foreground)
-                .child(format!("{label} ({count})"))
+                .child(label.to_string())
+                .child(
+                    div()
+                        .rounded_sm()
+                        .px_1()
+                        .bg(theme.muted)
+                        .text_color(theme.muted_foreground)
+                        .child(count.to_string()),
+                )
                 .into_any_element()
         };
         let (staged_row, entry) = if staged_len > 0 && ix == 0 {
@@ -829,13 +842,13 @@ impl GitPanel {
             _ => theme.muted_foreground,
         };
         let idle = self.busy.is_none();
-        let path = entry.path.to_string_lossy();
         let directory = entry.path.parent().filter(|p| !p.as_os_str().is_empty());
-        let name = directory
-            .and_then(|dir| path.strip_prefix(dir.to_string_lossy().as_ref()))
-            .unwrap_or(&path)
-            .trim_start_matches(std::path::MAIN_SEPARATOR)
-            .to_owned();
+        let name = entry
+            .path
+            .file_name()
+            .unwrap_or(entry.path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
         let directory = directory.map(|p| p.to_string_lossy().into_owned());
 
         let toggle = {
@@ -879,6 +892,7 @@ impl GitPanel {
         let target = entry;
         h_flex()
             .id(("git-row", ix))
+            .w_full()
             .h(px(ROW_HEIGHT))
             .px_3()
             .gap_2()
@@ -890,8 +904,11 @@ impl GitPanel {
             }))
             .child(
                 div()
-                    .w(px(12.))
+                    .w_5()
                     .flex_shrink_0()
+                    .rounded_sm()
+                    .bg(badge_colour.opacity(0.12))
+                    .text_center()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(badge_colour)
@@ -922,10 +939,7 @@ impl GitPanel {
             .into_any_element()
     }
 
-    fn repository_selector(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
-        if self.choices.is_empty() {
-            return None;
-        }
+    fn repository_selector(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let panel = cx.weak_entity();
         let choices = self.choices.clone();
         let current = match &self.repo {
@@ -938,6 +952,16 @@ impl GitPanel {
                 .to_string_lossy()
                 .into_owned()
         };
+        if choices.is_empty() || (choices.len() == 1 && current.as_ref() == choices.first()) {
+            return current.as_deref().map(|path| {
+                div()
+                    .truncate()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(name(path))
+                    .into_any_element()
+            });
+        }
         let label = current
             .as_deref()
             .map(name)
@@ -949,7 +973,7 @@ impl GitPanel {
                 .ghost()
                 .small()
                 .disabled(self.busy.is_some())
-                .dropdown_menu(move |mut menu, _, _| {
+                .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
                     for path in &choices {
                         let panel = panel.clone();
                         let path = path.clone();
@@ -972,7 +996,8 @@ impl GitPanel {
                             ));
                     }
                     menu.scrollable(true)
-                }),
+                })
+                .into_any_element(),
         )
     }
 
@@ -1004,7 +1029,7 @@ impl GitPanel {
             .status
             .as_ref()
             .map(|s| branch_line(&s.branch))
-            .unwrap_or_default();
+            .unwrap_or_else(|| "Checking branch…".into());
         let busy = self.busy.as_ref().map(|busy| {
             let cancel = busy.cancel.as_ref().map(|_| {
                 Button::new("git-cancel")
@@ -1024,32 +1049,61 @@ impl GitPanel {
                 .child(div().flex_1().child(busy.name))
                 .children(cancel)
         });
+        let ready = matches!(self.repo, RepoState::Ready(_));
         v_flex()
             .flex_shrink_0()
+            .bg(theme.sidebar)
+            .border_b_1()
+            .border_color(theme.border)
+            .px_3()
+            .py_2()
+            .gap_1()
             .child(
                 h_flex()
-                    .h(px(HEADER_HEIGHT))
-                    .bg(theme.sidebar)
-                    .child(
-                        Icon::new(gpui_kit::assets::IconName::GitBranch)
-                            .small()
-                            .text_color(theme.primary),
-                    )
-                    .px_3()
-                    .gap_1()
+                    .gap_2()
                     .items_center()
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.sidebar_foreground)
-                            .child(branch),
+                            .text_sm()
+                            .child("Git"),
                     )
-                    .child(remote),
+                    .when(ready, |el| el.child(remote))
+                    .child(
+                        Button::new("git-refresh")
+                            .icon(gpui_kit::assets::IconName::RotateCw)
+                            .ghost()
+                            .xsmall()
+                            .tooltip("Refresh Git status")
+                            .accessibility_label("Refresh Git status")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.run(GitAction::Refresh, window, cx)
+                            })),
+                    ),
             )
+            .when(ready, |el| {
+                el.child(
+                    h_flex()
+                        .min_h(px(28.))
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Icon::new(gpui_kit::assets::IconName::GitBranch)
+                                .small()
+                                .text_color(theme.primary),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.sidebar_foreground)
+                                .child(branch),
+                        ),
+                )
+            })
             .children(busy)
     }
 
@@ -1114,6 +1168,7 @@ impl GitPanel {
             .flex_shrink_0()
             .gap_2()
             .p_3()
+            .bg(theme.sidebar)
             .border_t_1()
             .border_color(theme.border)
             .child(Textarea::new(&self.message).small())
@@ -1144,34 +1199,80 @@ impl GitPanel {
             )
     }
 
-    fn render_message(cx: &App, lines: &[&str]) -> Div {
+    fn render_message(cx: &App, icon: Icon, title: &str, detail: Option<&str>) -> Div {
+        let theme = cx.theme();
         v_flex()
-            .p_3()
-            .gap_1()
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .children(lines.iter().map(|l| div().child(l.to_string())))
+            .p_4()
+            .gap_2()
+            .items_start()
+            .child(icon.small().text_color(theme.primary))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title.to_owned()),
+            )
+            .children(detail.map(|text| {
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(text.to_owned())
+            }))
     }
 }
 
 impl Render for GitPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (background, danger) = (cx.theme().background, cx.theme().danger);
+        let theme = cx.theme();
+        let (background, danger, panel, border) =
+            (theme.background, theme.danger, theme.sidebar, theme.border);
+        let repository = (!matches!(self.repo, RepoState::NoGit))
+            .then(|| self.repository_selector(cx))
+            .flatten();
         let body = match &self.repo {
-            RepoState::Unknown => Self::render_message(cx, &["Loading..."]).into_any_element(),
-            RepoState::NoRepo if !self.choices.is_empty() => {
-                Self::render_message(cx, &["Select a repository to view its changes."])
-                    .into_any_element()
-            }
-            RepoState::NoRepo => Self::render_message(
+            RepoState::Unknown => Self::render_message(
                 cx,
-                &["Not a git repository", "Run `git init` in a terminal tab"],
+                Icon::new(IconName::LoaderCircle),
+                "Checking for a repository…",
+                None,
             )
             .into_any_element(),
-            RepoState::NoGit => {
-                Self::render_message(cx, &["git is not installed"]).into_any_element()
-            }
-            RepoState::Failed(text) => Self::render_message(cx, &[text]).into_any_element(),
+            RepoState::NoRepo if !self.choices.is_empty() => Self::render_message(
+                cx,
+                Icon::new(IconName::FolderOpen),
+                "Select a repository",
+                Some("Choose a repository below to view its changes."),
+            )
+            .into_any_element(),
+            RepoState::NoRepo => Self::render_message(
+                cx,
+                Icon::new(IconName::FolderOpen),
+                "No Git repository",
+                Some("Run git init in a terminal tab to initialize this folder."),
+            )
+            .into_any_element(),
+            RepoState::NoGit => Self::render_message(
+                cx,
+                Icon::new(gpui_kit::assets::IconName::GitBranch),
+                "Git unavailable",
+                Some("Install Git to view and commit repository changes."),
+            )
+            .child(
+                Button::new("git-download")
+                    .label("Download Git")
+                    .icon(IconName::ExternalLink)
+                    .primary()
+                    .small()
+                    .on_click(|_, _, cx| cx.open_url(GIT_DOWNLOAD_URL)),
+            )
+            .into_any_element(),
+            RepoState::Failed(text) => Self::render_message(
+                cx,
+                Icon::new(IconName::CircleAlert),
+                "Could not open the repository",
+                Some(text),
+            )
+            .into_any_element(),
             RepoState::Ready(_) => {
                 let status_error = self.status_error.as_ref().map(|text| {
                     div()
@@ -1182,15 +1283,29 @@ impl Render for GitPanel {
                         .child(text.clone())
                 });
                 let list = if self.status.is_none() {
-                    Self::render_message(cx, &["Loading..."]).into_any_element()
+                    if status_error.is_none() {
+                        Self::render_message(
+                            cx,
+                            Icon::new(IconName::LoaderCircle),
+                            "Reading changes…",
+                            None,
+                        )
+                        .flex_1()
+                        .into_any_element()
+                    } else {
+                        div().flex_1().into_any_element()
+                    }
                 } else if self.row_count() == 0 {
                     div()
                         .flex_1()
-                        .children(
-                            status_error
-                                .is_none()
-                                .then(|| Self::render_message(cx, &["Working tree clean"])),
-                        )
+                        .children(status_error.is_none().then(|| {
+                            Self::render_message(
+                                cx,
+                                Icon::new(IconName::CircleCheck),
+                                "Working tree clean",
+                                Some("Staged and unstaged changes will appear here."),
+                            )
+                        }))
                         .into_any_element()
                 } else {
                     uniform_list(
@@ -1220,13 +1335,22 @@ impl Render for GitPanel {
             .track_focus(&self.focus)
             .size_full()
             .bg(background)
+            .child(self.render_header(cx))
             .children(self.render_error(cx))
-            .children(self.repository_selector(cx))
-            .children(
-                (matches!(self.repo, RepoState::Ready(_)) || self.busy.is_some())
-                    .then(|| self.render_header(cx)),
-            )
-            .child(body)
+            .child(v_flex().flex_1().min_h_0().child(body))
+            .children(repository.map(|selector| {
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(border)
+                    .bg(panel)
+                    .child(Icon::new(IconName::FolderOpen).small().flex_shrink_0())
+                    .child(div().min_w_0().flex_1().overflow_hidden().child(selector))
+            }))
     }
 }
 

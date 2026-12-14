@@ -8,6 +8,7 @@ mod load;
 mod ops;
 mod recovery;
 mod save;
+mod transfer;
 /// The freedesktop trash on Linux and other Unix desktops.
 #[cfg(all(unix, not(target_os = "macos")))]
 mod trash;
@@ -28,6 +29,7 @@ pub use load::{
 pub use ops::{NameError, create_dir, create_file, rename_no_replace, validate_name};
 pub use recovery::{RecoveryEntry, RecoveryStore};
 pub use save::{atomic_write, atomic_write_checked};
+pub use transfer::transfer_to;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use trash::{TopTrash, TrashDir, TrashError, find_topdir, move_to_trash, top_trash};
 #[cfg(any(target_os = "macos", windows))]

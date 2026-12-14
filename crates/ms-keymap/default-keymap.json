@@ -34,6 +34,11 @@
       "ctrl-shift-z": "editor::Redo",
       "alt-z": "editor::ToggleSoftWrap",
       "ctrl-d": "editor::SelectNextOccurrence",
+      "ctrl-shift-up": "editor::DuplicateLineUp",
+      "ctrl-shift-down": "editor::DuplicateLineDown",
+      "alt-up": "editor::MoveLineUp",
+      "alt-down": "editor::MoveLineDown",
+      "ctrl-shift-k": "editor::DeleteLine",
       "ctrl-alt-f": null
     }
   },
@@ -73,9 +78,20 @@
       "shift-a": "explorer::NewFolder",
       "f2": "explorer::Rename",
       "delete": "explorer::Trash",
+      "super-backspace": "explorer::Trash",
+      "ctrl-a": "explorer::SelectAll",
+      "super-a": "explorer::SelectAll",
       "right": "explorer::Expand",
       "left": "explorer::Collapse",
-      "ctrl-h": "explorer::ToggleHiddenFiles"
+      "ctrl-h": "explorer::ToggleHiddenFiles",
+      "ctrl-c": "explorer::Copy",
+      "ctrl-x": "explorer::Cut",
+      "ctrl-v": "explorer::Paste",
+      "ctrl-shift-v": "explorer::PasteMove",
+      "super-c": "explorer::Copy",
+      "super-x": "explorer::Cut",
+      "super-v": "explorer::Paste",
+      "super-alt-v": "explorer::PasteMove"
     }
   },
   {

@@ -7,29 +7,36 @@
 //! Every listing request carries a generation; a result that is no longer the
 //! latest request for its directory is dropped.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName as Glyph;
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, WindowExt as _, h_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ms_files::{
     DirEntryInfo, TrashDir, TrashError, create_dir, create_file, list_dir, move_to_trash,
-    rename_no_replace,
+    rename_no_replace, transfer_to,
 };
 
 use ms_git::{Change, Status};
 
+use super::clipboard::{self, Files};
 use super::{Applied, ExplorerModel, Row};
 use crate::actions::explorer as act;
 use crate::editor::prompt::{self, Kind, Prompt};
 use crate::editor::watch::{self, WatchHandle};
+use crate::file_icon;
 use crate::name_prompt::{self, NamePrompt};
 use crate::workspace::Workspace;
 
@@ -38,17 +45,213 @@ const HEADER_HEIGHT: f32 = 38.0;
 /// Horizontal indent per tree level.
 const INDENT: f32 = 12.0;
 
-fn copy_path_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
-    if source.is_dir() {
-        std::fs::create_dir(destination)?;
-        for entry in std::fs::read_dir(source)? {
-            let entry = entry?;
-            copy_path_no_replace(&entry.path(), &destination.join(entry.file_name()))?;
-        }
-        Ok(())
-    } else {
-        std::fs::copy(source, destination).map(|_| ())
+#[derive(Default)]
+struct SelectionGeometry {
+    viewport: Bounds<Pixels>,
+    rows: Vec<(PathBuf, Bounds<Pixels>)>,
+}
+
+#[derive(Clone, Copy)]
+struct Marquee {
+    origin: Point<Pixels>,
+    cursor: Point<Pixels>,
+}
+
+impl Marquee {
+    fn bounds(self) -> Bounds<Pixels> {
+        Bounds::from_corners(
+            point(
+                self.origin.x.min(self.cursor.x),
+                self.origin.y.min(self.cursor.y),
+            ),
+            point(
+                self.origin.x.max(self.cursor.x),
+                self.origin.y.max(self.cursor.y),
+            ),
+        )
     }
+}
+
+struct FileDrag {
+    entries: Arc<[(PathBuf, bool)]>,
+    name: SharedString,
+}
+
+struct DragLabel(SharedString);
+
+impl Render for DragLabel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .rounded_md()
+            .bg(cx.theme().sidebar)
+            .text_color(cx.theme().foreground)
+            .text_sm()
+            .px_2()
+            .py_1()
+            .child(self.0.clone())
+    }
+}
+
+fn drop_target(
+    element: Stateful<Div>,
+    view: WeakEntity<ExplorerView>,
+    directory: PathBuf,
+) -> Stateful<Div> {
+    let external_view = view.clone();
+    let external_directory = directory.clone();
+    element
+        .drag_over::<FileDrag>(|style, _, _, cx| style.bg(cx.theme().selection))
+        .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().selection))
+        .on_drop(move |drag: &FileDrag, window, cx| {
+            cx.stop_propagation();
+            let moving = !window.modifiers().control;
+            let _ = view.update(cx, |this, cx| {
+                this.drop_files(
+                    drag.entries.iter().map(|(path, _)| path.clone()).collect(),
+                    directory.clone(),
+                    moving,
+                    window,
+                    cx,
+                );
+            });
+        })
+        .on_drop(move |drag: &ExternalPaths, window, cx| {
+            cx.stop_propagation();
+            let moving = window.modifiers().shift;
+            let _ = external_view.update(cx, |this, cx| {
+                this.drop_files(
+                    drag.paths().to_vec(),
+                    external_directory.clone(),
+                    moving,
+                    window,
+                    cx,
+                );
+            });
+        })
+}
+
+type ExplorerCommand = fn(&mut ExplorerView, &mut Window, &mut Context<ExplorerView>);
+
+fn explorer_menu(
+    menu: PopupMenu,
+    view: &WeakEntity<ExplorerView>,
+    directory: PathBuf,
+    entry: Option<PathBuf>,
+    reveal_entry: Option<PathBuf>,
+) -> PopupMenu {
+    let menu = menu.min_w(px(190.));
+    let invoke =
+        |label, icon, action: fn(&mut ExplorerView, &mut Window, &mut Context<ExplorerView>)| {
+            let view = view.clone();
+            PopupMenuItem::new(label)
+                .icon(icon)
+                .on_click(move |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| action(this, window, cx));
+                })
+        };
+    let mut menu = menu;
+    for (label, icon, kind) in [
+        ("New File", Glyph::FilePlus, NewKind::File),
+        ("New Folder", Glyph::FolderPlus, NewKind::Folder),
+    ] {
+        let (view, directory) = (view.clone(), directory.clone());
+        menu = menu.item(
+            PopupMenuItem::new(label)
+                .icon(icon)
+                .on_click(move |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.start_new_in(kind, directory.clone(), window, cx)
+                    });
+                }),
+        );
+    }
+    menu = menu.separator();
+    for (label, icon, moving) in [("Copy", Glyph::Copy, false), ("Cut", Glyph::Scissors, true)] {
+        let (view, entry) = (view.clone(), entry.clone());
+        menu = menu.item(
+            PopupMenuItem::new(label)
+                .icon(icon)
+                .disabled(entry.is_none())
+                .on_click(move |_, window, cx| {
+                    if let Some(entry) = &entry {
+                        let _ =
+                            view.update(cx, |this, cx| this.copy_file(entry, moving, window, cx));
+                    }
+                }),
+        );
+    }
+    for (label, moving) in [("Paste", false), ("Paste and Move", true)] {
+        let (view, directory) = (view.clone(), directory.clone());
+        menu = menu.item(
+            PopupMenuItem::new(label)
+                .icon(Glyph::ClipboardPaste)
+                .on_click(move |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.paste_path(directory.clone(), moving, window, cx)
+                    });
+                }),
+        );
+    }
+    if let Some(entry) = entry {
+        menu = menu.separator();
+        for (label, icon, action) in [
+            (
+                "Rename",
+                Glyph::Pencil,
+                ExplorerView::start_rename as ExplorerCommand,
+            ),
+            ("Move to Trash", Glyph::Trash, ExplorerView::start_trash),
+        ] {
+            let (entry, view) = (entry.clone(), view.clone());
+            menu = menu.item(PopupMenuItem::new(label).icon(icon).on_click(
+                move |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        if label == "Rename" || !this.selected.contains(&entry) {
+                            this.select_path(entry.clone(), window, cx);
+                        }
+                        action(this, window, cx);
+                    });
+                },
+            ));
+        }
+    }
+    menu.separator()
+        .item(
+            PopupMenuItem::new("Reveal in File Explorer")
+                .icon(Glyph::FolderOpen)
+                .on_click(move |_, _, cx| {
+                    if let Some(path) = &reveal_entry {
+                        cx.reveal_path(path);
+                    } else {
+                        cx.open_with_system(&directory);
+                    }
+                }),
+        )
+        .separator()
+        .item(invoke(
+            "Toggle hidden files",
+            Glyph::Eye,
+            ExplorerView::toggle_hidden_persist,
+        ))
+        .separator()
+        .item(invoke(
+            "Move sidebar to left",
+            Glyph::PanelLeft,
+            |this, _, cx| {
+                let _ = this.workspace.update(cx, |ws, cx| {
+                    ws.set_sidebar_position(ms_config::SidebarPosition::Left, cx)
+                });
+            },
+        ))
+        .item(invoke(
+            "Move sidebar to right",
+            Glyph::PanelRight,
+            |this, _, cx| {
+                let _ = this.workspace.update(cx, |ws, cx| {
+                    ws.set_sidebar_position(ms_config::SidebarPosition::Right, cx)
+                });
+            },
+        ))
 }
 
 /// What the background work tells the view.
@@ -81,40 +284,15 @@ enum NewKind {
 /// Row source: a copy of the model's rows.
 struct Rows {
     rows: Vec<Row>,
+    selected: HashSet<PathBuf>,
+    drag_selection: Arc<[(PathBuf, bool)]>,
+    selection_geometry: Rc<RefCell<SelectionGeometry>>,
     git: HashMap<PathBuf, Change>,
     untracked_dirs: HashSet<PathBuf>,
     dirty: HashSet<PathBuf>,
     repo_top: Option<PathBuf>,
     /// The view the right-click menu acts on.
     view: WeakEntity<ExplorerView>,
-}
-
-fn entry_icon(path: &Path, directory: bool, expanded: bool) -> gpui_kit::assets::IconName {
-    use gpui_kit::assets::IconName as Glyph;
-    if directory {
-        return if expanded {
-            Glyph::FolderOpen
-        } else {
-            Glyph::Folder
-        };
-    }
-    match path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "rs" | "go" | "c" | "cpp" | "h" | "py" | "js" | "ts" | "tsx" | "jsx" | "html" | "css"
-        | "lua" => Glyph::FileCode,
-        "json" | "toml" | "yaml" | "yml" | "ini" | "conf" => Glyph::FileSliders,
-        "md" | "txt" | "rst" => Glyph::FileText,
-        "sh" | "bash" | "zsh" | "fish" => Glyph::SquareTerminal,
-        "jpg" | "jpeg" | "png" | "svg" | "webp" | "gif" => Glyph::Image,
-        "zip" | "gz" | "tar" | "xz" => Glyph::Archive,
-        "lock" => Glyph::LockKeyhole,
-        _ => Glyph::File,
-    }
 }
 
 impl ListDelegate for Rows {
@@ -158,12 +336,11 @@ impl ListDelegate for Rows {
                     && self.dirty.contains(&row.path))
                 .then_some(Change::Modified)
             });
-        let chevron = row.is_dir.then_some(if row.expanded {
-            IconName::ChevronDown
+        let icon = if row.is_dir {
+            file_icon::folder(&row.path, row.expanded, row.ignored, cx)
         } else {
-            IconName::ChevronRight
-        });
-        let icon = entry_icon(&row.path, row.is_dir, row.expanded);
+            file_icon::file(&row.path, row.ignored, cx)
+        };
         let path = row.path.clone();
         let paste_target = if row.is_dir {
             path.clone()
@@ -171,158 +348,175 @@ impl ListDelegate for Rows {
             path.parent().unwrap_or(&path).to_path_buf()
         };
         let view = self.view.clone();
+        let toggle_view = view.clone();
+        let toggle_path = path.clone();
+        let is_directory = row.is_dir;
+        let icon_control = if is_directory {
+            let label = if row.expanded {
+                "Collapse folder"
+            } else {
+                "Expand folder"
+            };
+            Button::new(("explorer-disclosure", ix.row))
+                .child(icon)
+                .custom(ButtonCustomVariant::new(cx))
+                .xsmall()
+                .size(px(22.))
+                .p_0()
+                .tab_stop(false)
+                .accessibility_label(label)
+                .tooltip(label)
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    let _ = toggle_view.update(cx, |this, cx| {
+                        this.select_only(toggle_path.clone());
+                        this.model.toggle(&toggle_path);
+                        this.after_change(window, cx);
+                        this.focus(window, cx);
+                    });
+                })
+                .into_any_element()
+        } else {
+            icon.into_any_element()
+        };
+        let click_view = view.clone();
+        let click_path = path.clone();
+        let selected = self.selected.contains(&path);
+        let range_view = view.clone();
+        let geometry = self.selection_geometry.clone();
+        let measured_path = path.clone();
+        let gutter_view = view.clone();
+        let entries = if selected {
+            self.drag_selection.clone()
+        } else {
+            Arc::from([(path.clone(), row.is_dir)])
+        };
+        let drag_name = if entries.len() > 1 {
+            format!("{} items", entries.len()).into()
+        } else {
+            row.name.clone()
+        };
+        let range_move = move |event: &MouseMoveEvent, window: &mut Window, cx: &mut App| {
+            if event.pressed_button == Some(MouseButton::Left)
+                && range_view
+                    .upgrade()
+                    .is_some_and(|view| view.read(cx).marquee.is_some())
+            {
+                let _ = range_view.update(cx, |this, cx| {
+                    this.update_marquee(event.position, window, cx)
+                });
+            }
+        };
+        let gutter_up = view.clone();
         Some(
-            ListItem::new(("explorer-row", ix.row)).child(
+            ListItem::new(("explorer-row", ix.row)).p_0().child(
                 h_flex()
-                    .id(("explorer-row-body", ix.row))
+                    .id(("explorer-row-range", ix.row))
                     .w_full()
-                    .h(px(ROW_HEIGHT))
-                    .pl(px(4. + INDENT * row.depth as f32))
-                    .pr_2()
-                    .gap_1()
-                    .items_center()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_color(colour)
-                    .child(div().flex_shrink_0().w(px(14.)).children(
-                        chevron.map(|c| Icon::new(c).xsmall().text_color(theme.muted_foreground)),
-                    ))
+                    .relative()
+                    .on_mouse_move(range_move.clone())
                     .child(
-                        Icon::new(icon)
-                            .small()
-                            .text_color(if row.ignored {
-                                theme.muted_foreground
-                            } else if row.is_dir {
-                                theme.primary
-                            } else {
-                                theme.foreground
-                            })
-                            .flex_shrink_0(),
+                        canvas(
+                            move |bounds, _, _| {
+                                geometry
+                                    .borrow_mut()
+                                    .rows
+                                    .push((measured_path.clone(), bounds));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
                     )
-                    .child(div().min_w_0().truncate().text_sm().child(row.name.clone()))
-                    .children(change.map(|change| {
-                        div()
-                            .ml_auto()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(crate::git::change_color(change, cx))
-                            .child(change.badge().to_string())
-                    }))
-                    .context_menu(move |menu, _, _| {
-                        let entry = |label: &'static str,
-                                     icon: Glyph,
-                                     run: fn(
-                            &mut ExplorerView,
-                            &mut Window,
-                            &mut Context<ExplorerView>,
-                        )| {
-                            let (view, path) = (view.clone(), path.clone());
-                            PopupMenuItem::new(label)
-                                .icon(icon)
-                                .on_click(move |_, window, cx| {
-                                    let _ = view.update(cx, |this, cx| {
-                                        this.select_path(path.clone(), window, cx);
-                                        run(this, window, cx);
+                    .child(
+                        drop_target(
+                            h_flex()
+                                .id(("explorer-row-body", ix.row))
+                                .w_full()
+                                .h(px(ROW_HEIGHT + 8.))
+                                .pl(px(16. + INDENT * row.depth as f32))
+                                .pr_2()
+                                .gap_1()
+                                .items_center()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(colour)
+                                .when(selected, |el| el.bg(theme.selection))
+                                .on_click(move |event, window, cx| {
+                                    cx.stop_propagation();
+                                    let _ = click_view.update(cx, |this, cx| {
+                                        this.click_row(&click_path, event, window, cx);
                                     });
                                 })
-                        };
-                        menu.min_w(px(190.))
-                            .item(entry("New File", Glyph::FilePlus, |this, w, cx| {
-                                this.start_new(NewKind::File, w, cx)
-                            }))
-                            .item(entry("New Folder", Glyph::FolderPlus, |this, w, cx| {
-                                this.start_new(NewKind::Folder, w, cx)
-                            }))
-                            .separator()
-                            .item(PopupMenuItem::new("Copy").icon(Glyph::Copy).on_click({
-                                let view = view.clone();
-                                let path = path.clone();
-                                move |_, _, cx| {
-                                    let _ = view.update(cx, |this, _| {
-                                        this.file_clipboard = Some((path.clone(), false));
-                                    });
-                                }
-                            }))
-                            .item(PopupMenuItem::new("Cut").icon(Glyph::Scissors).on_click({
-                                let view = view.clone();
-                                let path = path.clone();
-                                move |_, _, cx| {
-                                    let _ = view.update(cx, |this, _| {
-                                        this.file_clipboard = Some((path.clone(), true));
-                                    });
-                                }
-                            }))
-                            .item(
-                                PopupMenuItem::new("Paste")
-                                    .icon(Glyph::ClipboardPaste)
-                                    .on_click({
-                                        let view = view.clone();
-                                        let target = paste_target.clone();
-                                        move |_, window, cx| {
-                                            let _ = view.update(cx, |this, cx| {
-                                                this.paste_path(&target, window, cx);
-                                            });
-                                        }
-                                    }),
+                                .child(
+                                    h_flex()
+                                        .id(("explorer-disclosure-slot", ix.row))
+                                        .flex_shrink_0()
+                                        .w(px(22.))
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            if is_directory {
+                                                cx.stop_propagation();
+                                            }
+                                        })
+                                        .child(icon_control),
+                                )
+                                .child(div().min_w_0().truncate().text_sm().child(row.name.clone()))
+                                .children(change.map(|change| {
+                                    div()
+                                        .ml_auto()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(crate::git::change_color(change, cx))
+                                        .child(change.badge().to_string())
+                                }))
+                                .on_drag(
+                                    FileDrag {
+                                        entries,
+                                        name: drag_name,
+                                    },
+                                    |drag, _, _, cx| cx.new(|_| DragLabel(drag.name.clone())),
+                                )
+                                .external_drag_payload(|drag: &FileDrag, _, _| {
+                                    Some(ExternalDragPayload::Files(FileDragPaths::new(
+                                        drag.entries.iter().cloned(),
+                                    )))
+                                }),
+                            view.clone(),
+                            paste_target.clone(),
+                        )
+                        .context_menu(move |menu, _, _| {
+                            explorer_menu(
+                                menu,
+                                &view,
+                                paste_target.clone(),
+                                Some(path.clone()),
+                                Some(path.clone()),
                             )
-                            .separator()
-                            .item(entry("Rename", Glyph::Pencil, ExplorerView::start_rename))
-                            .item(entry(
-                                "Move to Trash",
-                                Glyph::Trash,
-                                ExplorerView::start_trash,
-                            ))
-                            .separator()
-                            .item(
-                                PopupMenuItem::new("Toggle hidden files")
-                                    .icon(Glyph::Eye)
-                                    .on_click({
-                                        let view = view.clone();
-                                        move |_, window, cx| {
-                                            let _ = view.update(cx, |this, cx| {
-                                                this.toggle_hidden_persist(window, cx)
-                                            });
-                                        }
-                                    }),
-                            )
-                            .separator()
-                            .item(
-                                PopupMenuItem::new("Move sidebar to left")
-                                    .icon(Glyph::PanelLeft)
-                                    .on_click({
-                                        let view = view.clone();
-                                        move |_, _, cx| {
-                                            let _ = view.update(cx, |this, cx| {
-                                                let workspace = this.workspace.clone();
-                                                let _ = workspace.update(cx, |ws, cx| {
-                                                    ws.set_sidebar_position(
-                                                        ms_config::SidebarPosition::Left,
-                                                        cx,
-                                                    )
-                                                });
-                                            });
-                                        }
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new("Move sidebar to right")
-                                    .icon(Glyph::PanelRight)
-                                    .on_click({
-                                        let view = view.clone();
-                                        move |_, _, cx| {
-                                            let _ = view.update(cx, |this, cx| {
-                                                let workspace = this.workspace.clone();
-                                                let _ = workspace.update(cx, |ws, cx| {
-                                                    ws.set_sidebar_position(
-                                                        ms_config::SidebarPosition::Right,
-                                                        cx,
-                                                    )
-                                                });
-                                            });
-                                        }
-                                    }),
-                            )
-                    }),
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id(("explorer-selection-gutter", ix.row))
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(16.))
+                            .occlude()
+                            .cursor_crosshair()
+                            .on_mouse_move(range_move)
+                            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                                let _ = gutter_up.update(cx, |this, cx| this.end_marquee(cx));
+                            })
+                            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                                cx.stop_propagation();
+                                let _ = gutter_view.update(cx, |this, cx| {
+                                    this.begin_marquee(event.position, window, cx);
+                                });
+                            }),
+                    ),
             ),
         )
     }
@@ -359,47 +553,151 @@ pub struct ExplorerView {
     watches: HashMap<PathBuf, Watch>,
     _drain: Task<()>,
     _list_events: Subscription,
-    file_clipboard: Option<(PathBuf, bool)>,
+    selected: HashSet<PathBuf>,
+    anchor: Option<PathBuf>,
+    pending_reveal: Option<PathBuf>,
+    marquee: Option<Marquee>,
+    selection_geometry: Rc<RefCell<SelectionGeometry>>,
 }
 
 impl ExplorerView {
-    fn paste_path(&mut self, target_dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((source, cut)) = self.file_clipboard.clone() else {
-            return;
+    fn copy_file(
+        &mut self,
+        path: &Path,
+        moving: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = if self.selected.contains(path) {
+            self.selected_entries()
+                .into_iter()
+                .map(|(path, _)| path)
+                .collect()
+        } else {
+            vec![path.to_path_buf()]
         };
-        let Some(name) = source.file_name() else {
-            return;
-        };
-        let destination = target_dir.join(name);
-        if source == destination || (source.is_dir() && destination.starts_with(&source)) {
-            window.push_notification(
-                Notification::warning("A folder cannot be pasted into itself"),
+        if let Some(item) = clipboard::item(&paths, moving) {
+            cx.write_to_clipboard(item);
+        } else {
+            self.report(
+                "Could not copy this path to the clipboard".into(),
+                window,
                 cx,
             );
-            return;
         }
-        let result = if cut {
-            rename_no_replace(&source, &destination)
-        } else {
-            copy_path_no_replace(&source, &destination)
-        };
-        match result {
-            Ok(()) => {
-                if cut {
-                    self.file_clipboard = None;
+    }
+
+    fn paste_path(
+        &mut self,
+        directory: PathBuf,
+        moving: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let item = cx.read_from_clipboard();
+        self.transfer(
+            directory,
+            move || {
+                let mut files = clipboard::read(item)?;
+                files.moving |= moving;
+                Some(files)
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn drop_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        directory: PathBuf,
+        moving: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.transfer(directory, move || Some(Files { paths, moving }), window, cx);
+    }
+
+    fn transfer(
+        &mut self,
+        directory: PathBuf,
+        files: impl FnOnce() -> Option<Files> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = directory.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let Files { paths, moving } = files()?;
+                    let mut seen = HashSet::new();
+                    let outcomes = paths
+                        .into_iter()
+                        .filter(|path| path.is_absolute() && seen.insert(path.clone()))
+                        .map(|source| {
+                            let from = canonical_entry(&source);
+                            let result = transfer_to(&source, &target, moving);
+                            (source, from, result)
+                        })
+                        .collect::<Vec<_>>();
+                    Some((moving, outcomes))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some((moving, outcomes)) = result else {
+                    window.push_notification(
+                        Notification::info("The clipboard has no files to paste"),
+                        cx,
+                    );
+                    return;
+                };
+                let mut changed = false;
+                let mut errors = Vec::new();
+                for (source, from, result) in outcomes {
+                    match result {
+                        Ok(canonical_destination) => {
+                            changed = true;
+                            if moving {
+                                let destination = directory.join(
+                                    source
+                                        .file_name()
+                                        .expect("successful transfer has a file name"),
+                                );
+                                this.model.remap(&source, &destination);
+                                let _ = this.workspace.update(cx, |ws, cx| {
+                                    ws.retarget_editors(&from, &canonical_destination, window, cx);
+                                });
+                                if let Some(parent) = source.parent() {
+                                    this.refresh_dir(parent, cx);
+                                }
+                            }
+                        }
+                        Err(error) => errors.push(format!(
+                            "{}: {error}",
+                            source
+                                .file_name()
+                                .unwrap_or(source.as_os_str())
+                                .to_string_lossy()
+                        )),
+                    }
                 }
-                let _ = self
-                    .events
-                    .try_send(Event::Refresh(target_dir.to_path_buf()));
-                if let Some(parent) = source.parent() {
-                    let _ = self.events.try_send(Event::Refresh(parent.to_path_buf()));
+                if changed {
+                    this.invalidate_file_cache(cx);
+                    this.refresh_dir(&directory, cx);
+                    this.after_change(window, cx);
                 }
-            }
-            Err(error) => window.push_notification(
-                Notification::error(format!("Could not paste item: {error}")),
-                cx,
-            ),
-        }
+                if let Some(error) = errors.first() {
+                    let suffix = if errors.len() > 1 {
+                        format!(" ({} more)", errors.len() - 1)
+                    } else {
+                        String::new()
+                    };
+                    this.report(format!("Could not transfer {error}{suffix}"), window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn new(
@@ -410,8 +708,12 @@ impl ExplorerView {
         cx: &mut Context<Self>,
     ) -> Self {
         let (events, incoming) = smol::channel::unbounded();
+        let selection_geometry = Rc::new(RefCell::new(SelectionGeometry::default()));
         let rows = Rows {
             rows: Vec::new(),
+            selected: HashSet::new(),
+            drag_selection: Arc::from([]),
+            selection_geometry: selection_geometry.clone(),
             git: HashMap::new(),
             untracked_dirs: HashSet::new(),
             dirty: HashSet::new(),
@@ -424,7 +726,10 @@ impl ExplorerView {
             window,
             |this, _, event: &ListEvent, window, cx| match event {
                 ListEvent::Confirm(ix) => this.confirm(ix.row, window, cx),
-                ListEvent::Select(ix) => this.select_row(ix.row),
+                ListEvent::Select(ix) => {
+                    this.select_row(ix.row);
+                    this.sync_list(window, cx);
+                }
                 ListEvent::Cancel => {}
             },
         );
@@ -450,7 +755,11 @@ impl ExplorerView {
             watches: HashMap::new(),
             _drain: drain,
             _list_events: list_events,
-            file_clipboard: None,
+            selected: HashSet::new(),
+            anchor: None,
+            pending_reveal: None,
+            marquee: None,
+            selection_geometry,
         };
         this.request_missing(cx);
         this
@@ -458,6 +767,10 @@ impl ExplorerView {
 
     /// Show another folder: forget everything about the old one.
     pub fn set_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        self.selected.clear();
+        self.anchor = None;
+        self.pending_reveal = None;
+        self.marquee = None;
         self.model.change_root(root);
         self.clear_git_status(cx);
         self.generations.clear();
@@ -537,6 +850,10 @@ impl ExplorerView {
         });
     }
 
+    pub fn open_folder_in_system(&self, cx: &App) {
+        cx.open_with_system(self.model.root());
+    }
+
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.list.update(cx, |list, cx| list.focus(window, cx));
     }
@@ -552,7 +869,7 @@ impl ExplorerView {
 
     /// Select the row for `path`: the target of a right-click.
     fn select_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.model.select(Some(path));
+        self.select_only(path);
         self.sync_list(window, cx);
         cx.notify();
     }
@@ -586,7 +903,16 @@ impl ExplorerView {
 
     /// Ask for a name, then create the entry in the target folder.
     fn start_new(&mut self, kind: NewKind, window: &mut Window, cx: &mut Context<Self>) {
-        let parent = self.model.target_dir();
+        self.start_new_in(kind, self.model.target_dir(), window, cx);
+    }
+
+    fn start_new_in(
+        &mut self,
+        kind: NewKind,
+        parent: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let title = match kind {
             NewKind::File => "New File",
             NewKind::Folder => "New Folder",
@@ -737,73 +1063,102 @@ impl ExplorerView {
         self.refresh_dir(parent, cx);
     }
 
-    /// Ask before moving the selected entry to the Trash.
+    /// Ask once before sending any selected items to the Trash.
     fn start_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = self.selected_row() else {
+        let paths: Vec<_> = self
+            .selected_entries()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        if paths.is_empty() {
             return;
-        };
-        let (path, name) = (row.path, row.name.to_string());
+        }
         cx.spawn_in(window, async move |this, cx| {
-            let key = path.clone();
+            let sources = paths.clone();
             let canonical = cx
                 .background_executor()
-                .spawn(async move { canonical_entry(&key) })
+                .spawn(async move {
+                    sources
+                        .iter()
+                        .map(|path| canonical_entry(path))
+                        .collect::<Vec<_>>()
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.ask_trash(path, &canonical, &name, window, cx)
+                let unsaved = this.workspace.upgrade().is_some_and(|ws| {
+                    canonical
+                        .iter()
+                        .any(|path| ws.read(cx).has_unsaved_under(path, cx))
+                });
+                let title = if let [path] = paths.as_slice() {
+                    format!(
+                        "Move “{}” to Trash?",
+                        path.file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy()
+                    )
+                } else {
+                    format!("Move {} items to Trash?", paths.len())
+                };
+                let view = cx.weak_entity();
+                prompt::open(
+                    Prompt {
+                        title,
+                        lines: unsaved
+                            .then(|| {
+                                "Open tabs have unsaved changes in this selection.".to_string()
+                            })
+                            .into_iter()
+                            .collect(),
+                        buttons: vec![("Move to Trash", Kind::Danger), ("Cancel", Kind::Plain)],
+                        initial_focus: 0,
+                    },
+                    window,
+                    cx,
+                    move |choice, window, cx| {
+                        if choice == Some(0) {
+                            let _ =
+                                view.update(cx, |this, cx| this.trash_entries(paths, window, cx));
+                        }
+                    },
+                );
             });
         })
         .detach();
     }
 
-    fn ask_trash(
-        &mut self,
-        path: PathBuf,
-        canonical: &Path,
-        name: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let unsaved = self
-            .workspace
-            .upgrade()
-            .is_some_and(|ws| ws.read(cx).has_unsaved_under(canonical, cx));
-        let lines = unsaved
-            .then(|| "It has unsaved changes in an open tab.".to_string())
-            .into_iter()
-            .collect();
-        let question = Prompt {
-            title: format!("Move \u{201c}{name}\u{201d} to Trash?"),
-            lines,
-            buttons: vec![("Move to Trash", Kind::Danger), ("Cancel", Kind::Plain)],
-            initial_focus: 0,
-        };
-        let view = cx.weak_entity();
-        prompt::open(question, window, cx, move |choice, window, cx| {
-            if choice == Some(0) {
-                let _ = view.update(cx, |this, cx| this.trash_entry(path, window, cx));
-            }
-        });
-    }
-
-    fn trash_entry(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let target = path.clone();
+    fn trash_entries(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx
+            let results = cx
                 .background_executor()
                 .spawn(async move {
-                    let trash = TrashDir::for_path(&target)?;
-                    move_to_trash(&target, &trash)
+                    paths
+                        .into_iter()
+                        .map(|path| {
+                            let result = TrashDir::for_path(&path)
+                                .and_then(|trash| move_to_trash(&path, &trash));
+                            (path, result)
+                        })
+                        .collect::<Vec<_>>()
                 })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(_) => this.trashed(&path, window, cx),
-                Err(TrashError::CrossDevice) => this.report(
-                    "This file is on another filesystem. Delete it from a terminal.".to_string(),
-                    window,
-                    cx,
-                ),
-                Err(TrashError::Io(e)) => this.report(e.to_string(), window, cx),
+            let _ = this.update_in(cx, |this, window, cx| {
+                for (path, result) in results {
+                    match result {
+                        Ok(_) => {
+                            this.selected.remove(&path);
+                            this.trashed(&path, window, cx);
+                        }
+                        Err(TrashError::CrossDevice) => this.report(
+                            "This item could not be moved to Trash across filesystems.".into(),
+                            window,
+                            cx,
+                        ),
+                        Err(TrashError::Io(error)) => {
+                            this.report(format!("{}: {error}", path.display()), window, cx)
+                        }
+                    }
+                }
             });
         })
         .detach();
@@ -921,10 +1276,33 @@ impl ExplorerView {
 
     /// Copy the rows into the list and make its selection the model's.
     fn sync_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.pending_reveal.as_ref()
+            && self.model.rows().iter().any(|row| &row.path == path)
+            && let Some(path) = self.pending_reveal.take()
+        {
+            self.select_only(path);
+            if let Some(index) = self.model.selected_index() {
+                self.list.update(cx, |list, cx| {
+                    list.scroll_to_item(IndexPath::new(index), ScrollStrategy::Center, window, cx)
+                });
+            }
+        }
         let rows = self.model.rows().to_vec();
+        let visible: HashSet<_> = rows.iter().map(|row| &row.path).collect();
+        self.selected.retain(|path| visible.contains(path));
+        if self.selected.is_empty()
+            && let Some(index) = self.model.selected_index()
+        {
+            self.selected.insert(rows[index].path.clone());
+        }
+        let drag_selection = Arc::from(self.selected_entries());
+        let selection = self.selected.clone();
         let selected = self.model.selected_index().map(IndexPath::new);
         self.list.update(cx, |list, cx| {
-            list.delegate_mut().rows = rows;
+            let delegate = list.delegate_mut();
+            delegate.rows = rows;
+            delegate.selected = selection;
+            delegate.drag_selection = drag_selection;
             list.set_selected_index(selected, window, cx);
             cx.notify();
         });
@@ -951,14 +1329,176 @@ impl ExplorerView {
         }
     }
 
+    fn select_only(&mut self, path: PathBuf) {
+        self.anchor = Some(path.clone());
+        self.selected.clear();
+        self.selected.insert(path.clone());
+        self.model.select(Some(path));
+    }
+
     fn select_row(&mut self, row: usize) {
-        if let Some(r) = self.model.rows().get(row) {
-            let path = r.path.clone();
-            self.model.select(Some(path));
+        if let Some(row) = self.model.rows().get(row) {
+            self.select_only(row.path.clone());
         }
     }
 
-    /// Click or Enter: toggle a dir, open a file.
+    fn selected_entries(&self) -> Vec<(PathBuf, bool)> {
+        self.model
+            .rows()
+            .iter()
+            .filter(|row| {
+                self.selected.contains(&row.path)
+                    && !row
+                        .path
+                        .ancestors()
+                        .skip(1)
+                        .any(|parent| self.selected.contains(parent))
+            })
+            .map(|row| (row.path.clone(), row.is_dir))
+            .collect()
+    }
+
+    fn select_range(&mut self, index: usize, path: &Path) {
+        let anchor = self
+            .anchor
+            .as_ref()
+            .and_then(|anchor| self.model.rows().iter().position(|row| &row.path == anchor))
+            .unwrap_or(index);
+        self.selected = self.model.rows()[anchor.min(index)..=anchor.max(index)]
+            .iter()
+            .map(|row| row.path.clone())
+            .collect();
+        self.model.select(Some(path.to_path_buf()));
+    }
+
+    fn begin_marquee(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected.clear();
+        self.anchor = None;
+        self.model.select(None);
+        self.marquee = Some(Marquee {
+            origin: position,
+            cursor: position,
+        });
+        self.sync_list(window, cx);
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    fn update_marquee(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(marquee) = self.marquee.as_mut() else {
+            return;
+        };
+        if marquee.cursor == position {
+            return;
+        }
+        marquee.cursor = position;
+        let geometry = self.selection_geometry.borrow();
+        let region = marquee.bounds().intersect(&geometry.viewport);
+        let mut selection = HashSet::new();
+        let mut primary = None;
+        if region.size.width > px(0.) && region.size.height > px(0.) {
+            for (path, bounds) in &geometry.rows {
+                if region.intersects(bounds) {
+                    selection.insert(path.clone());
+                    primary = Some(path.clone());
+                }
+            }
+        }
+        drop(geometry);
+        if self.selected != selection {
+            self.selected = selection;
+            self.anchor = primary.clone();
+            self.model.select(primary);
+            self.sync_list(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn end_marquee(&mut self, cx: &mut Context<Self>) {
+        if self.marquee.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn click_row(
+        &mut self,
+        path: &Path,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.model.rows().iter().position(|row| row.path == path) else {
+            return;
+        };
+        let mods = event.modifiers();
+        if mods.shift {
+            self.select_range(index, path);
+        } else if mods.control || mods.platform {
+            if !self.selected.remove(path) {
+                self.selected.insert(path.to_path_buf());
+            }
+            self.anchor = Some(path.to_path_buf());
+            let primary = if self.selected.contains(path) {
+                Some(path.to_path_buf())
+            } else {
+                self.model
+                    .rows()
+                    .iter()
+                    .find(|row| self.selected.contains(&row.path))
+                    .map(|row| row.path.clone())
+            };
+            self.model.select(primary);
+        } else {
+            self.select_only(path.to_path_buf());
+        }
+        self.sync_list(window, cx);
+        self.focus(window, cx);
+        if event.click_count() == 2 && !mods.shift && !mods.control && !mods.platform {
+            self.confirm(index, window, cx);
+        }
+    }
+
+    pub fn reveal(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if !path.starts_with(self.model.root()) {
+            let Some(parent) = path.parent() else { return };
+            self.set_root(parent.to_path_buf(), cx);
+        }
+        if path
+            .strip_prefix(self.model.root())
+            .ok()
+            .is_some_and(|relative| {
+                relative
+                    .components()
+                    .any(|part| part.as_os_str().as_encoded_bytes().starts_with(b"."))
+            })
+        {
+            self.model.set_show_hidden(true);
+        }
+        for parent in path
+            .ancestors()
+            .skip(1)
+            .take_while(|p| *p != self.model.root())
+            .map(Path::to_path_buf)
+            .collect::<Vec<_>>()
+        {
+            self.model.expand(&parent);
+        }
+        self.pending_reveal = Some(path);
+        self.after_change(window, cx);
+        self.focus(window, cx);
+    }
+
+    /// Enter or double-click toggles a directory or opens a file.
     fn confirm(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(r) = self.model.rows().get(row).cloned() else {
             return;
@@ -982,13 +1522,22 @@ impl ExplorerView {
     }
 
     fn expand(&mut self, _: &act::Expand, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(r) = self.selected_row()
-            && r.is_dir
-            && !r.expanded
+        let Some(row) = self.selected_row().filter(|row| row.is_dir) else {
+            return;
+        };
+        if !row.expanded {
+            self.model.expand(&row.path);
+        } else if let Some(child) = self
+            .model
+            .selected_index()
+            .and_then(|index| self.model.rows().get(index + 1))
+            .filter(|child| child.path.parent() == Some(row.path.as_path()))
         {
-            self.model.expand(&r.path);
-            self.after_change(window, cx);
+            self.select_only(child.path.clone());
+        } else {
+            return;
         }
+        self.after_change(window, cx);
     }
 
     /// Collapse the selected dir; on a file or a closed dir, select the parent.
@@ -999,7 +1548,7 @@ impl ExplorerView {
         } else if let Some(parent) = r.path.parent()
             && self.model.rows().iter().any(|x| x.path == parent)
         {
-            self.model.select(Some(parent.to_path_buf()));
+            self.select_only(parent.to_path_buf());
         } else {
             return;
         }
@@ -1028,99 +1577,155 @@ impl Render for ExplorerView {
             || root.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
-        div()
-            .key_context("Explorer")
-            .track_focus(&self.root_focus)
-            .on_action(cx.listener(|this, _: &act::ToggleHiddenFiles, window, cx| {
-                this.model.toggle_hidden();
-                this.sync_list(window, cx);
-                cx.notify();
-            }))
-            .on_action(cx.listener(Self::expand))
-            .on_action(cx.listener(Self::collapse))
-            .on_action(cx.listener(Self::new_file))
-            .on_action(cx.listener(Self::new_folder))
-            .on_action(cx.listener(Self::rename))
-            .on_action(cx.listener(Self::trash))
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(theme.background)
-            .child(
-                h_flex()
-                    .h(px(HEADER_HEIGHT))
-                    .flex_shrink_0()
-                    .px_3()
-                    .items_center()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.sidebar_foreground)
-                    .gap_2()
-                    .bg(theme.sidebar)
-                    .child(
-                        Icon::new(IconName::FolderOpen)
-                            .small()
-                            .text_color(theme.primary),
-                    )
-                    .child(div().min_w_0().truncate().child(title)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .context_menu({
-                        let view = cx.entity().downgrade();
-                        let workspace = self.workspace.clone();
-                        move |menu, _, _| {
-                            menu.min_w(px(190.))
-                                .item(
-                                    PopupMenuItem::new("Toggle hidden files")
-                                        .icon(Glyph::Eye)
-                                        .on_click({
-                                            let view = view.clone();
-                                            move |_, window, cx| {
-                                                let _ = view.update(cx, |this, cx| {
-                                                    this.toggle_hidden_persist(window, cx)
-                                                });
-                                            }
-                                        }),
-                                )
-                                .separator()
-                                .item(
-                                    PopupMenuItem::new("Move sidebar to left")
-                                        .icon(Glyph::PanelLeft)
-                                        .on_click({
-                                            let workspace = workspace.clone();
-                                            move |_, _, cx| {
-                                                let _ = workspace.update(cx, |ws, cx| {
-                                                    ws.set_sidebar_position(
-                                                        ms_config::SidebarPosition::Left,
-                                                        cx,
-                                                    )
-                                                });
-                                            }
-                                        }),
-                                )
-                                .item(
-                                    PopupMenuItem::new("Move sidebar to right")
-                                        .icon(Glyph::PanelRight)
-                                        .on_click({
-                                            let workspace = workspace.clone();
-                                            move |_, _, cx| {
-                                                let _ = workspace.update(cx, |ws, cx| {
-                                                    ws.set_sidebar_position(
-                                                        ms_config::SidebarPosition::Right,
-                                                        cx,
-                                                    )
-                                                });
-                                            }
-                                        }),
-                                )
-                        }
-                    })
-                    .child(List::new(&self.list).size_full()),
-            )
+        let directory = root.to_path_buf();
+        let view = cx.weak_entity();
+        let geometry = self.selection_geometry.clone();
+        let marquee = self.marquee;
+        let accent = theme.primary;
+        drop_target(
+            div()
+                .id("explorer-root")
+                .key_context("Explorer")
+                .track_focus(&self.root_focus)
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.end_marquee(cx)),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.end_marquee(cx)),
+                )
+                .on_action(cx.listener(|this, _: &act::ToggleHiddenFiles, window, cx| {
+                    this.model.toggle_hidden();
+                    this.sync_list(window, cx);
+                    cx.notify();
+                }))
+                .on_action(cx.listener(Self::expand))
+                .on_action(cx.listener(Self::collapse))
+                .on_action(cx.listener(Self::new_file))
+                .on_action(cx.listener(Self::new_folder))
+                .on_action(cx.listener(Self::rename))
+                .on_action(cx.listener(Self::trash))
+                .on_action(cx.listener(|this, _: &act::SelectAll, window, cx| {
+                    if this.model.selected_index().is_none() {
+                        this.select_row(0);
+                    }
+                    this.selected = this
+                        .model
+                        .rows()
+                        .iter()
+                        .map(|row| row.path.clone())
+                        .collect();
+                    this.sync_list(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &act::Copy, window, cx| {
+                    if let Some(row) = this.selected_row() {
+                        this.copy_file(&row.path, false, window, cx);
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &act::Cut, window, cx| {
+                    if let Some(row) = this.selected_row() {
+                        this.copy_file(&row.path, true, window, cx);
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &act::Paste, window, cx| {
+                    this.paste_path(this.model.target_dir(), false, window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &act::PasteMove, window, cx| {
+                    this.paste_path(this.model.target_dir(), true, window, cx)
+                }))
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(theme.background)
+                .child(
+                    h_flex()
+                        .h(px(HEADER_HEIGHT))
+                        .flex_shrink_0()
+                        .px_3()
+                        .items_center()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.sidebar_foreground)
+                        .gap_2()
+                        .bg(theme.sidebar)
+                        .child(
+                            Icon::new(IconName::FolderOpen)
+                                .small()
+                                .text_color(theme.primary),
+                        )
+                        .child(div().min_w_0().truncate().child(title)),
+                )
+                .child(
+                    div()
+                        .id("explorer-selection-area")
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                let in_row = this
+                                    .selection_geometry
+                                    .borrow()
+                                    .rows
+                                    .iter()
+                                    .any(|(_, bounds)| bounds.contains(&event.position));
+                                if !in_row {
+                                    this.begin_marquee(event.position, window, cx);
+                                }
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                            if event.pressed_button == Some(MouseButton::Left) {
+                                this.update_marquee(event.position, window, cx);
+                            }
+                        }))
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    let mut geometry = geometry.borrow_mut();
+                                    geometry.viewport = bounds;
+                                    geometry.rows.clear();
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                        .child(List::new(&self.list).size_full())
+                        .children(marquee.map(|marquee| {
+                            canvas(
+                                |bounds, _, _| bounds,
+                                move |_, bounds, window, _| {
+                                    let rect = marquee.bounds().intersect(&bounds);
+                                    if rect.size.width > px(0.) && rect.size.height > px(0.) {
+                                        window.paint_quad(fill(rect, accent.opacity(0.15)));
+                                        window.paint_quad(outline(
+                                            rect,
+                                            accent.opacity(0.8),
+                                            BorderStyle::default(),
+                                        ));
+                                    }
+                                },
+                            )
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .size_full()
+                        })),
+                ),
+            view.clone(),
+            directory.clone(),
+        )
+        .context_menu(move |menu, _, cx| {
+            let entry = view
+                .upgrade()
+                .and_then(|view| view.read(cx).selected_row())
+                .map(|row| row.path);
+            explorer_menu(menu, &view, directory.clone(), entry, None)
+        })
     }
 }

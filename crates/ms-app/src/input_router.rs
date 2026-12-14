@@ -1030,6 +1030,23 @@ mod tests {
     }
 
     #[test]
+    fn cocoa_control_characters_do_not_bypass_the_pty_key_encoder() {
+        let terminal = ctx(&["Root", "Workspace", "Terminal"]);
+        assert_eq!(
+            go(gk("", "enter", Some("\n")), &terminal),
+            Route::Write(vec![b'\r'])
+        );
+        assert_eq!(
+            go(gk("s", "enter", Some("\n")), &terminal),
+            Route::Write(vec![b'\n'])
+        );
+        assert_eq!(
+            go(gk("", "tab", Some("\t")), &terminal),
+            Route::Write(vec![b'\t'])
+        );
+    }
+
+    #[test]
     fn grid_focus_with_the_bar_open_still_writes_to_the_pty() {
         // The bar is a sibling of the grid, not an ancestor: focus on the
         // grid gives the plain terminal stack.

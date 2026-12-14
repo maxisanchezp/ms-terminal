@@ -34,6 +34,12 @@ similar = "2"
 smol = "2"
 tree-sitter = "0.26"
 unicode-width = "0.2"
+url = "2"
+which = "8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control"] }
+wl-clipboard-rs = "0.9"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
