@@ -67,6 +67,9 @@ fn cwd_option_is_respected() {
     let dir = tempfile::tempdir().unwrap();
     let mut o = sh("pwd; sleep 1");
     o.cwd = Some(dir.path().to_path_buf());
+    // macOS temp paths (`/var/folders/.../T/...`) are longer than 40 columns
+    // and would wrap onto a second row.
+    o.cols = 200;
     let h = TerminalHandle::spawn(o, || {}).unwrap();
     let want = dir.path().canonicalize().unwrap();
     assert!(wait_until(|| {
