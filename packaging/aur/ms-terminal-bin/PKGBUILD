@@ -1,8 +1,8 @@
 # Maintainer: Maximiliano Sánchez <maxisanchezp@protonmail.com>
 # SPDX-License-Identifier: 0BSD
 pkgname=ms-terminal-bin
-pkgver=0.1.0
-pkgrel=2
+pkgver=0.1.1
+pkgrel=1
 pkgdesc='A graphical terminal emulator and code editor'
 arch=('x86_64')
 url='https://github.com/maxisanchezp/ms-terminal'
@@ -15,7 +15,7 @@ conflicts=('ms-terminal')
 options=('!strip' '!debug')
 source=("ms-terminal-$pkgver-linux-x86_64.tar.gz::$url/releases/download/v$pkgver/ms-terminal-linux-x86_64.tar.gz"
         "ms-terminal-$pkgver-LICENSE::https://raw.githubusercontent.com/maxisanchezp/ms-terminal/v$pkgver/LICENSE")
-sha256sums=('80a21e238af7a18d68fe1ac45f7565aa23cda5148f130a352d891827bbf3f4b4'
+sha256sums=('9c75b1a58f8602b65722faab65d6f760e9be3382eb73e5d4fd0eb20e27895e30'
             '0633f7e9549975acbd9ce66100dbe8ce7d24140abe1ce6d009058a332c962216')
 
 package() {
