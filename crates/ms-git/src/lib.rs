@@ -27,6 +27,8 @@ impl Repo {
     /// (a bare repository or a `.git` directory); every other failure is an
     /// `Err`.
     pub fn discover(git: Git, root: &Path) -> Result<Option<Repo>, GitError> {
+        #[cfg(target_os = "macos")]
+        let git = git.resolve_system_program()?;
         let args: [&OsStr; 3] = [
             OsStr::new("--no-optional-locks"),
             OsStr::new("rev-parse"),

@@ -201,10 +201,10 @@ impl TerminalView {
             }
         });
 
-        // Some shells report directories only at startup. Publish procfs changes
+        // Some shells report directories only at startup. Publish OS cwd changes
         // so an unchanged shell cwd cannot overwrite a foreground tool’s OSC 7.
         let cwd_poll = match &session {
-            Session::Running(handle) if cfg!(target_os = "linux") => {
+            Session::Running(handle) if cfg!(any(target_os = "linux", target_os = "macos")) => {
                 let handle = Arc::downgrade(handle);
                 let mut previous = cwd.clone();
                 Some(cx.spawn(async move |this, cx| {
