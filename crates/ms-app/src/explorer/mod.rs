@@ -301,7 +301,7 @@ impl ExplorerModel {
             return;
         };
         for e in entries {
-            if !self.show_hidden && e.name.as_encoded_bytes().starts_with(b".") {
+            if !self.show_hidden && e.hidden {
                 continue;
             }
             let is_dir = is_dir_kind(e.kind);
@@ -333,6 +333,7 @@ mod tests {
             path: PathBuf::from(dir).join(name),
             kind,
             ignored: false,
+            hidden: name.starts_with('.'),
         }
     }
 
@@ -372,6 +373,19 @@ mod tests {
         m.change_root(p("/other"));
         m.set_listing(&p("/other"), vec![file("/other", ".env")]);
         assert!(m.rows().is_empty());
+    }
+
+    #[test]
+    fn entries_marked_hidden_follow_the_toggle_without_a_dot() {
+        let mut m = ExplorerModel::new(p("/r"));
+        let appdata = DirEntryInfo {
+            hidden: true,
+            ..dir("/r", "AppData")
+        };
+        m.set_listing(&p("/r"), vec![appdata, dir("/r", "Documents")]);
+        assert_eq!(names(&m), ["Documents"]);
+        m.toggle_hidden();
+        assert_eq!(names(&m), ["AppData", "Documents"]);
     }
 
     /// root{src/{main.rs}, Cargo.toml}
