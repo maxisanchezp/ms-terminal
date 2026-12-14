@@ -1,18 +1,34 @@
 //! PTY session handle: spawns a shell, runs reader/writer threads feeding a `TerminalCore`.
 
 use std::collections::{HashMap, VecDeque};
+#[cfg(unix)]
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io;
+#[cfg(unix)]
+use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(unix)]
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::Instant;
 
-use alacritty_terminal::event::{OnResize, WindowSize};
-use alacritty_terminal::tty::{self, Options, Pty, Shell};
+#[cfg(unix)]
+use alacritty_terminal::event::OnResize;
+use alacritty_terminal::event::WindowSize;
+#[cfg(unix)]
+use alacritty_terminal::tty::{self, Pty};
+use alacritty_terminal::tty::{Options, Shell};
+
+#[cfg(windows)]
+mod windows;
 
 use crate::GridSize;
 use crate::core::{TermEvent, TerminalCore};
@@ -45,35 +61,101 @@ fn window_size(size: GridSize) -> WindowSize {
     }
 }
 
+/// PowerShell snippet run via `-Command` (after the user's profile) that makes
+/// the shell report its directory. PowerShell's `cd` changes only its own
+/// location, never the process cwd, and it emits no OSC 7, so the file explorer
+/// could not follow it. The snippet wraps the current `prompt` function (so
+/// custom prompts such as oh-my-posh keep working). It runs the original prompt
+/// first, so that prompt still sees the last command's `$?`, then
+/// writes `ESC ] 7 ; file://<COMPUTERNAME>/<C%3A/percent/encoded/path> BEL` when
+/// the current location is on the `FileSystem` provider. Windows PowerShell 5.1
+/// compatible (no `` `e ``) and free of double quotes so `escape_args` leaves
+/// it intact; `[Console]::Write` keeps it out of the pipeline output.
+#[cfg(any(windows, test))]
+const POWERSHELL_OSC7_SCRIPT: &str = "$global:__ms_prompt=$function:prompt; function global:prompt { $p=& $global:__ms_prompt; $l=$executionContext.SessionState.Path.CurrentLocation; if($l.Provider.Name -eq 'FileSystem'){ [Console]::Write(([char]27)+']7;file://'+$env:COMPUTERNAME+'/'+[uri]::EscapeDataString($l.ProviderPath).Replace('%5C','/')+([char]7)) }; $p }";
+
+/// Default Windows shell: Windows PowerShell with the OSC 7 integration above.
+#[cfg(any(windows, test))]
+fn windows_default_shell() -> (String, Vec<String>) {
+    (
+        "powershell.exe".into(),
+        ["-NoLogo", "-NoExit", "-Command", POWERSHELL_OSC7_SCRIPT]
+            .map(String::from)
+            .into(),
+    )
+}
+
+/// `PATH` with `dir` in front, or `None` if it cannot be represented.
+#[cfg(any(windows, test))]
+fn path_with_first(dir: &std::path::Path, existing: Option<&std::ffi::OsStr>) -> Option<String> {
+    let rest = existing.map(std::env::split_paths).into_iter().flatten();
+    let joined = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(rest)).ok()?;
+    joined.into_string().ok()
+}
+
+/// The directory holding `mst.exe` next to this executable, if it is there.
+/// Windows packages are not installed on a system path, so shells started
+/// here get it in front of their `PATH` and `mst` works without setup.
+#[cfg(windows)]
+fn windows_mst_dir() -> Option<PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    dir.join("mst.exe").is_file().then_some(dir)
+}
+
+fn tty_options(opts: &SpawnOptions) -> Options {
+    let shell = opts.shell.clone();
+    #[cfg(windows)]
+    let shell = shell.or_else(|| Some(windows_default_shell()));
+    #[allow(unused_mut)]
+    let mut env = HashMap::from([
+        ("TERM".into(), "xterm-256color".into()),
+        ("COLORTERM".into(), "truecolor".into()),
+        ("TERM_PROGRAM".into(), "ms-terminal".into()),
+    ]);
+    #[cfg(windows)]
+    if let Some(path) =
+        windows_mst_dir().and_then(|dir| path_with_first(&dir, std::env::var_os("PATH").as_deref()))
+    {
+        env.insert("PATH".into(), path);
+    }
+    Options {
+        shell: shell.map(|(program, args)| Shell::new(program, args)),
+        working_directory: opts.cwd.clone(),
+        drain_on_exit: false,
+        env,
+        #[cfg(windows)]
+        escape_args: true,
+    }
+}
+
 pub struct TerminalHandle {
     core: Arc<Mutex<TerminalCore>>,
+    #[cfg(windows)]
+    session: windows::Session,
+    #[cfg(unix)]
     pty: Arc<Mutex<Option<Pty>>>,
+    #[cfg(unix)]
     reaped: Arc<AtomicBool>,
+    #[cfg(unix)]
     pid: libc::pid_t,
     events: Arc<Mutex<VecDeque<TermEvent>>>,
+    #[cfg(unix)]
     tx: Option<Sender<Vec<u8>>>,
+    #[cfg(unix)]
     reader: Option<JoinHandle<()>>,
+    #[cfg(unix)]
     writer: Option<JoinHandle<()>>,
+    #[cfg(unix)]
     waiter: Option<JoinHandle<()>>,
 }
 
 impl TerminalHandle {
+    #[cfg(unix)]
     pub fn spawn(
         opts: SpawnOptions,
         on_wakeup: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<TerminalHandle> {
-        // alacritty additionally injects ALACRITTY_WINDOW_ID, WINDOWID, USER and HOME.
-        let env = HashMap::from([
-            ("TERM".to_string(), "xterm-256color".to_string()),
-            ("COLORTERM".to_string(), "truecolor".to_string()),
-            ("TERM_PROGRAM".to_string(), "ms-terminal".to_string()),
-        ]);
-        let options = Options {
-            shell: opts.shell.map(|(p, a)| Shell::new(p, a)),
-            working_directory: opts.cwd,
-            drain_on_exit: false,
-            env,
-        };
+        let options = tty_options(&opts);
         let pty = tty::new(
             &options,
             window_size(GridSize::new(opts.cols, opts.rows, 1, 1)),
@@ -184,6 +266,7 @@ impl TerminalHandle {
         })
     }
 
+    #[cfg(unix)]
     pub fn write(&self, bytes: Vec<u8>) {
         if let Some(tx) = &self.tx {
             let _ = tx.send(bytes);
@@ -191,6 +274,7 @@ impl TerminalHandle {
     }
 
     /// Current working directory of the local shell when the OS reports it.
+    #[cfg(unix)]
     pub fn shell_cwd(&self) -> Option<PathBuf> {
         if self.reaped.load(Ordering::Acquire) {
             return None;
@@ -199,6 +283,7 @@ impl TerminalHandle {
         (!self.reaped.load(Ordering::Acquire)).then_some(path)
     }
 
+    #[cfg(unix)]
     pub fn resize(&self, size: GridSize) {
         let size = GridSize::new(size.cols, size.rows, size.cell_width, size.cell_height);
         lock(&self.core).resize(size.cols, size.rows);
@@ -290,6 +375,7 @@ fn process_cwd(pid: libc::pid_t) -> Option<PathBuf> {
     Path::new(path).is_absolute().then(|| PathBuf::from(path))
 }
 
+#[cfg(unix)]
 impl Drop for TerminalHandle {
     /// Returns immediately: the shutdown (SIGHUP, up to 500 ms grace, SIGKILL,
     /// join) runs on a detached "pty-reaper" thread, so closing a tab never
@@ -316,6 +402,7 @@ impl Drop for TerminalHandle {
     }
 }
 
+#[cfg(unix)]
 fn signal_child(pty: &Mutex<Option<Pty>>, pid: libc::pid_t, signal: libc::c_int) {
     let child = lock(pty);
     if child.is_some() {
@@ -325,6 +412,7 @@ fn signal_child(pty: &Mutex<Option<Pty>>, pid: libc::pid_t, signal: libc::c_int)
 }
 
 /// SIGHUP, then SIGKILL after 500 ms, then join the helper threads.
+#[cfg(unix)]
 fn reap(
     pid: libc::pid_t,
     pty: &Mutex<Option<Pty>>,
@@ -353,6 +441,7 @@ fn reap(
     }
 }
 
+#[cfg(unix)]
 fn wait_finished(h: &JoinHandle<()>, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while !h.is_finished() && Instant::now() < deadline {
@@ -369,6 +458,7 @@ fn push_event(q: &Mutex<VecDeque<TermEvent>>, ev: TermEvent) {
     q.push_back(ev);
 }
 
+#[cfg(unix)]
 fn write_all_retry(f: &mut File, mut bytes: &[u8]) -> io::Result<()> {
     while !bytes.is_empty() {
         match f.write(bytes) {
@@ -382,6 +472,7 @@ fn write_all_retry(f: &mut File, mut bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Observe exit without releasing the PID. Pty::drop owns the actual reap.
+#[cfg(unix)]
 fn observe_exit_code(pid: libc::pid_t) -> Option<i32> {
     loop {
         let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
@@ -402,5 +493,49 @@ fn observe_exit_code(pid: libc::pid_t) -> Option<i32> {
         if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
             return None;
         }
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn the_directory_goes_first_and_the_rest_is_kept() {
+        let existing = std::env::join_paths([Path::new("/a"), Path::new("/b")]).unwrap();
+        let joined = path_with_first(Path::new("/app"), Some(&existing)).unwrap();
+        let parts: Vec<_> = std::env::split_paths(&joined).collect();
+        assert_eq!(parts, [Path::new("/app"), Path::new("/a"), Path::new("/b")]);
+    }
+
+    #[test]
+    fn an_unset_path_holds_only_the_directory() {
+        let joined = path_with_first(Path::new("/app"), None).unwrap();
+        assert_eq!(joined, "/app");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_default_shell_is_powershell_with_integration() {
+        let (program, args) = windows_default_shell();
+        assert_eq!(program, "powershell.exe");
+        assert_eq!(&args[..3], ["-NoLogo", "-NoExit", "-Command"]);
+        assert_eq!(args.len(), 4);
+        assert_eq!(args[3], POWERSHELL_OSC7_SCRIPT);
+    }
+
+    #[test]
+    fn powershell_script_survives_arg_escaping_and_is_5_1_safe() {
+        // No double quotes or backslashes: alacritty's escape_args only wraps
+        // the argument in quotes (it contains spaces) and adds nothing inside.
+        assert!(!POWERSHELL_OSC7_SCRIPT.contains(['"', '\\', '`']));
+        assert!(POWERSHELL_OSC7_SCRIPT.contains("[char]27"));
+        assert!(POWERSHELL_OSC7_SCRIPT.contains("[char]7"));
+        assert!(POWERSHELL_OSC7_SCRIPT.contains("'FileSystem'"));
     }
 }

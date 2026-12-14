@@ -22,8 +22,12 @@ pub fn config_dir_from(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) ->
         .then(|| home.join(".config").join(APP_DIR))
 }
 
-/// Config directory for the current process environment.
+/// Config directory for the current process environment: `%APPDATA%` on
+/// Windows, the XDG rules elsewhere.
 pub fn config_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return windows_dir_from(std::env::var_os("APPDATA").as_deref());
+    }
     config_dir_from(
         platform_base("XDG_CONFIG_HOME", "Library/Application Support").as_deref(),
         std::env::var_os("HOME").as_deref(),
@@ -44,12 +48,23 @@ pub fn state_dir_from(xdg_state_home: Option<&OsStr>, home: Option<&OsStr>) -> O
         .then(|| home.join(".local").join("state").join(APP_DIR))
 }
 
-/// State directory for the current process environment.
+/// State directory for the current process environment: `%LOCALAPPDATA%` on
+/// Windows (machine-local, not roamed), the XDG rules elsewhere.
 pub fn state_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return windows_dir_from(std::env::var_os("LOCALAPPDATA").as_deref());
+    }
     state_dir_from(
         platform_base("XDG_STATE_HOME", "Library/Application Support").as_deref(),
         std::env::var_os("HOME").as_deref(),
     )
+}
+
+/// `<base>\\ms-terminal` for a Windows known-folder variable such as
+/// `APPDATA`. An empty or relative value is treated as unset.
+pub fn windows_dir_from(base: Option<&OsStr>) -> Option<PathBuf> {
+    let base = Path::new(base?);
+    base.is_absolute().then(|| base.join(APP_DIR))
 }
 
 fn platform_base(variable: &str, macos_base: &str) -> Option<std::ffi::OsString> {
@@ -104,6 +119,25 @@ mod tests {
         assert_eq!(config_dir_from(None, Some("".as_ref())), None);
         assert_eq!(config_dir_from(None, Some("rel/home".as_ref())), None);
         assert_eq!(config_dir_from(Some("".as_ref()), Some("".as_ref())), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_dirs_use_the_known_folder() {
+        assert_eq!(
+            windows_dir_from(Some(r"C:\Users\u\AppData\Roaming".as_ref())),
+            Some(r"C:\Users\u\AppData\Roaming\ms-terminal".into())
+        );
+        assert_eq!(windows_dir_from(Some("".as_ref())), None);
+        assert_eq!(windows_dir_from(Some("rel".as_ref())), None);
+        assert_eq!(windows_dir_from(None), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_dirs_resolve_on_windows() {
+        assert!(config_dir().is_some_and(|d| d.ends_with("ms-terminal")));
+        assert!(state_dir().is_some_and(|d| d.ends_with("ms-terminal")));
     }
 
     #[test]

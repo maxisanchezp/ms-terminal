@@ -640,12 +640,16 @@ mod tests {
     }
     #[test]
     fn core_emits_cwd_event() {
+        #[cfg(unix)]
+        let (payload, expected) = (&b"\x1b]7;file:///var\x07"[..], "/var");
+        #[cfg(windows)]
+        let (payload, expected) = (&b"\x1b]7;file:///C:/Users\x07"[..], "C:/Users");
         let mut t = core();
-        t.feed(b"\x1b]7;file:///var\x07");
+        t.feed(payload);
         assert!(
             t.take_events()
                 .iter()
-                .any(|e| matches!(e, TermEvent::Cwd(p) if p == std::path::Path::new("/var")))
+                .any(|e| matches!(e, TermEvent::Cwd(p) if p == std::path::Path::new(expected)))
         );
     }
     #[test]

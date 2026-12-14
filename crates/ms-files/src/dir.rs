@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +18,8 @@ pub struct DirEntryInfo {
     pub path: PathBuf,
     pub kind: EntryKind,
     pub ignored: bool,
+    /// A dot name, or on Windows the hidden attribute.
+    pub hidden: bool,
 }
 
 /// Lists the children of `dir`: directories first (symlinks to directories
@@ -48,11 +49,13 @@ pub fn list_dir(dir: &Path) -> io::Result<Vec<DirEntryInfo>> {
         } else {
             EntryKind::File
         };
+        let hidden = name.as_encoded_bytes().starts_with(b".") || has_hidden_attribute(&item);
         entries.push(DirEntryInfo {
             name,
             path,
             kind,
             ignored: false,
+            hidden,
         });
     }
 
@@ -65,13 +68,28 @@ pub fn list_dir(dir: &Path) -> io::Result<Vec<DirEntryInfo>> {
         is_dir_like(b.kind)
             .cmp(&is_dir_like(a.kind))
             .then_with(|| folded(&a.name).cmp(&folded(&b.name)))
-            .then_with(|| a.name.as_bytes().cmp(b.name.as_bytes()))
+            .then_with(|| a.name.as_encoded_bytes().cmp(b.name.as_encoded_bytes()))
     });
     Ok(entries)
 }
 
+/// Windows marks hidden entries with an attribute, not a dot name. The
+/// attributes come with the directory listing, so this does not touch the disk.
+#[cfg(windows)]
+fn has_hidden_attribute(item: &std::fs::DirEntry) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    item.metadata()
+        .is_ok_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0)
+}
+
+#[cfg(not(windows))]
+fn has_hidden_attribute(_: &std::fs::DirEntry) -> bool {
+    false
+}
+
 fn is_hidden_by_us(name: &OsStr) -> bool {
-    let bytes = name.as_bytes();
+    let bytes = name.as_encoded_bytes();
     bytes == b".git" || (bytes.starts_with(b".") && contains(bytes, b".ms-tmp-"))
 }
 
@@ -106,12 +124,42 @@ fn not_ignored_names(dir: &Path) -> HashSet<OsString> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::symlink;
 
     fn names(v: &[DirEntryInfo]) -> Vec<String> {
         v.iter()
             .map(|e| e.name.to_string_lossy().into_owned())
             .collect()
+    }
+
+    fn hidden(v: &[DirEntryInfo], name: &str) -> bool {
+        v.iter().find(|e| e.name == name).unwrap().hidden
+    }
+
+    #[test]
+    fn dot_names_are_hidden() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join(".env"), "").unwrap();
+        fs::write(d.path().join("plain"), "").unwrap();
+        let v = list_dir(d.path()).unwrap();
+        assert!(hidden(&v, ".env"));
+        assert!(!hidden(&v, "plain"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_hidden_attribute_hides_an_entry() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("secret");
+        fs::create_dir(&path).unwrap();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `wide` is a NUL-terminated path.
+        assert_ne!(
+            unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN) },
+            0
+        );
+        assert!(hidden(&list_dir(d.path()).unwrap(), "secret"));
     }
 
     #[test]
@@ -163,8 +211,10 @@ mod tests {
         assert!(!ign("src"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn list_dir_symlink_to_dir_sorts_as_dir_and_is_not_followed_for_kind() {
+        use std::os::unix::fs::symlink;
         let d = tempfile::tempdir().unwrap();
         fs::create_dir(d.path().join("real")).unwrap();
         fs::write(d.path().join("a.txt"), "").unwrap();

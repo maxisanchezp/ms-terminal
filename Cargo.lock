@@ -4182,6 +4182,7 @@ dependencies = [
  "tempfile",
  "tree-sitter",
  "unicode-width",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4202,6 +4203,7 @@ dependencies = [
  "libc",
  "objc2-foundation 0.3.2",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4210,6 +4212,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4237,6 +4240,7 @@ dependencies = [
  "alacritty_terminal",
  "libc",
  "ms-keymap",
+ "polling",
  "tempfile",
 ]
 
@@ -4260,6 +4264,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

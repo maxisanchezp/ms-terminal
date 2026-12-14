@@ -1,4 +1,6 @@
+#[cfg(unix)]
 use std::ffi::OsStr;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
@@ -135,6 +137,7 @@ impl Osc7Scanner {
 }
 
 /// This machine's hostname, or "" if it cannot be read.
+#[cfg(unix)]
 pub fn local_hostname() -> String {
     let mut buf = [0u8; 256];
     // SAFETY: `buf` is valid for `buf.len()` bytes; the last byte is never
@@ -151,6 +154,11 @@ pub fn local_hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
+}
+
+#[cfg(windows)]
+pub fn local_hostname() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
 }
 
 /// Whether an OSC 7 `host` names this machine: empty, `localhost`, or the
@@ -187,7 +195,23 @@ fn parse_payload(payload: &[u8], local_host: &str) -> Option<PathBuf> {
     if decoded.is_empty() {
         return None;
     }
-    Some(PathBuf::from(OsStr::from_bytes(&decoded)))
+    local_file_path(&decoded)
+}
+
+#[cfg(unix)]
+fn local_file_path(bytes: &[u8]) -> Option<PathBuf> {
+    Some(PathBuf::from(OsStr::from_bytes(bytes)))
+}
+
+#[cfg(windows)]
+fn local_file_path(bytes: &[u8]) -> Option<PathBuf> {
+    let decoded = std::str::from_utf8(bytes).ok()?;
+    let path = decoded.strip_prefix('/')?;
+    let drive = path.as_bytes();
+    if !matches!(drive, [letter, b':', b'/', ..] if letter.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some(PathBuf::from(path))
 }
 
 fn percent_decode(input: &[u8]) -> Vec<u8> {
@@ -212,7 +236,7 @@ fn hex(b: u8) -> Option<u8> {
     (b as char).to_digit(16).map(|d| d as u8)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
@@ -374,5 +398,28 @@ mod tests {
         // Whatever the machine is called, it matches itself.
         let name = local_hostname();
         assert!(host_is_local(&name, &name));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn parses_local_drive_paths() {
+        assert_eq!(
+            parse_payload(b"file://localhost/C:/My%20Project", "desktop"),
+            Some(PathBuf::from("C:/My Project"))
+        );
+        assert!(parse_payload(b"file://other/C:/My%20Project", "desktop").is_none());
+    }
+
+    #[test]
+    fn powershell_integration_output_with_spaces() {
+        // Exactly what POWERSHELL_OSC7_SCRIPT writes for `C:\Users\Some User\My Dir`
+        // on a machine named DESKTOP.
+        let bytes = b"\x1b]7;file://DESKTOP/C%3A/Users/Some%20User/My%20Dir\x07";
+        let got = Osc7Scanner::with_local_host("DESKTOP".into()).scan(bytes);
+        assert_eq!(got, vec![PathBuf::from("C:/Users/Some User/My Dir")]);
     }
 }

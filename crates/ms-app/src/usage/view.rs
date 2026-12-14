@@ -131,7 +131,10 @@ impl UsageView {
             reports: None,
             tool: Tool::ClaudeCode,
             show_details: false,
-            home: std::env::var_os("HOME").map(PathBuf::from),
+            home: std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|home| !home.is_empty())
+                .map(PathBuf::from),
             updated_at: None,
             refresh_failed: false,
             in_flight: false,

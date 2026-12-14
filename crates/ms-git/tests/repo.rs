@@ -73,8 +73,8 @@ fn repo_is_send_and_sync() {
 #[test]
 fn editor_base_reads_head_and_handles_missing_or_ignored_paths() {
     let (dir, repo) = repo();
-    let tracked = repo.top().join(":(literal) tracked.txt");
-    let added = repo.top().join(":(literal) new.txt");
+    let tracked = repo.top().join(format!("{MAGIC_PREFIX}tracked.txt"));
+    let added = repo.top().join(format!("{MAGIC_PREFIX}new.txt"));
     let ignored = repo.top().join("ignored.txt");
     fs::write(repo.top().join(".gitignore"), "ignored.txt\n").unwrap();
     fs::write(&tracked, "committed\r\n").unwrap();
@@ -323,12 +323,26 @@ fn https_credential_prompt_does_not_hang() {
     assert!(started.elapsed() < Duration::from_secs(10));
 }
 
+/// A file name that git would read as a glob matching `a.txt` if it were
+/// not passed literally. `*` is not a valid file name on Windows.
+#[cfg(unix)]
+const GLOB_NAME: &str = "*";
+#[cfg(windows)]
+const GLOB_NAME: &str = "[a].txt";
+
+/// A prefix that git would read as pathspec magic; Windows file names cannot
+/// contain `:`, so there it is empty.
+#[cfg(unix)]
+const MAGIC_PREFIX: &str = ":(literal) ";
+#[cfg(windows)]
+const MAGIC_PREFIX: &str = "";
+
 fn two_modified_files(dir: &Path) {
-    fs::write(dir.join("*"), "s1\n").unwrap();
+    fs::write(dir.join(GLOB_NAME), "s1\n").unwrap();
     fs::write(dir.join("a.txt"), "a1\n").unwrap();
-    sh(dir, &["add", "--", "*", "a.txt"]);
+    sh(dir, &["add", "--", GLOB_NAME, "a.txt"]);
     sh(dir, &["commit", "-q", "-m", "init"]);
-    fs::write(dir.join("*"), "s2\n").unwrap();
+    fs::write(dir.join(GLOB_NAME), "s2\n").unwrap();
     fs::write(dir.join("a.txt"), "a2\n").unwrap();
 }
 
@@ -336,9 +350,13 @@ fn two_modified_files(dir: &Path) {
 fn stage_treats_glob_names_literally() {
     let (dir, repo) = repo();
     two_modified_files(dir.path());
-    repo.stage(&[PathBuf::from("*")], None).unwrap();
+    repo.stage(&[PathBuf::from(GLOB_NAME)], None).unwrap();
     let s = repo.status().unwrap();
-    let star = s.entries.iter().find(|e| e.path == Path::new("*")).unwrap();
+    let star = s
+        .entries
+        .iter()
+        .find(|e| e.path == Path::new(GLOB_NAME))
+        .unwrap();
     let a = s
         .entries
         .iter()
@@ -353,9 +371,16 @@ fn discard_treats_glob_names_literally() {
     let (dir, repo) = repo();
     two_modified_files(dir.path());
     let s = repo.status().unwrap();
-    let star = s.entries.iter().find(|e| e.path == Path::new("*")).unwrap();
+    let star = s
+        .entries
+        .iter()
+        .find(|e| e.path == Path::new(GLOB_NAME))
+        .unwrap();
     repo.discard(star, None).unwrap();
-    assert_eq!(fs::read_to_string(dir.path().join("*")).unwrap(), "s1\n");
+    assert_eq!(
+        fs::read_to_string(dir.path().join(GLOB_NAME)).unwrap(),
+        "s1\n"
+    );
     assert_eq!(
         fs::read_to_string(dir.path().join("a.txt")).unwrap(),
         "a2\n"
@@ -366,7 +391,7 @@ fn discard_treats_glob_names_literally() {
 fn diff_treats_glob_names_literally() {
     let (dir, repo) = repo();
     two_modified_files(dir.path());
-    let p = repo.diff(Path::new("*"), DiffSide::Unstaged).unwrap();
+    let p = repo.diff(Path::new(GLOB_NAME), DiffSide::Unstaged).unwrap();
     assert!(
         p.text.contains("+s2") && !p.text.contains("a2"),
         "{}",
