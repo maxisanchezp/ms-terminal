@@ -7,11 +7,17 @@ edition = "2024"
 name = "ms-terminal"
 path = "src/main.rs"
 
+# Windows: ms-terminal.exe is a GUI-subsystem app, so it has no console. `mst`
+# is the console companion that forwards a file to the running instance. On
+# Unix the packaged shell scripts are `mst`; this binary just mirrors them.
+[[bin]]
+name = "mst"
+path = "src/bin/mst.rs"
+
 [dependencies]
 chrono = "0.4"
 gpui-kit = { version = "0.11", features = ["tree-sitter", "tree-sitter-rust", "tree-sitter-toml", "tree-sitter-markdown", "tree-sitter-markdown-inline", "tree-sitter-bash", "tree-sitter-python", "tree-sitter-javascript", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-yaml", "tree-sitter-css", "tree-sitter-html", "tree-sitter-go", "tree-sitter-c", "tree-sitter-cpp", "tree-sitter-diff", "tree-sitter-lua", "tree-sitter-sql"] }
 image = { version = "0.25", default-features = false, features = ["gif", "webp"] }
-libc = "0.2"
 smallvec = "1"
 resvg = { version = "0.46", default-features = false }
 ms-config = { path = "../ms-config" }
@@ -23,12 +29,27 @@ ms-theme = { path = "../ms-theme" }
 ms-term-core = { path = "../ms-term-core" }
 ms-usage = { path = "../ms-usage" }
 notify = "9"
-signal-hook = "0.4"
 serde_json = { version = "1", features = ["preserve_order"] }
 similar = "2"
 smol = "2"
 tree-sitter = "0.26"
 unicode-width = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+signal-hook = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tempfile = "3"

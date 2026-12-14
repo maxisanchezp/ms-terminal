@@ -1,55 +1,42 @@
-use std::fs::OpenOptions;
-use std::io::{Read, Write};
-use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::thread;
-use std::time::{Duration, Instant};
+//! The `mst` file command: forward a file to the running MS Terminal.
+//!
+//! The wire protocol is the same on every platform: one absolute path, one
+//! acknowledgement byte (`1` opened, `0` failed, `2` busy). Only the
+//! transport differs: a Unix socket on Unix, a named pipe on Windows.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[cfg(unix)]
+#[path = "cli/unix.rs"]
+mod transport;
+#[cfg(windows)]
+#[path = "cli/windows.rs"]
+mod transport;
+
+#[allow(unused_imports)] // the `mst` binary only forwards
+pub use transport::start_server;
 
 const MAX_PATH_BYTES: usize = 4096;
 const QUEUE_CAPACITY: usize = 16;
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub struct OpenRequest {
-    pub path: PathBuf,
-    stream: UnixStream,
+/// Why a path could not be forwarded to a running instance.
+#[derive(Debug)]
+pub enum ForwardError {
+    /// Nothing is listening: no instance is running.
+    NoServer(String),
+    Failed(String),
 }
 
-impl OpenRequest {
-    pub fn finish(mut self, opened: bool) {
-        let _ = self.stream.write_all(if opened { b"1" } else { b"0" });
+impl ForwardError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::NoServer(message) | Self::Failed(message) => message,
+        }
     }
-}
-
-fn socket_path() -> Result<PathBuf, String> {
-    let runtime: PathBuf = runtime_directory()?.components().collect();
-    let metadata = std::fs::symlink_metadata(&runtime).map_err(|error| error.to_string())?;
-    if !runtime.is_absolute() || !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err("MST runtime path must be an absolute, real directory".into());
-    }
-    // SAFETY: geteuid has no arguments and returns the process effective UID.
-    if metadata.uid() != unsafe { libc::geteuid() } || metadata.permissions().mode() & 0o077 != 0 {
-        return Err("MST runtime directory must be owned by you and private".into());
-    }
-    Ok(runtime.join("ms-terminal.sock"))
-}
-
-fn runtime_directory() -> Result<PathBuf, String> {
-    if let Some(directory) = std::env::var_os("XDG_RUNTIME_DIR").filter(|path| !path.is_empty()) {
-        return Ok(directory.into());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        return std::env::var_os("TMPDIR")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .ok_or_else(|| "TMPDIR is not set. Start MST from your desktop session.".into());
-    }
-    #[cfg(not(target_os = "macos"))]
-    Err("XDG_RUNTIME_DIR is not set. Start MST from your desktop session.".into())
 }
 
 pub enum Launch {
@@ -69,6 +56,35 @@ pub fn spawn_window(directory: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Resolve the user's file argument into an absolute, canonical regular file.
+pub fn resolve_file(path: OsString) -> Result<PathBuf, String> {
+    let path = std::env::current_dir()
+        .map_err(|error| error.to_string())?
+        .join(PathBuf::from(path));
+    let path = path
+        .canonicalize()
+        .map_err(|error| format!("Could not resolve {}: {error}", path.display()))?;
+    #[cfg(windows)]
+    let path = without_verbatim_prefix(path);
+    if !path.is_file() || path.as_os_str().as_encoded_bytes().len() > MAX_PATH_BYTES {
+        return Err("Expected a regular file with a supported path length".into());
+    }
+    Ok(path)
+}
+
+/// Hand an absolute path to the running instance and wait for its answer.
+pub fn forward(path: &Path) -> Result<(), ForwardError> {
+    match transport::send(path)? {
+        b'1' => Ok(()),
+        b'2' => Err(ForwardError::Failed(
+            "MS Terminal is busy. Try again.".into(),
+        )),
+        _ => Err(ForwardError::Failed(
+            "MS Terminal could not open the file".into(),
+        )),
+    }
+}
+
 pub fn dispatch_cli() -> Result<Launch, String> {
     let mut args = std::env::args_os().skip(1);
     let Some(first) = args.next() else {
@@ -84,163 +100,42 @@ pub fn dispatch_cli() -> Result<Launch, String> {
     if args.next().is_some() {
         return Err("Usage: mst <file>".into());
     }
-    let path = PathBuf::from(path);
-    let path = std::env::current_dir()
-        .map_err(|error| error.to_string())?
-        .join(path);
-    let path = path
-        .canonicalize()
-        .map_err(|error| format!("Could not resolve {}: {error}", path.display()))?;
-    if !path.is_file() || path.as_os_str().as_encoded_bytes().len() > MAX_PATH_BYTES {
-        return Err("Expected a regular file with a supported path length".into());
-    }
-    let mut stream = UnixStream::connect(socket_path()?)
-        .map_err(|error| format!("Could not connect to MST. Is it running? ({error})"))?;
-    stream
-        .set_read_timeout(Some(RESPONSE_TIMEOUT))
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_write_timeout(Some(REQUEST_TIMEOUT))
-        .map_err(|e| e.to_string())?;
-    stream
-        .write_all(path.as_os_str().as_encoded_bytes())
-        .map_err(|error| error.to_string())?;
-    stream
-        .shutdown(std::net::Shutdown::Write)
-        .map_err(|error| error.to_string())?;
-    let mut response = [0];
-    stream
-        .read_exact(&mut response)
-        .map_err(|e| format!("MS Terminal did not acknowledge the request: {e}"))?;
-    match response[0] {
-        b'1' => Ok(Launch::Forwarded),
-        b'2' => Err("MS Terminal is busy. Try again.".into()),
-        _ => Err("MS Terminal could not open the file".into()),
-    }
-}
-
-pub fn start_server() -> Result<Receiver<OpenRequest>, String> {
-    let path = socket_path()?;
-    let server_lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path.with_extension("lock"))
-        .map_err(|error| error.to_string())?;
-    if !server_lock
-        .metadata()
-        .map_err(|error| error.to_string())?
-        .is_file()
-    {
-        return Err("The MST lock path is occupied by a non-regular file".into());
-    }
-    server_lock
-        .try_lock()
-        .map_err(|error| format!("Could not acquire the MST instance lock: {error}"))?;
-    let listener = match UnixListener::bind(&path) {
-        Ok(listener) => listener,
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-            match UnixStream::connect(&path) {
-                Ok(_) => return Err("Another MST instance is already listening".into()),
-                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {}
-                Err(error) => return Err(error.to_string()),
-            }
-            let metadata = std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
-            if !metadata.file_type().is_socket() {
-                return Err("The MST socket path is occupied by a non-socket file".into());
-            }
-            std::fs::remove_file(&path).map_err(|error| error.to_string())?;
-            UnixListener::bind(&path).map_err(|error| error.to_string())?
-        }
-        Err(error) => return Err(error.to_string()),
-    };
-    std::fs::set_permissions(path, PermissionsExt::from_mode(0o600))
-        .map_err(|error| error.to_string())?;
-    let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
-    thread::spawn(move || {
-        accept_files(listener, sender);
-        drop(server_lock);
-    });
-    Ok(receiver)
-}
-
-fn accept_files(listener: UnixListener, sender: SyncSender<OpenRequest>) {
-    for mut stream in listener.incoming().flatten() {
-        if stream.set_write_timeout(Some(REQUEST_TIMEOUT)).is_err() {
-            continue;
-        }
-        let Ok(path) = read_path(&mut stream) else {
-            let _ = stream.write_all(b"0");
-            continue;
-        };
-        match sender.try_send(OpenRequest { path, stream }) {
-            Ok(()) => {}
-            Err(TrySendError::Full(mut request)) => {
-                let _ = request.stream.write_all(b"2");
-            }
-            Err(TrySendError::Disconnected(_)) => return,
-        }
-    }
-}
-
-fn read_path(stream: &mut UnixStream) -> std::io::Result<PathBuf> {
-    let deadline = Instant::now() + REQUEST_TIMEOUT;
-    let mut bytes = Vec::new();
-    let mut chunk = [0; 1024];
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(std::io::ErrorKind::TimedOut.into());
-        }
-        stream.set_read_timeout(Some(remaining))?;
-        let count = stream.read(&mut chunk)?;
-        if count == 0 {
-            break;
-        }
-        if bytes.len() + count > MAX_PATH_BYTES {
-            return Err(std::io::ErrorKind::InvalidData.into());
-        }
-        bytes.extend_from_slice(&chunk[..count]);
-    }
-    let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
-    if !path.is_absolute() {
-        return Err(std::io::ErrorKind::InvalidData.into());
-    }
-    Ok(path)
+    let path = resolve_file(path)?;
+    forward(&path)
+        .map(|()| Launch::Forwarded)
+        .map_err(ForwardError::into_message)
 }
 
 pub fn poll_interval() -> Duration {
     Duration::from_millis(100)
 }
 
-#[cfg(test)]
-mod tests {
+/// `canonicalize` yields `\\?\C:\...`; hand people the path they know.
+#[cfg(windows)]
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(rest)
+            if rest.len() < 260
+                && matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) =>
+        {
+            PathBuf::from(rest)
+        }
+        _ => path,
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
     use super::*;
 
     #[test]
-    fn validates_absolute_paths_and_acknowledges_the_open_request() {
-        let (mut client, mut server) = UnixStream::pair().unwrap();
-        client.write_all("/tmp/espacios y á".as_bytes()).unwrap();
-        client.shutdown(std::net::Shutdown::Write).unwrap();
-        let path = read_path(&mut server).unwrap();
-        assert_eq!(path, PathBuf::from("/tmp/espacios y á"));
-        OpenRequest {
-            path,
-            stream: server,
-        }
-        .finish(true);
-        let mut status = [0];
-        client.read_exact(&mut status).unwrap();
-        assert_eq!(status, *b"1");
-
-        let (mut client, mut server) = UnixStream::pair().unwrap();
-        client.write_all(b"relative.txt").unwrap();
-        client.shutdown(std::net::Shutdown::Write).unwrap();
+    fn drops_the_verbatim_prefix_only_for_plain_drive_paths() {
+        let plain = |text: &str| without_verbatim_prefix(PathBuf::from(text));
+        assert_eq!(plain(r"\\?\C:\a\b.txt"), PathBuf::from(r"C:\a\b.txt"));
         assert_eq!(
-            read_path(&mut server).unwrap_err().kind(),
-            std::io::ErrorKind::InvalidData
+            plain(r"\\?\UNC\srv\share\a"),
+            PathBuf::from(r"\\?\UNC\srv\share\a")
         );
+        assert_eq!(plain(r"C:\a"), PathBuf::from(r"C:\a"));
     }
 }
