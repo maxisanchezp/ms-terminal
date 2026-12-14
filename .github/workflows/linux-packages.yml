@@ -47,7 +47,7 @@ jobs:
           install -m755 target/release/ms-terminal package-root/usr/bin/ms-terminal
           install -m755 scripts/mst package-root/usr/bin/mst
           install -m644 packaging/linux/ms-terminal.desktop package-root/usr/share/applications/ms-terminal.desktop
-          install -Dm644 packaging/linux/ms-terminal.png package-root/usr/share/icons/hicolor/512x512/apps/ms-terminal.png
+          scripts/install-icons package-root/usr/share
       - name: Validate desktop entry and linked libraries
         run: |
           desktop-file-validate package-root/usr/share/applications/ms-terminal.desktop

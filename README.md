@@ -1,5 +1,10 @@
 # MS Terminal
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/branding/ms-terminal-wordmark-dark.svg">
+  <img alt="MS Terminal" width="285" src="assets/branding/ms-terminal-wordmark-light.svg">
+</picture>
+
 MS Terminal is an open-source desktop workspace that combines a terminal emulator with a lightweight code editor. It is built in Rust and is intended for people who want a focused place to work with shell sessions, project files, and Git changes.
 
 The project is under active development. Features and platform support may change as the application matures.

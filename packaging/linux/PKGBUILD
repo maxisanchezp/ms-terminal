@@ -20,6 +20,6 @@ package() {
   install -Dm755 target/release/ms-terminal "$pkgdir/usr/bin/ms-terminal"
   install -Dm755 scripts/mst "$pkgdir/usr/bin/mst"
   install -Dm644 packaging/linux/ms-terminal.desktop "$pkgdir/usr/share/applications/ms-terminal.desktop"
-  install -Dm644 packaging/linux/ms-terminal.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/ms-terminal.png"
+  scripts/install-icons "$pkgdir/usr/share"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

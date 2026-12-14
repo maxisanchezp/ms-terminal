@@ -1779,12 +1779,7 @@ impl Render for Workspace {
                                     .right_0()
                                     .flex()
                                     .justify_center()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("MS Terminal"),
-                                    ),
+                                    .child(crate::branding::title("MS Terminal")),
                             )
                             .child(div().flex_1().flex().justify_end().when(right, |this| {
                                 this.child(

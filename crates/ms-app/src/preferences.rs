@@ -57,6 +57,7 @@ pub fn open(existing: &mut Option<AnyWindowHandle>, owner: &Window, cx: &mut App
         window_min_size: Some(size(px(360.), px(320.))),
         window_decorations: Some(WindowDecorations::Client),
         app_id: Some("ms-terminal".into()),
+        icon: crate::branding::window_icon(),
         ..TitleBar::window_options()
     };
     let (handle, _) = gpui_kit::open_window(options, cx, |window, cx| {
@@ -343,7 +344,7 @@ impl Render for Preferences {
         };
         v_flex()
             .size_full()
-            .child(TitleBar::new().child("Settings"))
+            .child(TitleBar::new().child(crate::branding::title("Settings")))
             .child(div().px_5().py_3().child(tabs))
             .child(
                 v_flex()

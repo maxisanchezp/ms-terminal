@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+data_dir=${1:?usage: install-icons DATA_DIR}
+assets="$(dirname "$0")/../assets/branding"
+for size in 16 32 48 64 128 256 512; do
+    install -Dm644 "$assets/png/ms-terminal-$size.png" \
+        "$data_dir/icons/hicolor/${size}x${size}/apps/ms-terminal.png"
+done
+install -Dm644 "$assets/ms-terminal.svg" "$data_dir/icons/hicolor/scalable/apps/ms-terminal.svg"

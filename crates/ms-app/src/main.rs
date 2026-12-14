@@ -1,5 +1,6 @@
 mod actions;
 mod app_state;
+mod branding;
 mod cli;
 mod dock_tabs;
 mod editor;
@@ -102,6 +103,7 @@ fn main() {
                 window_min_size: Some(size(px(480.), px(300.))),
                 window_decorations: Some(WindowDecorations::Client),
                 app_id: Some("ms-terminal".into()),
+                icon: branding::window_icon(),
                 ..TitleBar::window_options()
             };
             let (window, workspace) = gpui_kit::open_window(options, cx, |window, cx| {
