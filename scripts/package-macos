@@ -39,6 +39,9 @@ for size in 16 32 128 256 512; do
     fi
 done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/ms-terminal.icns"
-# This signature is for internal testing. Distribution needs Developer ID and notarization.
+# Ad-hoc signatures: Apple Silicon needs one to run the app; Gatekeeper still
+# asks users to approve the first launch (no Developer ID or notarization).
+# Nested code is signed before the bundle that seals it.
+codesign --force --sign - "$app/Contents/MacOS/mst"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
