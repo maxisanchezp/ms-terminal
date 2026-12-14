@@ -66,6 +66,7 @@ pub struct Settings {
     pub terminal_font_size: f32,
     pub scrollback_lines: usize,
     pub cursor_blink: bool,
+    pub allow_osc52_write: bool,
     pub usage: UsageSettings,
     pub editor: EditorSettings,
 }
@@ -82,6 +83,7 @@ impl Default for Settings {
             terminal_font_size: 14.0,
             scrollback_lines: 10_000,
             cursor_blink: true,
+            allow_osc52_write: false,
             usage: UsageSettings::default(),
             editor: EditorSettings::default(),
         }

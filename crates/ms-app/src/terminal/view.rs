@@ -320,7 +320,9 @@ impl TerminalView {
             match event {
                 TermEvent::Title(t) => self.set_title(Some(t.into()), window, cx),
                 TermEvent::ResetTitle => self.set_title(None, window, cx),
-                TermEvent::ClipboardStore(text) => {
+                TermEvent::ClipboardStore(text)
+                    if cx.global::<AppState>().settings.get().allow_osc52_write =>
+                {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
                 TermEvent::ChildExit(_) => {
@@ -331,7 +333,10 @@ impl TerminalView {
                     cx.emit(TerminalViewEvent::Exited);
                 }
                 TermEvent::Cwd(path) => self.set_cwd(path, cx),
-                TermEvent::Bell | TermEvent::PtyWrite(_) | TermEvent::Wakeup => {}
+                TermEvent::Bell
+                | TermEvent::PtyWrite(_)
+                | TermEvent::Wakeup
+                | TermEvent::ClipboardStore(_) => {}
             }
         }
     }

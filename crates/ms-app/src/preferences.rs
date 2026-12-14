@@ -311,6 +311,12 @@ impl Render for Preferences {
                 .into_any_element(),
             Page::Terminal => v_flex()
                 .gap_2()
+                .child(toggle(
+                    "Allow programs to write to the clipboard (OSC 52)",
+                    None,
+                    "allow_osc52_write",
+                    s.allow_osc52_write,
+                ))
                 .child(choice(
                     "Font size",
                     None,

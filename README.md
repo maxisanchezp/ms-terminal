@@ -69,6 +69,10 @@ Release checksums are published in `SHA256SUMS` alongside the downloads.
 
 Application settings and user themes are stored in the platform's standard configuration directory. User themes can be added to the `themes` subdirectory. The command palette and Settings window expose additional customization options.
 
+Terminal programs can write to the desktop clipboard through OSC 52 only when
+**Allow programs to write to the clipboard (OSC 52)** is enabled in Terminal
+settings. Clipboard reads through OSC 52 are disabled.
+
 ## License
 
 MS Terminal is distributed under the MIT License. See [LICENSE](LICENSE).
