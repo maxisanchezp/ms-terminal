@@ -7,6 +7,7 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::image_decode::ViewerAsset;
 use crate::actions::workspace::{FontLarger, FontReset, FontSmaller};
 
 const INSET: Pixels = px(12.);
@@ -100,8 +101,8 @@ impl Focusable for ImageViewer {
 
 impl Render for ImageViewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let decoded = self.image.clone().use_render_image(window, cx);
-        if let Some(image) = &decoded {
+        let decoded = window.use_asset::<ViewerAsset>(&self.image, cx);
+        if let Some(Ok(image)) = &decoded {
             self.dimensions = image.size(0).map(|n| px(n.0 as f32));
         }
         let viewport = self.viewport.get().size;
@@ -134,7 +135,7 @@ impl Render for ImageViewer {
         };
 
         let preview = match decoded {
-            Some(image) => img(image)
+            Some(Ok(image)) => img(image)
                 .id("image")
                 .absolute()
                 .left(origin.x)
@@ -143,18 +144,15 @@ impl Render for ImageViewer {
                 .h(image_size.height)
                 .object_fit(ObjectFit::Contain)
                 .into_any_element(),
-            None => img(self.image.clone())
-                .id("image-loading")
+            state => div()
                 .absolute()
                 .size_full()
-                .with_fallback(|| {
-                    div()
-                        .flex()
-                        .size_full()
-                        .items_center()
-                        .justify_center()
-                        .child("Could not display this image.")
-                        .into_any_element()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(match state {
+                    Some(Err(message)) => message,
+                    _ => "Loading image…".into(),
                 })
                 .into_any_element(),
         };

@@ -44,7 +44,7 @@ fn main() {
         }
     };
     let open_requests = primary
-        .then(|| cli::start_server())
+        .then(cli::start_server)
         .and_then(|result| match result {
             Ok(receiver) => Some(receiver),
             Err(message) => {
@@ -124,15 +124,27 @@ fn main() {
                 cx.spawn(async move |cx| {
                     loop {
                         cx.background_executor().timer(cli::poll_interval()).await;
-                        let Ok(path) = requests.try_recv() else {
+                        let Ok(request) = requests.try_recv() else {
                             continue;
                         };
                         cx.update(|cx| {
-                            let _ = window.update(cx, |_, window, cx| {
-                                let _ = workspace.update(cx, |workspace, cx| {
-                                    workspace.open_file(&path, None, window, cx);
-                                });
-                            });
+                            let opened = request.path.is_file()
+                                && window
+                                    .update(cx, |_, window, cx| {
+                                        workspace
+                                            .update(cx, |workspace, cx| {
+                                                workspace.open_file(
+                                                    &request.path,
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                );
+                                                window.activate_window();
+                                            })
+                                            .is_ok()
+                                    })
+                                    .unwrap_or(false);
+                            request.finish(opened);
                         });
                     }
                 })
