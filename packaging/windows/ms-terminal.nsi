@@ -65,9 +65,9 @@ Section "MS Terminal"
   ${EndSwitch}
 
   SetOutPath "$INSTDIR"
-  File /oname=ms-terminal.exe "${BIN_DIR}/ms-terminal.exe"
-  File /oname=mst.exe "${BIN_DIR}/mst.exe"
-  File /oname=LICENSE "../../LICENSE"
+  File /oname=ms-terminal.exe "${APP_EXE}"
+  File /oname=mst.exe "${MST_EXE}"
+  File /oname=LICENSE "${LICENSE_FILE}"
   ClearErrors
   WriteUninstaller "$INSTDIR\uninstall.exe"
   ; Keep the variable in the shared shortcut so it resolves for the user launching it.
