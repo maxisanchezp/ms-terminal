@@ -1,0 +1,40 @@
+name: Report a bug
+description: Tell us about something that is broken in MS Terminal.
+labels: [bug]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating system
+      options:
+        - Linux
+        - macOS
+        - Windows
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: MS Terminal version
+      description: Enter the version, commit, or GitHub Actions build link.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened?
+      description: Describe what you saw and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the steps that trigger the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Screenshots, logs, or other details
+      description: Issues are public. Remove secrets and private information before sharing logs or screenshots.

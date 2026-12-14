@@ -80,12 +80,15 @@ On Linux, `./scripts/install-launcher` builds and installs the app, desktop laun
 
 Use **Settings** or the command palette to customize the app. Add user themes in the `themes` subdirectory of the configuration folder.
 
+## Feedback
+
+- [Report a bug](https://github.com/maxisanchezp/ms-terminal/issues/new?template=bug_report.yml)
+- [Suggest an improvement](https://github.com/maxisanchezp/ms-terminal/issues/new?template=feature_request.yml)
+
 ## License
 
 MS Terminal is distributed under the MIT License. See [LICENSE](LICENSE).
 
 ## Contributing
-
-Bug reports, questions, and contributions are welcome. Please include your operating system, steps to reproduce the issue, and relevant logs when reporting a problem.
 
 For a high-level description of the codebase, see [Project overview](docs/project-overview.md).

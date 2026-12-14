@@ -1,0 +1,18 @@
+name: Suggest an improvement
+description: Share an idea for improving MS Terminal.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe your workflow and where you run into difficulty.
+    validations:
+      required: true
+  - type: textarea
+    id: improvement
+    attributes:
+      label: What change would help?
+      description: Describe the feature or behavior that would make your workflow easier.
+    validations:
+      required: true
