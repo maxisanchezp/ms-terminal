@@ -19,7 +19,9 @@ use gpui_kit::component::input::{
     IndentInline, Input, InputEvent, InputState, MoveDown, OutdentInline,
 };
 use gpui_kit::component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
-use gpui_kit::component::{ActiveTheme as _, IconName, IndexPath, Selectable as _, Sizable as _};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _,
+};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 use ms_search::{SearchQuery, list_files, search};
@@ -27,6 +29,7 @@ use ms_search::{SearchQuery, list_files, search};
 use super::stream::{Batch, MAX_BATCH_HITS, Msg, drain_batch};
 use super::{CaseMode, Grouped, Status, split_for_display, status_text};
 use crate::app_state::AppState;
+use crate::file_icon;
 use crate::metrics::cached_mono_family;
 use crate::picker::QueryTracker;
 
@@ -36,8 +39,8 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 /// Messages in flight between the search thread and the UI. A full channel
 /// makes the thread wait, so memory stays bounded.
 const CHANNEL_CAPACITY: usize = 2048;
-const ROW_HEIGHT: f32 = 22.0;
-const HEADER_HEIGHT: f32 = 26.0;
+const ROW_HEIGHT: f32 = 26.0;
+const HEADER_HEIGHT: f32 = 32.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProjectSearchEvent {
@@ -112,28 +115,59 @@ impl ListDelegate for Rows {
         cx: &mut Context<ListState<Self>>,
     ) -> Option<impl IntoElement> {
         let (path, rows) = self.grouped.groups().get(section)?;
+        let theme = cx.theme();
+        let filename = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let directory = path.parent().filter(|path| !path.as_os_str().is_empty());
         Some(
             h_flex()
                 .w_full()
                 .h(px(HEADER_HEIGHT))
-                .px_3()
+                .px_4()
                 .gap_2()
                 .items_center()
                 .overflow_hidden()
                 .whitespace_nowrap()
+                .bg(theme.sidebar)
+                .border_b_1()
+                .border_color(theme.border)
+                .child(file_icon::file(path, false, cx))
                 .child(
-                    div()
+                    h_flex()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(path.display().to_string()),
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .max_w(relative(1.))
+                                .truncate()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(filename),
+                        )
+                        .children(directory.map(|path| {
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(path.display().to_string())
+                        })),
                 )
                 .child(
                     div()
                         .flex_shrink_0()
+                        .px_2()
+                        .py_px()
+                        .rounded_sm()
+                        .bg(theme.muted)
                         .text_xs()
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(theme.muted_foreground)
                         .child(rows.len().to_string()),
                 ),
         )
@@ -153,7 +187,8 @@ impl ListDelegate for Rows {
             ListItem::new(("hit", flat)).child(
                 h_flex()
                     .w_full()
-                    .h(px(ROW_HEIGHT))
+                    .h(px(ROW_HEIGHT.max(self.font_size + 10.)))
+                    .px_2()
                     .gap_3()
                     .items_center()
                     .overflow_hidden()
@@ -161,8 +196,13 @@ impl ListDelegate for Rows {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .min_w(px(56.))
+                            .w(px(62.))
+                            .pr_2()
+                            .border_r_1()
+                            .border_color(theme.border)
+                            .font_family(self.font.clone())
                             .text_xs()
+                            .text_right()
                             .text_color(theme.muted_foreground)
                             .child(format!("{}:{}", hit.line, hit.col)),
                     )
@@ -173,7 +213,13 @@ impl ListDelegate for Rows {
                             .font_family(self.font.clone())
                             .text_size(px(self.font_size))
                             .child(before)
-                            .child(div().text_color(theme.primary).child(matched))
+                            .children((!matched.is_empty()).then(|| {
+                                div()
+                                    .rounded_sm()
+                                    .bg(theme.primary.opacity(0.20))
+                                    .text_color(theme.foreground)
+                                    .child(matched)
+                            }))
                             .child(after),
                     ),
             ),
@@ -536,42 +582,107 @@ impl Render for ProjectSearchView {
         let toolbar = h_flex()
             .w_full()
             .gap_2()
-            .px_3()
+            .px_4()
             .py_2()
+            .items_center()
+            .bg(theme.sidebar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.query).prefix(Icon::new(IconName::Search).small())),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .p_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
+                    .child(
+                        Button::new("case")
+                            .label(case.label())
+                            .ghost()
+                            .xsmall()
+                            .selected(case != CaseMode::Smart)
+                            .accessibility_label(case.tooltip())
+                            .tooltip(case.tooltip())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.case = this.case.next();
+                                this.rerun(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("regex")
+                            .label(".*")
+                            .ghost()
+                            .xsmall()
+                            .selected(self.regex)
+                            .accessibility_label("Use regular expressions")
+                            .tooltip(if self.regex {
+                                "Regular expression: on"
+                            } else {
+                                "Regular expression: off"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.regex = !this.regex;
+                                this.rerun(window, cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                Button::new("run-search")
+                    .label("Search")
+                    .primary()
+                    .small()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let query = this.query.read(cx).value().to_string();
+                        this.run(query, window, cx);
+                    })),
+            );
+        let root_name = self
+            .root
+            .file_name()
+            .unwrap_or(self.root.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let status = h_flex()
+            .px_4()
+            .py_1()
+            .min_h(px(30.))
+            .gap_3()
             .items_center()
             .border_b_1()
             .border_color(border)
-            .child(div().flex_1().min_w_0().child(Input::new(&self.query)))
+            .text_xs()
             .child(
-                Button::new("case")
-                    .label(case.label())
-                    .ghost()
-                    .small()
-                    .selected(case != CaseMode::Smart)
-                    .tooltip(case.tooltip())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.case = this.case.next();
-                        this.rerun(window, cx);
-                        cx.notify();
-                    })),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(status_colour)
+                    .child(status_text(&self.status)),
             )
             .child(
-                Button::new("regex")
-                    .label(".*")
-                    .ghost()
-                    .small()
-                    .selected(self.regex)
-                    .tooltip(if self.regex {
-                        "Regular expression: on"
-                    } else {
-                        "Regular expression: off"
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.regex = !this.regex;
-                        this.rerun(window, cx);
-                        cx.notify();
-                    })),
+                h_flex()
+                    .gap_1()
+                    .min_w_0()
+                    .max_w(relative(0.45))
+                    .items_center()
+                    .text_color(theme.muted_foreground)
+                    .child(Icon::new(IconName::FolderOpen).xsmall().flex_shrink_0())
+                    .child(div().min_w_0().truncate().child(root_name)),
             );
+        let empty_hint = match self.status {
+            Status::Idle => Some("Enter a query to search the current folder."),
+            Status::Done { hits: 0, .. } => {
+                Some("Try a different query or change the search options.")
+            }
+            _ => None,
+        };
 
         v_flex()
             .id("project-search")
@@ -607,15 +718,18 @@ impl Render for ProjectSearchView {
                     .size_full(),
             )
             .child(toolbar)
-            .child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .h(px(24.))
+            .child(status)
+            .children(empty_hint.map(|hint| {
+                h_flex()
+                    .px_4()
+                    .py_5()
+                    .gap_2()
+                    .items_center()
                     .text_sm()
-                    .text_color(status_colour)
-                    .child(status_text(&self.status)),
-            )
+                    .text_color(theme.muted_foreground)
+                    .child(Icon::new(IconName::Search).small().flex_shrink_0())
+                    .child(hint)
+            }))
             .child(
                 div()
                     .flex_1()

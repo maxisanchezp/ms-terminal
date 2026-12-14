@@ -28,5 +28,5 @@ pub use limits::{LimitStatus, limit_status, window_label};
 pub use model::{Availability, LimitWindow, Tokens, Tool, UsageRecord};
 pub use opencode::OpenCodeProvider;
 pub use provider::Provider;
-pub use summary::{DayPoint, Row, Summary, summarize};
+pub use summary::{DayPoint, ModelRow, Row, Summary, summarize};
 pub use tail::{TailOutcome, TailState, read_appended};

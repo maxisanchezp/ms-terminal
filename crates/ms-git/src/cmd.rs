@@ -88,6 +88,56 @@ impl Git {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn resolve_system_program(mut self) -> Result<Self, GitError> {
+        if self.program != Path::new("git") {
+            return Ok(self);
+        }
+        let override_path = self.env.iter().rev().find(|(key, _)| key == "PATH");
+        let paths = override_path
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var_os("PATH"));
+        let from_path = which::which_in_global("git", paths)
+            .ok()
+            .and_then(|mut found| found.next());
+        if let Some(path) = from_path
+            .as_ref()
+            .filter(|path| path.as_path() != Path::new("/usr/bin/git"))
+        {
+            self.program = path.clone();
+            return Ok(self);
+        }
+
+        if let Some(path) = from_path {
+            // Apple's shim starts the installer when no developer tools are active.
+            // xcode-select can check without opening that dialog.
+            let mut select = Command::new("/usr/bin/xcode-select");
+            select
+                .arg("--print-path")
+                .envs(self.env.iter().map(|(key, value)| (key, value)));
+            if select.output()?.status.success() {
+                self.program = path;
+                return Ok(self);
+            }
+        }
+
+        // Finder launches can lack Homebrew or MacPorts on PATH.
+        if override_path.is_none()
+            && let Some(path) = [
+                "/opt/homebrew/bin/git",
+                "/usr/local/bin/git",
+                "/opt/local/bin/git",
+            ]
+            .into_iter()
+            .find_map(|path| which::which_global(path).ok())
+        {
+            self.program = path;
+            return Ok(self);
+        }
+
+        Err(GitError::NotInstalled)
+    }
+
     pub fn with_env(mut self, k: impl Into<OsString>, v: impl Into<OsString>) -> Git {
         self.env.push((k.into(), v.into()));
         self

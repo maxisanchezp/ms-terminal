@@ -339,6 +339,17 @@ impl Workspace {
                     this.dock.update(cx, |_, cx| cx.notify());
                     this.git_panel.update(cx, |p, cx| p.refresh(window, cx));
                 }
+                EditorViewEvent::RevealInExplorer => {
+                    this.sidebar_return = Some(Item::Editor(editor.clone()).id());
+                    this.sidebar_shown = Some(SidebarKind::Explorer);
+                    this.sidebar.update(cx, |sidebar, cx| {
+                        sidebar.set_shown(Some(SidebarKind::Explorer), window, cx)
+                    });
+                    let path = editor.read(cx).path().to_path_buf();
+                    this.explorer
+                        .update(cx, |explorer, cx| explorer.reveal(path, window, cx));
+                    cx.notify();
+                }
                 // The tab's close button or middle click.
                 EditorViewEvent::CloseRequested => {
                     this.request_close(&Item::Editor(editor.clone()), window, cx)
@@ -601,23 +612,30 @@ impl Workspace {
         }
         self.set_search_directory(dir.clone(), window, cx);
         self.sidebar_directory_task = cx.spawn_in(window, async move |this, cx| {
-            let result = cx
+            let root = cx
                 .background_executor()
-                .spawn(async move {
-                    let root = dir.canonicalize().ok().filter(|p| p.is_dir())?;
-                    let repo = ms_git::Repo::discover(ms_git::Git::system(), &root);
-                    Some((root, repo))
-                })
+                .spawn(async move { dir.canonicalize().ok().filter(|p| p.is_dir()) })
                 .await;
-            if let Some((root, repo)) = result {
-                let _ = this.update_in(cx, |this, window, cx| {
+            let Some(root) = root else { return };
+            if this
+                .update_in(cx, |this, _, cx| {
                     this.explorer
                         .update(cx, |e, cx| e.set_root(root.clone(), cx));
-                    this.git_panel.update(cx, |panel, cx| {
-                        panel.follow_directory(root, repo, window, cx)
-                    });
-                });
+                })
+                .is_err()
+            {
+                return;
             }
+            let directory = root.clone();
+            let repo = cx
+                .background_executor()
+                .spawn(async move { ms_git::Repo::discover(ms_git::Git::system(), &directory) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.git_panel.update(cx, |panel, cx| {
+                    panel.follow_directory(root, repo, window, cx)
+                });
+            });
         });
     }
 

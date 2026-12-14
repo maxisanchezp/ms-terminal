@@ -81,6 +81,7 @@ impl Render for Sidebar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let workspace = self.workspace.clone();
+        let explorer = self.explorer.downgrade();
         let body = match self.kind {
             SidebarKind::Explorer => self.explorer.clone().into_any_element(),
             SidebarKind::Git => self.git.clone().into_any_element(),
@@ -92,7 +93,18 @@ impl Render for Sidebar {
             .context_menu(move |menu, _, _| {
                 let left = workspace.clone();
                 let right = workspace.clone();
+                let explorer = explorer.clone();
                 menu.min_w(px(190.))
+                    .item(
+                        PopupMenuItem::new("Reveal in File Explorer")
+                            .icon(Glyph::FolderOpen)
+                            .on_click(move |_, _, cx| {
+                                if let Some(explorer) = explorer.upgrade() {
+                                    explorer.read(cx).open_folder_in_system(cx);
+                                }
+                            }),
+                    )
+                    .separator()
                     .item(
                         PopupMenuItem::new("Move sidebar to left")
                             .icon(Glyph::PanelLeft)

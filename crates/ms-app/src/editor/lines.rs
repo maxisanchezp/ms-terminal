@@ -1,0 +1,117 @@
+use std::ops::Range;
+
+use gpui_kit::component::RopeExt as _;
+use gpui_kit::component::input::Rope;
+
+pub(super) enum LineCommand {
+    DuplicateUp,
+    DuplicateDown,
+    MoveUp,
+    MoveDown,
+    Delete,
+}
+
+pub(super) struct LineEdit {
+    pub range: Range<usize>,
+    pub text: String,
+    pub selection: Range<usize>,
+}
+
+impl LineCommand {
+    pub(super) fn edit(self, buffer: &Rope, selection: Range<usize>) -> Option<LineEdit> {
+        let first = buffer.offset_to_position(selection.start).line as usize;
+        let last = buffer.offset_to_position(selection.end).line as usize;
+        // A selection ending at column one excludes the line at that endpoint.
+        let last = if !selection.is_empty() && selection.end == buffer.line_start_offset(last) {
+            last - 1
+        } else {
+            last
+        };
+        let start = buffer.line_start_offset(first);
+        let end = buffer.line_end_offset(last);
+        let has_next = last + 1 < buffer.lines_len();
+        let block = || buffer.slice(start..end);
+        let shift = |destination: usize| {
+            destination + (selection.start - start)..destination + (selection.end - start)
+        };
+
+        let (range, text, selection) = match self {
+            Self::DuplicateUp => (start..start, format!("{}\n", block()), selection),
+            Self::DuplicateDown => (end..end, format!("\n{}", block()), shift(end + 1)),
+            Self::MoveUp if first > 0 => {
+                let previous = buffer.line_start_offset(first - 1);
+                let line = buffer.slice_line(first - 1);
+                (
+                    previous..end,
+                    format!("{}\n{line}", block()),
+                    shift(previous),
+                )
+            }
+            Self::MoveDown if has_next => {
+                let next = buffer.line_end_offset(last + 1);
+                let line = buffer.slice_line(last + 1);
+                (
+                    start..next,
+                    format!("{line}\n{}", block()),
+                    shift(start + line.len() + 1),
+                )
+            }
+            Self::Delete => {
+                let range = if has_next {
+                    start..buffer.line_start_offset(last + 1)
+                } else {
+                    start.saturating_sub(1)..end
+                };
+                let cursor = range.start;
+                (range, String::new(), cursor..cursor)
+            }
+            _ => return None,
+        };
+        Some(LineEdit {
+            range,
+            text,
+            selection,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apply(
+        command: LineCommand,
+        original: &str,
+        selection: Range<usize>,
+    ) -> (String, Range<usize>) {
+        let edit = command.edit(&Rope::from(original), selection).unwrap();
+        let mut text = original.to_string();
+        text.replace_range(edit.range, &edit.text);
+        (text, edit.selection)
+    }
+
+    #[test]
+    fn duplicates_selected_lines_and_keeps_the_selection_on_the_copy() {
+        use LineCommand::*;
+        assert_eq!(
+            apply(DuplicateUp, "α\nb\nc", 0..5),
+            ("α\nb\nα\nb\nc".into(), 0..5)
+        );
+        assert_eq!(apply(DuplicateDown, "a\nβ", 2..4), ("a\nβ\nβ".into(), 5..7));
+        assert_eq!(
+            apply(DuplicateDown, "a\nb\nc", 0..2),
+            ("a\na\nb\nc".into(), 2..4)
+        );
+    }
+
+    #[test]
+    fn moves_and_deletes_lines_at_the_end_of_a_buffer() {
+        use LineCommand::*;
+        assert_eq!(apply(MoveDown, "α\nb", 0..2), ("b\nα".into(), 2..4));
+        assert_eq!(apply(MoveUp, "α\nb", 3..4), ("b\nα".into(), 0..1));
+        assert_eq!(apply(Delete, "α\nb", 3..4), ("α".into(), 2..2));
+        assert_eq!(apply(Delete, "α\nb\n", 3..4), ("α\n".into(), 3..3));
+        assert!(MoveUp.edit(&Rope::from("a"), 0..0).is_none());
+        assert!(MoveDown.edit(&Rope::from("a"), 0..0).is_none());
+    }
+}

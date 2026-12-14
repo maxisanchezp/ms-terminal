@@ -16,11 +16,14 @@ pub fn to_ms_keystroke(k: &gpui_kit::Keystroke) -> ms_keymap::Keystroke {
 
 /// True when the platform delivers this keystroke as text to the focused input
 /// handler (`replace_text_in_range`) instead of the app having to encode it:
-/// it carries a `key_char` and its modifiers are at most Shift. This mirrors the
-/// condition under which the Linux backends insert `key_char`
-/// (gpui-pre-linux wayland/window.rs `handle_input`, x11/window.rs).
+/// it carries printable text and its modifiers are at most Shift. macOS also
+/// attaches control characters to named keys like Return and Tab, which the
+/// terminal must encode as keys.
 pub fn is_text_input(k: &gpui_kit::Keystroke) -> bool {
-    k.key_char.is_some() && k.modifiers.is_subset_of(&gpui_kit::Modifiers::shift())
+    k.key_char
+        .as_deref()
+        .is_some_and(|text| text.chars().any(|ch| !ch.is_control()))
+        && k.modifiers.is_subset_of(&gpui_kit::Modifiers::shift())
 }
 
 /// A keystroke as shown in the palette, e.g. `Ctrl+Shift+P`, `Alt+PageUp`.
@@ -132,6 +135,8 @@ pub mod tests {
         assert!(!is_text_input(&gk("c", "c", None)));
         assert!(!is_text_input(&gk("", "tab", None)));
         assert!(!is_text_input(&gk("", "enter", None)));
+        assert!(!is_text_input(&gk("", "enter", Some("\n"))));
+        assert!(!is_text_input(&gk("", "tab", Some("\t"))));
         assert!(!is_text_input(&gk("", "dead_acute", None)));
     }
 

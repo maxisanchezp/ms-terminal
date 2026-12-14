@@ -50,6 +50,7 @@ impl Global for Recorder {}
 
 pub(super) struct Shortcuts {
     context: &'static str,
+    query: String,
     focus: FocusHandle,
     save_focus: FocusHandle,
     edit: Option<Edit>,
@@ -135,11 +136,42 @@ impl Shortcuts {
     pub(super) fn new(cx: &mut Context<Self>) -> Self {
         cx.set_global(Recorder(cx.weak_entity()));
         Self {
-            context: "Global",
+            context: "Editor",
+            query: String::new(),
             focus: cx.focus_handle(),
             save_focus: cx.focus_handle(),
             edit: None,
         }
+    }
+
+    pub(super) fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
+        if self.query != query {
+            self.query = query;
+            self.cancel(cx);
+        }
+    }
+
+    fn matches(&self, command: &ms_keymap::CommandInfo) -> bool {
+        let namespace = command
+            .id
+            .split_once("::")
+            .map_or("", |(namespace, _)| namespace);
+        super::matches_query(
+            &self.query,
+            &[
+                "shortcuts keybindings",
+                namespace,
+                command.title,
+                command.id,
+            ],
+        )
+    }
+
+    pub(super) fn has_matches(&self, cx: &App) -> bool {
+        cx.global::<AppState>()
+            .registry
+            .all()
+            .any(|command| self.matches(command))
     }
 
     pub(super) fn cancel(&mut self, cx: &mut Context<Self>) {
@@ -265,7 +297,11 @@ impl Render for Shortcuts {
         }
         let state = cx.global::<AppState>();
         let contexts = stack(context);
-        let mut commands: Vec<_> = state.registry.all().collect();
+        let mut commands: Vec<_> = state
+            .registry
+            .all()
+            .filter(|command| self.matches(command))
+            .collect();
         commands.sort_by_key(|c| c.title);
         let rows = commands.into_iter().enumerate().map(|(index, command)| {
             let (action, title) = (command.id, command.title);

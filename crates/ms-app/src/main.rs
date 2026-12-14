@@ -7,6 +7,7 @@ mod cli;
 mod dock_tabs;
 mod editor;
 mod explorer;
+mod file_icon;
 mod git;
 mod input_router;
 mod keys;
@@ -86,7 +87,7 @@ fn main() {
     let signals = recovery::watch_signals();
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(file_icon::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.set_quit_mode(QuitMode::LastWindowClosed);

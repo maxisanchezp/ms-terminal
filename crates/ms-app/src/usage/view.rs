@@ -63,14 +63,57 @@ struct UsageUpdate {
     limits_due: Option<(LimitsFetcher, i64)>,
 }
 
-fn read_usage(engine: &Mutex<UsageEngine>, opts: RefreshOptions) -> Option<UsageUpdate> {
+fn installed_tools() -> Vec<Tool> {
+    let mut paths = std::env::var_os("PATH")
+        .map_or_else(Vec::new, |value| std::env::split_paths(&value).collect());
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+    {
+        paths.extend([home.join(".local/bin"), home.join(".opencode/bin")]);
+    }
+    #[cfg(target_os = "macos")]
+    paths.extend(["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"].map(PathBuf::from));
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|path| !path.is_empty()) {
+        paths.push(PathBuf::from(appdata).join("npm"));
+    }
+    let paths = std::env::join_paths(paths)
+        .ok()
+        .or_else(|| std::env::var_os("PATH"));
+
+    Tool::ALL
+        .into_iter()
+        .filter(|tool| {
+            let executable = match tool {
+                Tool::ClaudeCode => "claude",
+                Tool::Codex => "codex",
+                Tool::OpenCode => "opencode",
+            };
+            which::which_in_global(executable, paths.as_ref())
+                .ok()
+                .is_some_and(|mut found| found.next().is_some())
+        })
+        .collect()
+}
+
+fn read_usage(
+    engine: &Mutex<UsageEngine>,
+    opts: RefreshOptions,
+    tools: &[Tool],
+) -> Option<UsageUpdate> {
     catch_unwind(AssertUnwindSafe(|| {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
-        let reports = engine.refresh(now_ms, &chrono::Local, opts);
-        let limits_due = engine
-            .claude_limits_due(now_ms, opts)
-            .map(|fetcher| (fetcher, now_ms));
+        let reports = engine.refresh_tools(now_ms, &chrono::Local, opts, tools);
+        let limits_due = if tools.contains(&Tool::ClaudeCode) {
+            engine
+                .claude_limits_due(now_ms, opts)
+                .map(|fetcher| (fetcher, now_ms))
+        } else {
+            None
+        };
         UsageUpdate {
             reports,
             limits_due,
@@ -178,12 +221,17 @@ impl UsageView {
         };
         self.refresh_task = cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { read_usage(&engine, opts) })
+                .background_spawn(async move { read_usage(&engine, opts, &installed_tools()) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.in_flight = false;
                 this.refresh_failed = result.is_none();
                 if let Some(update) = result {
+                    if !update.reports.iter().any(|report| report.tool == this.tool)
+                        && let Some(first) = update.reports.first()
+                    {
+                        this.tool = first.tool;
+                    }
                     this.reports = Some(update.reports);
                     this.updated_at = Some(chrono::Utc::now().timestamp_millis());
                     if let Some((fetcher, now_ms)) = update.limits_due {
@@ -336,34 +384,86 @@ fn limit_row(ix: usize, w: &LimitWindow, now_s: i64, cx: &App) -> impl IntoEleme
         .child(muted(limit_line(&status), cx))
 }
 
+fn metric(label: &str, value: String, cx: &App) -> Div {
+    v_flex()
+        .flex_1()
+        .min_w(px(126.))
+        .gap_1()
+        .child(muted(label.to_owned(), cx))
+        .child(
+            div()
+                .text_xl()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(value),
+        )
+}
+
 fn totals(summary: &Summary, details: bool, cx: &App) -> Div {
-    h_flex().flex_wrap().gap_4().children(
+    let previous = summary.previous_7_days.fresh();
+    let weekly_change = (previous > 0).then(|| {
+        let change = (summary.last_7_days.fresh() as f64 / previous as f64 - 1.0) * 100.0;
+        let percentage = if change.round() == 0.0 {
+            "0%".into()
+        } else {
+            format!("{change:+.0}%")
+        };
+        format!("{percentage} vs prior 7 days")
+    });
+    h_flex().flex_wrap().items_start().gap_4().children(
         [
-            ("Today", &summary.today),
-            ("Last 7 days", &summary.last_7_days),
-            ("Last 30 days", &summary.last_30_days),
+            ("Today", &summary.today, None),
+            ("Last 7 days", &summary.last_7_days, weekly_change),
+            ("Last 30 days", &summary.last_30_days, None),
         ]
-        .map(|(label, tokens)| {
-            v_flex()
-                .flex_1()
-                .min_w(px(126.))
-                .gap_1()
-                .child(muted(label, cx))
-                .child(
-                    div()
-                        .text_xl()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("{} tokens", format_tokens(tokens.fresh()))),
-                )
-                .when(details, |col| {
-                    col.child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(token_breakdown(tokens)),
-                    )
-                })
+        .map(|(label, tokens, comparison)| {
+            metric(
+                label,
+                format!("{} tokens", format_tokens(tokens.fresh())),
+                cx,
+            )
+            .children(comparison.map(|text| muted(text, cx)))
+            .when(details, |col| col.child(muted(token_breakdown(tokens), cx)))
         }),
+    )
+}
+
+fn activity_metrics(summary: &Summary, cx: &App) -> Option<Div> {
+    let activity = summary.activity();
+    if activity.active_days == 0 {
+        return None;
+    }
+    let peak = activity.peak.map(|day| {
+        metric(
+            "Peak day",
+            format!("{} tokens", format_tokens(day.tokens.fresh())),
+            cx,
+        )
+        .child(muted(day_label(day.date), cx))
+    });
+    Some(
+        v_flex()
+            .gap_3()
+            .pt_3()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(section_title("Activity · Last 30 days", cx))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_start()
+                    .gap_4()
+                    .child(metric(
+                        "Active days",
+                        format!("{} of 30", activity.active_days),
+                        cx,
+                    ))
+                    .child(metric(
+                        "Average per active day",
+                        format!("{} tokens", format_tokens(activity.average_fresh_tokens)),
+                        cx,
+                    ))
+                    .children(peak),
+            ),
     )
 }
 
@@ -381,8 +481,80 @@ fn daily_chart(summary: &Summary, cx: &App) -> Option<impl IntoElement> {
     Some(div().h(px(CHART_HEIGHT)).w_full().child(chart))
 }
 
+fn model_table(summary: &Summary, details: bool, cx: &App) -> Div {
+    let cell = |value: String| div().w(px(84.)).flex_none().text_right().child(value);
+    let header = h_flex()
+        .gap_2()
+        .py_1()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(div().flex_1().child("Model"))
+        .children(["Today", "7 days", "30 days"].map(|label| cell(label.into())))
+        .when(details, |el| {
+            el.children(
+                ["Input", "Output", "Cache read", "Cache write"].map(|label| cell(label.into())),
+            )
+        });
+    let rows = summary.by_model.iter().map(|model| {
+        h_flex()
+            .gap_2()
+            .py_1()
+            .text_sm()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(model.name.clone()),
+            )
+            .children(
+                [
+                    model.today.fresh(),
+                    model.last_7_days.fresh(),
+                    model.tokens.fresh(),
+                ]
+                .map(|n| cell(format_tokens(n))),
+            )
+            .when(details, |el| {
+                el.children(
+                    [
+                        model.tokens.input,
+                        model.tokens.output,
+                        model.tokens.cache_read,
+                        model.tokens.cache_write,
+                    ]
+                    .map(|n| cell(format_tokens(n))),
+                )
+            })
+    });
+    v_flex()
+        .gap_1()
+        .child(section_title(
+            if details {
+                "By model · Token breakdown for 30 days"
+            } else {
+                "By model · Input and output tokens"
+            },
+            cx,
+        ))
+        .child(
+            div()
+                .id("usage-model-table")
+                .w_full()
+                .overflow_x_scroll()
+                .child(
+                    v_flex()
+                        .min_w(px(if details { 760. } else { 370. }))
+                        .child(header)
+                        .children(rows),
+                ),
+        )
+}
+
 /// A table of per-name token counts: name left, four numbers right.
-fn rows_table(title: &str, rows: &[Row], home: Option<&Path>, paths: bool, cx: &App) -> Div {
+fn rows_table(title: &str, rows: &[Row], home: Option<&Path>, cx: &App) -> Div {
     const NUM: f32 = 84.0;
     let cell = |text: String| div().w(px(NUM)).flex_none().text_right().child(text);
     let header = h_flex()
@@ -395,11 +567,7 @@ fn rows_table(title: &str, rows: &[Row], home: Option<&Path>, paths: bool, cx: &
         .child(cell("Cache read".into()))
         .child(cell("Cache write".into()));
     let body = rows.iter().map(|r| {
-        let name = if paths {
-            tilde(&r.name, home)
-        } else {
-            r.name.clone()
-        };
+        let name = tilde(&r.name, home);
         h_flex()
             .gap_2()
             .py_1()
@@ -412,7 +580,7 @@ fn rows_table(title: &str, rows: &[Row], home: Option<&Path>, paths: bool, cx: &
     });
     v_flex().gap_1().child(section_title(title, cx)).child(
         div()
-            .id(("usage-table", usize::from(paths)))
+            .id("usage-project-table")
             .w_full()
             .overflow_x_scroll()
             .child(v_flex().min_w(px(520.)).child(header).children(body)),
@@ -425,11 +593,13 @@ impl UsageView {
         let mut col = v_flex().gap_6();
         match &report.availability {
             Availability::NotFound(p) => {
-                let shown = tilde(&p.to_string_lossy(), self.home.as_deref());
-                return col.child(muted(
-                    format!("Not found: {shown}. Is {} installed?", report.tool.label()),
-                    cx,
-                ));
+                return v_flex()
+                    .gap_2()
+                    .child(muted("No local usage data yet.", cx))
+                    .when(self.show_details, |el| {
+                        let path = tilde(&p.to_string_lossy(), self.home.as_deref());
+                        el.child(muted(format!("Expected at {path}"), cx))
+                    });
             }
             Availability::Failed(m) => {
                 col = col.child(div().text_sm().text_color(theme.warning).child(m.clone()));
@@ -456,7 +626,9 @@ impl UsageView {
         if matches!(report.availability, Availability::Ready) && summary.last_30_days.is_zero() {
             return col.child(muted("No usage recorded in the last 30 days.", cx));
         }
-        col = col.child(totals(summary, self.show_details, cx));
+        col = col
+            .child(totals(summary, self.show_details, cx))
+            .children(activity_metrics(summary, cx));
         if let Some(chart) = daily_chart(summary, cx) {
             col = col.child(
                 v_flex()
@@ -465,25 +637,18 @@ impl UsageView {
                     .child(chart),
             );
         }
+        if !summary.by_model.is_empty() {
+            col = col.child(model_table(summary, self.show_details, cx));
+        }
         if !self.show_details {
             return col;
         }
         let home = self.home.as_deref();
-        if !summary.by_model.is_empty() {
-            col = col.child(rows_table(
-                "By model (last 30 days)",
-                &summary.by_model,
-                home,
-                false,
-                cx,
-            ));
-        }
         if !summary.by_project.is_empty() {
             col = col.child(rows_table(
                 "By project (last 30 days)",
                 &summary.by_project,
                 home,
-                true,
                 cx,
             ));
         }
@@ -497,17 +662,25 @@ impl Render for UsageView {
         let theme = cx.theme();
         let now_s = chrono::Utc::now().timestamp();
 
-        let selected = Tool::ALL.iter().position(|t| *t == self.tool).unwrap_or(0);
-        let tabs = TabBar::new("usage-tools")
-            .segmented()
-            .selected_index(selected)
-            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                if let Some(tool) = Tool::ALL.get(*ix) {
-                    this.tool = *tool;
-                    cx.notify();
-                }
-            }))
-            .children(Tool::ALL.iter().map(|t| Tab::new().label(t.label())));
+        let reports = self.reports.as_deref().unwrap_or_default();
+        let tabs = (!reports.is_empty()).then(|| {
+            let selected = reports
+                .iter()
+                .position(|r| r.tool == self.tool)
+                .unwrap_or(0);
+            TabBar::new("usage-tools")
+                .segmented()
+                .selected_index(selected)
+                .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                    if let Some(report) =
+                        this.reports.as_deref().and_then(|reports| reports.get(*ix))
+                    {
+                        this.tool = report.tool;
+                        cx.notify();
+                    }
+                }))
+                .children(reports.iter().map(|r| Tab::new().label(r.tool.label())))
+        });
         let updated = self.updated_at.and_then(|ms| {
             chrono::DateTime::from_timestamp_millis(ms).map(|t| {
                 t.with_timezone(&chrono::Local)
@@ -523,22 +696,24 @@ impl Render for UsageView {
             .gap_3()
             .items_center()
             .justify_between()
-            .child(tabs)
+            .children(tabs)
             .child(
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(
-                        Button::new("usage-details")
-                            .label("Details")
-                            .ghost()
-                            .small()
-                            .selected(self.show_details)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_details = !this.show_details;
-                                cx.notify();
-                            })),
-                    )
+                    .when(!reports.is_empty(), |el| {
+                        el.child(
+                            Button::new("usage-details")
+                                .label("Details")
+                                .ghost()
+                                .small()
+                                .selected(self.show_details)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_details = !this.show_details;
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("usage-refresh")
                             .label("Refresh")
@@ -554,16 +729,14 @@ impl Render for UsageView {
                 .text_sm()
                 .text_color(theme.danger)
                 .child("Can't find your home directory ($HOME is not set).")
-        } else if let Some(report) = self
-            .reports
-            .as_ref()
-            .and_then(|rs| rs.iter().find(|r| r.tool == self.tool))
-        {
+        } else if let Some(report) = reports.iter().find(|r| r.tool == self.tool) {
             self.tool_body(report, now_s, cx)
         } else if self.refresh_failed {
             div()
+        } else if self.reports.is_some() {
+            muted("No supported AI agents found.", cx)
         } else {
-            muted("Loading usage…", cx)
+            muted("Checking for AI agents…", cx)
         };
 
         v_flex()
@@ -628,8 +801,11 @@ mod tests {
             force: true,
             claude_limits_opt_in: false,
         };
-        assert!(read_usage(&engine, opts).is_none());
-        let update = read_usage(&engine, opts).expect("retry recovers");
+        let absent = read_usage(&engine, opts, &[]).expect("skips absent provider");
+        assert!(absent.reports.is_empty());
+        assert!(absent.limits_due.is_none());
+        assert!(read_usage(&engine, opts, &[Tool::Codex]).is_none());
+        let update = read_usage(&engine, opts, &[Tool::Codex]).expect("retry recovers");
         assert_eq!(update.reports[0].availability, Availability::Ready);
     }
 

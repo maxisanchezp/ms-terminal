@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
-use gpui_kit::component::{Icon, IconName, RopeExt as _, Sizable as _, h_flex};
+use gpui_kit::component::{IconName, RopeExt as _, Sizable as _, h_flex};
 
 use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::base::dock::PanelEvent;
@@ -26,12 +26,14 @@ use super::banner::{self, Banner};
 use super::buffer::BufferMeta;
 use super::conflict::ProbeGate;
 use super::image_viewer::ImageViewer;
+use super::lines::LineCommand;
 use super::occurrence::{OccurrenceTracker, Occurrences, next_selectable, word_range_at};
 use super::preview::{self, Opened, Preview};
 use super::sync::SaveState;
 use super::watch::WatchHandle;
 use crate::actions::editor as actions;
 use crate::app_state::AppState;
+use crate::file_icon;
 use crate::metrics::cached_mono_family;
 
 /// Quiet time after the last edit before the dirty flag is recomputed.
@@ -43,6 +45,7 @@ const AUTO_SAVE_DELAY: Duration = Duration::from_secs(1);
 pub enum EditorViewEvent {
     DirtyChanged,
     Saved,
+    RevealInExplorer,
     /// The dock removed the tab.
     Closed,
     /// The user asked to close the tab (its close button or middle click).
@@ -445,6 +448,31 @@ impl EditorView {
         }
     }
 
+    fn edit_lines(&mut self, command: LineCommand, window: &mut Window, cx: &mut Context<Self>) {
+        let Body::Text { state, .. } = &self.body else {
+            return;
+        };
+        if !state.focus_handle(cx).is_focused(window) {
+            return;
+        }
+        let changed = state.update(cx, |state, cx| {
+            if !state.is_editable() {
+                return false;
+            }
+            let Some(edit) = command.edit(state.text(), state.selected_range()) else {
+                return false;
+            };
+            let reversed = state.is_selection_reversed();
+            state.set_selected_range(edit.range, cx);
+            state.replace(edit.text, window, cx);
+            state.set_selected_range_with_direction(edit.selection, reversed, cx);
+            true
+        });
+        if changed {
+            self.occurrences.reset();
+        }
+    }
+
     fn toggle_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Body::Text { state, .. } = &self.body {
             self.soft_wrap = !self.soft_wrap;
@@ -578,6 +606,14 @@ impl gpui_kit::base::dock::Panel for EditorView {
 // The dock `Panel` trait has no tooltip hook, so the tab shows the file name
 // only (the brief's path tooltip is skipped). No `tab_name`: the tab draws
 // `title`, which carries our own close button (the kit's is off for editors).
+fn reveal_menu_item(editor: WeakEntity<EditorView>) -> PopupMenuItem {
+    PopupMenuItem::new("Reveal in File Explorer")
+        .icon(Glyph::FolderOpen)
+        .on_click(move |_, _, cx| {
+            let _ = editor.update(cx, |_, cx| cx.emit(EditorViewEvent::RevealInExplorer));
+        })
+}
+
 impl gpui_kit::component::dock::Panel for EditorView {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let close = div()
@@ -591,6 +627,7 @@ impl gpui_kit::component::dock::Panel for EditorView {
                     .tab_stop(false)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(EditorViewEvent::CloseRequested))),
             );
+        let editor = cx.weak_entity();
         h_flex()
             .gap_1()
             .items_center()
@@ -600,9 +637,26 @@ impl gpui_kit::component::dock::Panel for EditorView {
                     cx.emit(EditorViewEvent::CloseRequested)
                 }),
             )
-            .child(Icon::new(IconName::FileText).small().flex_shrink_0())
+            .child(file_icon::file(&self.path, false, cx))
             .child(self.tab_title())
+            .child(
+                div()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Button::new("reveal-editor")
+                            .icon(Glyph::FolderOpen)
+                            .ghost()
+                            .xsmall()
+                            .tab_stop(false)
+                            .tooltip("Reveal in File Explorer")
+                            .accessibility_label("Reveal in File Explorer")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(EditorViewEvent::RevealInExplorer)
+                            })),
+                    ),
+            )
             .child(close)
+            .context_menu(move |menu, _, _| menu.item(reveal_menu_item(editor.clone())))
     }
 
     fn inner_padding(&self, _: &App) -> bool {
@@ -620,6 +674,21 @@ impl Render for EditorView {
             .on_action(cx.listener(|this, _: &actions::Save, w, cx| this.request_save(w, cx)))
             .on_action(cx.listener(|this, _: &actions::Find, _, cx| this.find(cx)))
             .on_action(cx.listener(|this, _: &actions::Redo, w, cx| this.redo(w, cx)))
+            .on_action(cx.listener(|this, _: &actions::DuplicateLineUp, w, cx| {
+                this.edit_lines(LineCommand::DuplicateUp, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::DuplicateLineDown, w, cx| {
+                this.edit_lines(LineCommand::DuplicateDown, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::MoveLineUp, w, cx| {
+                this.edit_lines(LineCommand::MoveUp, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::MoveLineDown, w, cx| {
+                this.edit_lines(LineCommand::MoveDown, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::DeleteLine, w, cx| {
+                this.edit_lines(LineCommand::Delete, w, cx)
+            }))
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, _| {
                 if event.button == MouseButton::Left && event.click_count >= 2 {
                     this.occurrences.reset();
@@ -643,6 +712,7 @@ impl Render for EditorView {
                 let is_preview = self.is_notice();
                 let is_svg = matches!(&self.body, Body::Image(viewer) if viewer.read(cx).is_svg());
                 move |menu, _, _| {
+                    let menu = menu.item(reveal_menu_item(editor.downgrade())).separator();
                     if is_preview {
                         let reload = editor.clone();
                         let menu = menu.min_w(px(180.)).item(

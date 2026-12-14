@@ -1,12 +1,14 @@
 //! Standalone preferences window. Each control updates its own key in settings.json.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ms_config::{ConfigChange, config_dir};
 use serde_json::Value;
@@ -34,6 +36,8 @@ const PAGES: [(Page, &str); 4] = [
 struct Preferences {
     page: Page,
     shortcuts: Entity<shortcuts::Shortcuts>,
+    search: Entity<InputState>,
+    _search_sub: Subscription,
 }
 
 pub(crate) use shortcuts::capture_key;
@@ -62,9 +66,23 @@ pub fn open(existing: &mut Option<AnyWindowHandle>, owner: &Window, cx: &mut App
     };
     let (handle, _) = gpui_kit::open_window(options, cx, |window, cx| {
         window.set_window_title("Settings — MS Terminal");
-        cx.new(|cx| Preferences {
-            page: Page::Appearance,
-            shortcuts: cx.new(shortcuts::Shortcuts::new),
+        cx.new(|cx: &mut Context<Preferences>| {
+            let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
+            search.update(cx, |input, cx| input.focus(window, cx));
+            let search_sub = cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let query = input.read(cx).value().trim().to_lowercase();
+                    this.shortcuts
+                        .update(cx, |shortcuts, cx| shortcuts.set_query(query, cx));
+                    cx.notify();
+                }
+            });
+            Preferences {
+                page: Page::Appearance,
+                shortcuts: cx.new(shortcuts::Shortcuts::new),
+                search,
+                _search_sub: search_sub,
+            }
         })
     })?;
     *existing = Some(handle);
@@ -160,11 +178,215 @@ fn command<A: Action + Default>(label: &'static str, icon: IconName) -> Button {
 const FONT_SIZES: &[i32] = &[10, 12, 13, 14, 15, 16, 18, 20, 24, 28, 32];
 const FONT_FAMILIES: &[&str] = &["monospace", "JetBrains Mono", "IBM Plex Mono", "Fira Code"];
 
-impl Render for Preferences {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+fn matches_query(query: &str, fields: &[&str]) -> bool {
+    let text = fields.join(" ").to_lowercase();
+    query.split_whitespace().all(|word| text.contains(word))
+}
+
+impl Preferences {
+    fn settings_rows(&self, page: Page, section: &str, query: &str, cx: &App) -> Vec<AnyElement> {
         let state = cx.global::<AppState>();
         let s = state.settings.get();
         let ui = state.theme.ui;
+        let mut rows = Vec::new();
+        let matches = |label: &str, key: &str| {
+            matches_query(query, &[section, label, &key.replace('_', " ")])
+        };
+        macro_rules! setting {
+            ($control:ident, $label:literal, $scope:expr, $key:literal, $($args:tt)*) => {
+                if matches($label, $key) {
+                    rows.push($control($label, $scope, $key, $($args)*).into_any_element());
+                }
+            };
+        }
+        match page {
+            Page::Appearance => {
+                if query.is_empty() {
+                    rows.push(
+                        h_flex()
+                            .bg(cx.theme().sidebar)
+                            .rounded_lg()
+                            .px_4()
+                            .py_4()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(state.theme.name.clone()),
+                            )
+                            .children(
+                                [
+                                    ui.background,
+                                    ui.panel,
+                                    ui.selection,
+                                    ui.foreground,
+                                    ui.accent,
+                                ]
+                                .map(|c| {
+                                    div()
+                                        .w_4()
+                                        .h_6()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .bg(rgb(u32::from_be_bytes([0, c.r, c.g, c.b])))
+                                }),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                if matches("Choose theme", "theme") {
+                    let names = state.themes.names();
+                    let current = state.theme.name.clone();
+                    rows.push(
+                        Button::new("choose-theme")
+                            .label("Choose theme")
+                            .icon(IconName::Palette)
+                            .dropdown_caret(true)
+                            .small()
+                            .ghost()
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for name in &names {
+                                    let name = name.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(name.clone())
+                                            .checked(current == name)
+                                            .on_click(move |_, w, cx| {
+                                                save(None, "theme", name.clone().into(), w, cx)
+                                            }),
+                                    );
+                                }
+                                menu.scrollable(true)
+                            })
+                            .into_any_element(),
+                    );
+                }
+                if matches("Duplicate theme", "theme") {
+                    rows.push(
+                        command::<workspace::DuplicateTheme>("Duplicate theme", IconName::Copy)
+                            .into_any_element(),
+                    );
+                }
+                if matches("Edit theme colors", "theme") {
+                    rows.push(
+                        command::<workspace::EditTheme>("Edit theme colors", IconName::Settings2)
+                            .into_any_element(),
+                    );
+                }
+                setting!(
+                    choice,
+                    "Sidebar position",
+                    None,
+                    "sidebar_position",
+                    match s.sidebar_position {
+                        ms_config::SidebarPosition::Left => "left",
+                        ms_config::SidebarPosition::Right => "right",
+                    }
+                    .to_owned(),
+                    &["left", "right"],
+                );
+            }
+            Page::Editor => {
+                setting!(
+                    choice,
+                    "Font size",
+                    None,
+                    "buffer_font_size",
+                    s.buffer_font_size.to_string(),
+                    FONT_SIZES,
+                );
+                setting!(
+                    choice,
+                    "Font family",
+                    None,
+                    "buffer_font_family",
+                    s.buffer_font_family.clone(),
+                    FONT_FAMILIES,
+                );
+                setting!(
+                    choice,
+                    "Tab width",
+                    Some("editor"),
+                    "tab_size",
+                    s.editor.tab_size.to_string(),
+                    &[2, 4, 8],
+                );
+                setting!(
+                    toggle,
+                    "AutoSave",
+                    Some("editor"),
+                    "auto_save",
+                    s.editor.auto_save,
+                );
+                setting!(
+                    toggle,
+                    "Wrap lines",
+                    Some("editor"),
+                    "soft_wrap",
+                    s.editor.soft_wrap,
+                );
+                setting!(
+                    toggle,
+                    "Line numbers",
+                    Some("editor"),
+                    "line_numbers",
+                    s.editor.line_numbers,
+                );
+                setting!(
+                    toggle,
+                    "Blink text caret",
+                    None,
+                    "cursor_blink",
+                    s.cursor_blink,
+                );
+            }
+            Page::Terminal => {
+                setting!(
+                    toggle,
+                    "Allow programs to write to the clipboard (OSC 52)",
+                    None,
+                    "allow_osc52_write",
+                    s.allow_osc52_write,
+                );
+                setting!(
+                    choice,
+                    "Font size",
+                    None,
+                    "terminal_font_size",
+                    s.terminal_font_size.to_string(),
+                    FONT_SIZES,
+                );
+                setting!(
+                    choice,
+                    "Font family",
+                    None,
+                    "terminal_font_family",
+                    s.terminal_font_family.clone(),
+                    FONT_FAMILIES,
+                );
+                setting!(
+                    choice,
+                    "History (new tabs)",
+                    None,
+                    "scrollback_lines",
+                    s.scrollback_lines.to_string(),
+                    &[1000, 10000, 50000, 100000, 1000000],
+                );
+            }
+            Page::Shortcuts => {}
+        }
+        rows
+    }
+}
+
+impl Render for Preferences {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.search.read(cx).value().trim().to_lowercase();
         let tabs = TabBar::new("preferences-tabs")
             .segmented()
             .small()
@@ -180,175 +402,68 @@ impl Render for Preferences {
                 cx.notify();
             }))
             .children(PAGES.iter().map(|(_, title)| Tab::new().label(*title)));
-        let body = match self.page {
-            Page::Appearance => v_flex()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .bg(cx.theme().sidebar)
-                        .rounded_lg()
-                        .px_4()
-                        .py_4()
-                        .gap_1()
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_lg()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(state.theme.name.clone()),
-                        )
-                        .children(
-                            [
-                                ui.background,
-                                ui.panel,
-                                ui.selection,
-                                ui.foreground,
-                                ui.accent,
-                            ]
-                            .map(|c| {
-                                div()
-                                    .w_4()
-                                    .h_6()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(cx.theme().border)
-                                    .bg(rgb(u32::from_be_bytes([0, c.r, c.g, c.b])))
-                            }),
-                        ),
+        let mut groups = Vec::new();
+        for (page, title) in PAGES {
+            if query.is_empty() && page != self.page {
+                continue;
+            }
+            if page == Page::Shortcuts {
+                if query.is_empty() || self.shortcuts.read(cx).has_matches(cx) {
+                    groups.push((title, vec![self.shortcuts.clone().into_any_element()]));
+                }
+            } else {
+                let rows = self.settings_rows(page, title, &query, cx);
+                if !rows.is_empty() {
+                    groups.push((title, rows));
+                }
+            }
+        }
+        let body = v_flex()
+            .gap_5()
+            .when(groups.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("No settings found."),
                 )
-                .child({
-                    let names = state.themes.names();
-                    let current = state.theme.name.clone();
-                    Button::new("choose-theme")
-                        .label("Choose theme")
-                        .icon(IconName::Palette)
-                        .dropdown_caret(true)
-                        .small()
-                        .ghost()
-                        .dropdown_menu(move |mut menu, _, _| {
-                            for name in &names {
-                                let name = name.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(name.clone())
-                                        .checked(current == name)
-                                        .on_click(move |_, w, cx| {
-                                            save(None, "theme", name.clone().into(), w, cx)
-                                        }),
-                                );
-                            }
-                            menu.scrollable(true)
-                        })
-                })
-                .child(command::<workspace::DuplicateTheme>(
-                    "Duplicate theme",
-                    IconName::Copy,
-                ))
-                .child(command::<workspace::EditTheme>(
-                    "Edit theme colors",
-                    IconName::Settings2,
-                ))
-                .child(choice(
-                    "Sidebar position",
-                    None,
-                    "sidebar_position",
-                    match s.sidebar_position {
-                        ms_config::SidebarPosition::Left => "left",
-                        ms_config::SidebarPosition::Right => "right",
-                    }
-                    .to_owned(),
-                    &["left", "right"],
-                ))
-                .into_any_element(),
-            Page::Editor => v_flex()
-                .gap_2()
-                .child(choice(
-                    "Font size",
-                    None,
-                    "buffer_font_size",
-                    s.buffer_font_size.to_string(),
-                    FONT_SIZES,
-                ))
-                .child(choice(
-                    "Font family",
-                    None,
-                    "buffer_font_family",
-                    s.buffer_font_family.clone(),
-                    FONT_FAMILIES,
-                ))
-                .child(choice(
-                    "Tab width",
-                    Some("editor"),
-                    "tab_size",
-                    s.editor.tab_size.to_string(),
-                    &[2, 4, 8],
-                ))
-                .child(toggle(
-                    "AutoSave",
-                    Some("editor"),
-                    "auto_save",
-                    s.editor.auto_save,
-                ))
-                .child(toggle(
-                    "Wrap lines",
-                    Some("editor"),
-                    "soft_wrap",
-                    s.editor.soft_wrap,
-                ))
-                .child(toggle(
-                    "Line numbers",
-                    Some("editor"),
-                    "line_numbers",
-                    s.editor.line_numbers,
-                ))
-                .child(toggle(
-                    "Blink text caret",
-                    None,
-                    "cursor_blink",
-                    s.cursor_blink,
-                ))
-                .into_any_element(),
-            Page::Terminal => v_flex()
-                .gap_2()
-                .child(toggle(
-                    "Allow programs to write to the clipboard (OSC 52)",
-                    None,
-                    "allow_osc52_write",
-                    s.allow_osc52_write,
-                ))
-                .child(choice(
-                    "Font size",
-                    None,
-                    "terminal_font_size",
-                    s.terminal_font_size.to_string(),
-                    FONT_SIZES,
-                ))
-                .child(choice(
-                    "Font family",
-                    None,
-                    "terminal_font_family",
-                    s.terminal_font_family.clone(),
-                    FONT_FAMILIES,
-                ))
-                .child(choice(
-                    "History (new tabs)",
-                    None,
-                    "scrollback_lines",
-                    s.scrollback_lines.to_string(),
-                    &[1000, 10000, 50000, 100000, 1000000],
-                ))
-                .into_any_element(),
-            Page::Shortcuts => self.shortcuts.clone().into_any_element(),
-        };
+            })
+            .children(groups.into_iter().map(|(title, rows)| {
+                v_flex()
+                    .gap_2()
+                    .when(!query.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                    })
+                    .children(rows)
+            }));
         v_flex()
             .size_full()
             .child(TitleBar::new().child(crate::branding::title("Settings")))
-            .child(div().px_5().py_3().child(tabs))
+            .child(
+                div().px_5().pt_3().child(
+                    Input::new(&self.search)
+                        .prefix(Icon::new(IconName::Search).small())
+                        .cleanable(true),
+                ),
+            )
+            .when(query.is_empty(), |el| {
+                el.child(div().px_5().pt_3().child(tabs))
+            })
             .child(
                 v_flex()
-                    .id(("preferences-scroll", self.page as usize))
+                    .id((
+                        "preferences-scroll",
+                        if query.is_empty() {
+                            self.page as usize
+                        } else {
+                            PAGES.len()
+                        },
+                    ))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()

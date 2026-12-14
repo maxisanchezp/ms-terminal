@@ -1,6 +1,7 @@
 //! Pure explorer tree model: listings in, flat rows and selection out.
 //! Nothing here touches the disk; the view feeds it `ms_files::list_dir` results.
 
+mod clipboard;
 pub mod view;
 
 use std::collections::{HashMap, HashSet};

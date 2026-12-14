@@ -80,7 +80,7 @@ fn cwd_option_is_respected() {
     }));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn local_shell_directory_follows_cd_without_osc7() {
     let temp = tempfile::tempdir().unwrap();
