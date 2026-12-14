@@ -50,7 +50,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@7b25afce168f9439cf99dd4cfba0408820bf4d63 # 1.98
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - name: Install packaging tools
-        run: sudo apt-get update && sudo apt-get install -y dpkg-dev fakeroot desktop-file-utils libfontconfig1-dev xvfb xauth mesa-vulkan-drivers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev fakeroot desktop-file-utils xvfb xauth mesa-vulkan-drivers \
+            libfontconfig1-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
       - name: Check formatting, lint and tests
         run: |
           rustup component add rustfmt clippy
