@@ -27,10 +27,10 @@ pub struct UsagePaths {
 }
 
 impl UsagePaths {
-    /// `None` when `HOME` is unset or empty.
+    /// `None` when neither `HOME` nor `USERPROFILE` (Windows) is set.
     pub fn resolve(env: impl Fn(&str) -> Option<OsString>) -> Option<UsagePaths> {
         let non_empty = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let home = non_empty("HOME")?;
+        let home = non_empty("HOME").or_else(|| non_empty("USERPROFILE"))?;
         Some(UsagePaths {
             claude_dir: non_empty("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude")),
             codex_home: non_empty("CODEX_HOME").unwrap_or_else(|| home.join(".codex")),
@@ -498,6 +498,15 @@ mod tests {
         assert_eq!(p.claude_dir, PathBuf::from("/c"));
         assert_eq!(p.codex_home, PathBuf::from("/x"));
         assert_eq!(p.opencode_db, PathBuf::from("/d/opencode/opencode.db"));
+    }
+
+    #[test]
+    fn paths_fall_back_to_userprofile_without_home() {
+        // Windows sets USERPROFILE, not HOME.
+        let p = UsagePaths::resolve(env(&[("USERPROFILE", "/u")])).unwrap();
+        assert_eq!(p.claude_dir, PathBuf::from("/u/.claude"));
+        let p = UsagePaths::resolve(env(&[("HOME", "/h"), ("USERPROFILE", "/u")])).unwrap();
+        assert_eq!(p.claude_dir, PathBuf::from("/h/.claude"));
     }
 
     #[test]
