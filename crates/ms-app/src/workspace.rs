@@ -1756,20 +1756,30 @@ impl Render for Workspace {
                             .justify_between()
                             .gap_2()
                             .child(div().flex_1().when(!right, |this| {
+                                // `occlude` keeps the title bar's drag area out
+                                // of the hit test under the button: on Windows
+                                // that area is the native caption, which would
+                                // swallow the click.
                                 this.child(
-                                    gpui_kit::component::button::Button::new("toggle-sidebar")
-                                        .icon(if right {
-                                            gpui_kit::component::IconName::PanelRight
-                                        } else {
-                                            gpui_kit::component::IconName::PanelLeft
-                                        })
-                                        .accessibility_label(sidebar_label)
-                                        .tooltip(sidebar_label)
-                                        .ghost()
-                                        .size(px(40.))
-                                        .on_click(cx.listener(|this, _, w, cx| {
-                                            this.toggle_sidebar(this.sidebar.read(cx).kind(), w, cx)
-                                        })),
+                                    div().occlude().child(
+                                        gpui_kit::component::button::Button::new("toggle-sidebar")
+                                            .icon(if right {
+                                                gpui_kit::component::IconName::PanelRight
+                                            } else {
+                                                gpui_kit::component::IconName::PanelLeft
+                                            })
+                                            .accessibility_label(sidebar_label)
+                                            .tooltip(sidebar_label)
+                                            .ghost()
+                                            .size(px(40.))
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                this.toggle_sidebar(
+                                                    this.sidebar.read(cx).kind(),
+                                                    w,
+                                                    cx,
+                                                )
+                                            })),
+                                    ),
                                 )
                             }))
                             .child(
@@ -1783,15 +1793,21 @@ impl Render for Workspace {
                             )
                             .child(div().flex_1().flex().justify_end().when(right, |this| {
                                 this.child(
-                                    gpui_kit::component::button::Button::new("toggle-sidebar")
-                                        .icon(gpui_kit::component::IconName::PanelRight)
-                                        .accessibility_label(sidebar_label)
-                                        .tooltip(sidebar_label)
-                                        .ghost()
-                                        .size(px(40.))
-                                        .on_click(cx.listener(|this, _, w, cx| {
-                                            this.toggle_sidebar(this.sidebar.read(cx).kind(), w, cx)
-                                        })),
+                                    div().occlude().child(
+                                        gpui_kit::component::button::Button::new("toggle-sidebar")
+                                            .icon(gpui_kit::component::IconName::PanelRight)
+                                            .accessibility_label(sidebar_label)
+                                            .tooltip(sidebar_label)
+                                            .ghost()
+                                            .size(px(40.))
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                this.toggle_sidebar(
+                                                    this.sidebar.read(cx).kind(),
+                                                    w,
+                                                    cx,
+                                                )
+                                            })),
+                                    ),
                                 )
                             })), /*.child(
                                      gpui_kit::component::button::Button::new("find-workspace-file")
