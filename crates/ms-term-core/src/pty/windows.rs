@@ -154,33 +154,39 @@ impl Worker {
         }
     }
 
+    /// Reads until the pipe is empty. alacritty's Windows reader signals new
+    /// output only after a read has found none (`Ok(0)`), so stopping earlier
+    /// would leave later output unread until the shell exits.
     fn read_output(&mut self, wake: &impl Fn()) -> io::Result<()> {
         let mut buffer = [0; READ_CHUNK];
-        let count = match self.pty.reader().read(&mut buffer) {
-            Ok(0) => return Ok(()),
-            Ok(count) => count,
-            Err(error)
-                if matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) =>
-            {
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        };
-        let events = {
-            let mut core = lock(&self.core);
-            core.feed(&buffer[..count]);
-            core.take_events()
-        };
-        for event in events {
-            match event {
-                TermEvent::PtyWrite(reply) => {
-                    self.writes.push_back(Cursor::new(reply.into_bytes()))
+        let mut fed = false;
+        loop {
+            let count = match self.pty.reader().read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error),
+            };
+            let events = {
+                let mut core = lock(&self.core);
+                core.feed(&buffer[..count]);
+                core.take_events()
+            };
+            for event in events {
+                match event {
+                    TermEvent::PtyWrite(reply) => {
+                        self.writes.push_back(Cursor::new(reply.into_bytes()))
+                    }
+                    TermEvent::Wakeup => {}
+                    other => push_event(&self.events, other),
                 }
-                TermEvent::Wakeup => {}
-                other => push_event(&self.events, other),
             }
+            fed = true;
         }
-        wake();
+        if fed {
+            wake();
+        }
         Ok(())
     }
 
