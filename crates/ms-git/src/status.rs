@@ -1,7 +1,6 @@
 //! `git status --porcelain=v2 -z --branch` parsing.
 
 use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use crate::{GitError, Repo};
@@ -106,7 +105,7 @@ fn bad(what: &str, record: &[u8]) -> StatusParseError {
 }
 
 fn path_of(bytes: &[u8]) -> PathBuf {
-    PathBuf::from(OsStr::from_bytes(bytes))
+    crate::path_from_git(bytes)
 }
 
 fn change_of(c: u8) -> Result<Option<Change>, StatusParseError> {
@@ -305,8 +304,11 @@ mod tests {
         assert!(!s.entries[0].submodule);
     }
 
+    #[cfg(unix)]
     #[test]
     fn keeps_non_utf8_and_newline_paths_verbatim() {
+        use std::os::unix::ffi::OsStrExt;
+
         let mut input = b"? ".to_vec();
         input.extend_from_slice(b"a\nb\xff");
         input.push(0);

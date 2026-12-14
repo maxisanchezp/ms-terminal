@@ -2,7 +2,6 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
@@ -143,18 +142,16 @@ impl Git {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // SAFETY: the closure runs between fork and exec and only calls
-        // `libc::setsid`, which is async-signal-safe and allocates nothing.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        group::configure(&mut cmd);
         let mut child = cmd.spawn()?;
-        let pid = child.id() as libc::pid_t;
+        let group = match group::Group::new(&child) {
+            Ok(group) => group,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.into());
+            }
+        };
 
         let stdin_thread = stdin.map(|bytes| {
             let mut pipe = child.stdin.take();
@@ -188,20 +185,20 @@ impl Git {
                 Ok(None) => {}
                 Err(e) => {
                     wait_err = Some(e);
-                    break reap(&mut child, pid);
+                    break group.reap(&mut child);
                 }
             }
             if cap_hit.load(Ordering::Acquire) {
                 // The reader stopped at the cap: stop git.
                 over_cap = true;
-                break reap(&mut child, pid);
+                break group.reap(&mut child);
             }
             since_cancel_check += POLL;
             if since_cancel_check >= CANCEL_POLL {
                 since_cancel_check = Duration::ZERO;
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     cancelled = true;
-                    break reap(&mut child, pid);
+                    break group.reap(&mut child);
                 }
             }
             thread::sleep(POLL);
@@ -250,49 +247,163 @@ impl Git {
     }
 }
 
-/// How long a terminated process group may take to exit before it is killed.
-const TERM_GRACE: Duration = Duration::from_secs(2);
+/// Puts git and everything it starts into one group that can be stopped
+/// as a whole, so a cancel never leaves a helper (ssh, hooks) behind.
+#[cfg(unix)]
+mod group {
+    use std::io;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command, ExitStatus};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
-/// Terminates the process group, and always kills it afterwards (also when
-/// the leader exited within `TERM_GRACE`: other members may ignore SIGTERM and
-/// still hold the pipes). Reaps the child, so no process is left behind.
-fn reap(child: &mut std::process::Child, pid: libc::pid_t) -> Option<std::process::ExitStatus> {
-    kill_group(pid, libc::SIGTERM);
-    let deadline = std::time::Instant::now() + TERM_GRACE;
-    // Observe exit without reaping. The child PID stays reserved until the
-    // final group signal, even when the leader exits before its descendants.
-    while std::time::Instant::now() < deadline {
-        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-        // SAFETY: waitid writes to a valid siginfo_t for our own child.
-        let result = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as _,
-                info.as_mut_ptr(),
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if result < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
+    use super::POLL;
+
+    /// How long a terminated process group may take to exit before it is killed.
+    const TERM_GRACE: Duration = Duration::from_secs(2);
+
+    /// Makes the child the leader of a new session and process group.
+    pub(super) fn configure(cmd: &mut Command) {
+        // SAFETY: the closure runs between fork and exec and only calls
+        // `libc::setsid`, which is async-signal-safe and allocates nothing.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
-        // SAFETY: waitid succeeded and the output was zero-initialized.
-        if unsafe { info.assume_init().si_pid() } != 0 {
-            break;
-        }
-        thread::sleep(POLL);
     }
-    kill_group(pid, libc::SIGKILL);
-    child.wait().ok()
+
+    /// The child's process group; its id is the child's PID.
+    pub(super) struct Group(libc::pid_t);
+
+    impl Group {
+        pub(super) fn new(child: &Child) -> io::Result<Group> {
+            Ok(Group(child.id() as libc::pid_t))
+        }
+
+        /// Terminates the process group, and always kills it afterwards (also
+        /// when the leader exited within `TERM_GRACE`: other members may ignore
+        /// SIGTERM and still hold the pipes). Reaps the child, so no process is
+        /// left behind.
+        pub(super) fn reap(&self, child: &mut Child) -> Option<ExitStatus> {
+            let pid = self.0;
+            kill_group(pid, libc::SIGTERM);
+            let deadline = Instant::now() + TERM_GRACE;
+            // Observe exit without reaping. The child PID stays reserved until
+            // the final group signal, even when the leader exits before its
+            // descendants.
+            while Instant::now() < deadline {
+                let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+                // SAFETY: waitid writes to a valid siginfo_t for our own child.
+                let result = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        pid as _,
+                        info.as_mut_ptr(),
+                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                    )
+                };
+                if result < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                // SAFETY: waitid succeeded and the output was zero-initialized.
+                if unsafe { info.assume_init().si_pid() } != 0 {
+                    break;
+                }
+                thread::sleep(POLL);
+            }
+            kill_group(pid, libc::SIGKILL);
+            child.wait().ok()
+        }
+    }
+
+    fn kill_group(pid: libc::pid_t, signal: libc::c_int) {
+        // SAFETY: plain syscall; `pid` is our own child, which is its session
+        // and process-group leader after `setsid`.
+        unsafe {
+            libc::kill(-pid, signal);
+        }
+    }
 }
 
-fn kill_group(pid: libc::pid_t, signal: libc::c_int) {
-    // SAFETY: plain syscall; `pid` is our own child, which is its session and
-    // process-group leader after `setsid`.
-    unsafe {
-        libc::kill(-pid, signal);
+/// Windows has no process groups to signal: git runs in a job object that
+/// kills every process in it when terminated or closed.
+#[cfg(windows)]
+mod group {
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command, ExitStatus};
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    /// Keeps git from opening a console window next to the app.
+    pub(super) fn configure(cmd: &mut Command) {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    /// A job object holding the child; closing it kills what is left.
+    pub(super) struct Group(HANDLE);
+
+    impl Group {
+        /// Processes the child starts before it is assigned stay outside
+        /// the job; git starts its helpers later than that.
+        pub(super) fn new(child: &Child) -> io::Result<Group> {
+            // SAFETY: both arguments may be null: default security, no name.
+            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if job.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let group = Group(job);
+            // SAFETY: all-zero is a valid value of this plain C struct.
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `job` is a live job handle and `limits` is valid for
+            // reads of the size passed.
+            let set = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const limits).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            // SAFETY: both handles are live; the child is not yet reaped.
+            if set == 0 || unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(group)
+        }
+
+        /// Kills every process in the job and reaps the child.
+        pub(super) fn reap(&self, child: &mut Child) -> Option<ExitStatus> {
+            // SAFETY: `self.0` is a live job handle.
+            unsafe {
+                TerminateJobObject(self.0, 1);
+            }
+            child.wait().ok()
+        }
+    }
+
+    impl Drop for Group {
+        fn drop(&mut self) {
+            // SAFETY: the handle is owned by this value and closed only here.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
     }
 }
 
@@ -321,10 +432,12 @@ fn read_capped(r: &mut impl Read, max: usize) -> (Vec<u8>, bool) {
 mod tests {
     use super::*;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
     use tempfile::TempDir;
 
+    #[cfg(unix)]
     fn script(dir: &TempDir, name: &str, body: &str) -> PathBuf {
         let path = dir.path().join(name);
         fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -332,6 +445,7 @@ mod tests {
         path
     }
 
+    #[cfg(unix)]
     /// `run` that retries a few times on ETXTBSY (a freshly written script can
     /// be briefly held open by a concurrent fork in another test).
     fn run_script(g: &Git, dir: &Path, cancel: Option<&AtomicBool>) -> Result<Output, GitError> {
@@ -348,6 +462,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn cancel_kills_running_command() {
         let dir = TempDir::new().unwrap();
@@ -367,6 +482,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
+    #[cfg(unix)]
     #[test]
     fn cancel_kills_command_that_ignores_term() {
         let dir = TempDir::new().unwrap();
@@ -386,6 +502,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(4));
     }
 
+    #[cfg(unix)]
     #[test]
     fn prompt_failure_becomes_needs_terminal() {
         let dir = TempDir::new().unwrap();
@@ -398,6 +515,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn cancel_kills_whole_group_even_if_leader_exits_in_grace() {
         let dir = TempDir::new().unwrap();
@@ -460,5 +578,22 @@ mod tests {
         ));
         assert!(needs_editor("fatal: unable to start editor 'x'"));
         assert!(!needs_editor("error: failed to push some refs"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancel_kills_the_whole_process_tree() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("slow.bat");
+        // `ping` is a grandchild that holds the stdout pipe for ~30 s: `run`
+        // returns quickly only if it dies with the batch file.
+        fs::write(&path, "@ping -n 30 127.0.0.1\r\n").unwrap();
+        let g = Git::system().with_program(&path);
+        let cancel = AtomicBool::new(true);
+        let started = Instant::now();
+        let res = g.run(dir.path(), &[OsStr::new("status")], None, Some(&cancel));
+        assert!(matches!(res, Err(GitError::Cancelled)), "{res:?}");
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(10), "cancel took {took:?}");
     }
 }

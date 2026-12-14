@@ -7,7 +7,6 @@ mod ops;
 mod status;
 
 use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 pub use cmd::{Git, GitError, needs_editor, needs_terminal};
@@ -42,7 +41,7 @@ impl Repo {
                 if bytes.is_empty() {
                     return Ok(None);
                 }
-                let top = PathBuf::from(OsStr::from_bytes(bytes));
+                let top = path_from_git(bytes);
                 Ok(Some(Repo { top, git }))
             }
             Err(GitError::Failed {
@@ -106,4 +105,17 @@ impl Repo {
             Err(_) => None,
         }
     }
+}
+
+/// A path as git prints it: raw bytes on Unix, UTF-8 on Windows.
+#[cfg(unix)]
+pub(crate) fn path_from_git(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+}
+
+/// A path as git prints it: raw bytes on Unix, UTF-8 on Windows.
+#[cfg(windows)]
+pub(crate) fn path_from_git(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
