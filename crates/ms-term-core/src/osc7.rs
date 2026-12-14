@@ -413,4 +413,13 @@ mod windows_tests {
         );
         assert!(parse_payload(b"file://other/C:/My%20Project", "desktop").is_none());
     }
+
+    #[test]
+    fn powershell_integration_output_with_spaces() {
+        // Exactly what POWERSHELL_OSC7_SCRIPT writes for `C:\Users\Some User\My Dir`
+        // on a machine named DESKTOP.
+        let bytes = b"\x1b]7;file://DESKTOP/C%3A/Users/Some%20User/My%20Dir\x07";
+        let got = Osc7Scanner::with_local_host("DESKTOP".into()).scan(bytes);
+        assert_eq!(got, vec![PathBuf::from("C:/Users/Some User/My Dir")]);
+    }
 }
