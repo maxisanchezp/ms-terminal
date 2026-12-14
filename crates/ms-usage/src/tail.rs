@@ -2,7 +2,6 @@
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// Where the last call stopped, and which file it was reading.
@@ -10,7 +9,7 @@ use std::path::Path;
 pub struct TailState {
     /// Byte offset of the first unconsumed byte.
     offset: u64,
-    /// `(dev, ino)` of the file the offset belongs to; `None` before the first read.
+    /// Volume and file id of the file the offset belongs to; `None` before the first read.
     identity: Option<(u64, u64)>,
 }
 
@@ -32,7 +31,7 @@ pub fn read_appended(
 ) -> io::Result<TailOutcome> {
     let file = File::open(path)?;
     let meta = file.metadata()?;
-    let identity = (meta.dev(), meta.ino());
+    let identity = file_identity(&file, &meta)?;
     let replaced = state.identity.is_some_and(|known| known != identity);
     state.identity = Some(identity);
     if replaced || meta.len() < state.offset {
@@ -65,6 +64,35 @@ pub fn read_appended(
     } else {
         TailOutcome::Unchanged
     })
+}
+
+/// `(device, inode)`: stays the same while the file is appended to and
+/// changes when another file is renamed over the path.
+#[cfg(unix)]
+fn file_identity(_file: &File, meta: &std::fs::Metadata) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// `(volume serial number, file index)`, the Windows equivalent of
+/// `(device, inode)`.
+#[cfg(windows)]
+fn file_identity(file: &File, _meta: &std::fs::Metadata) -> io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+    // SAFETY: the handle belongs to `file`, which outlives the call, and
+    // `info` is valid for writes of one `BY_HANDLE_FILE_INFORMATION`.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so it filled `info`.
+    let info = unsafe { info.assume_init() };
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((u64::from(info.dwVolumeSerialNumber), index))
 }
 
 #[cfg(test)]
