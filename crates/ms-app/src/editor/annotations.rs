@@ -7,9 +7,11 @@ use gpui_kit::base::input::{
 };
 use gpui_kit::component::RopeExt as _;
 use gpui_kit::component::highlighter::LanguageRegistry;
-use gpui_kit::{App, Context, Entity, Task};
+use gpui_kit::{App, Context, Entity, Task, WeakEntity};
 use ms_git::{Change, Git, Repo};
 use similar::TextDiff;
+
+use super::minimap::{Minimap, MinimapData, build};
 
 #[derive(Default)]
 pub(super) struct Annotations {
@@ -31,6 +33,7 @@ impl Annotations {
         &mut self,
         state: &Entity<EditorState>,
         path: PathBuf,
+        minimap: Option<WeakEntity<Minimap>>,
         cx: &mut Context<T>,
     ) {
         let state = state.downgrade();
@@ -43,15 +46,18 @@ impl Annotations {
                 return;
             };
             let snapshot = text.clone();
-            let (marks, errors) = cx
+            let (marks, errors, minimap_data) = cx
                 .background_executor()
                 .spawn(async move {
                     if text.len() as u64 > ms_files::MAX_EDIT_BYTES {
-                        return (Vec::new(), Vec::new());
+                        return (Vec::new(), Vec::new(), MinimapData::default());
                     }
                     let text = text.to_string();
                     let language = ms_files::language_for(&path, text.lines().next());
-                    (git_marks(&path, &text), syntax_errors(language, &text))
+                    let marks = git_marks(&path, &text);
+                    let errors = syntax_errors(language, &text);
+                    let minimap_data = build(language, &text, &marks, &errors);
+                    (marks, errors, minimap_data)
                 })
                 .await;
             cx.update(|cx| {
@@ -60,6 +66,9 @@ impl Annotations {
                     .unwrap_or(false)
                 {
                     return;
+                }
+                if let Some(minimap) = &minimap {
+                    let _ = minimap.update(cx, |minimap, cx| minimap.set_data(minimap_data, cx));
                 }
                 gutter.set(
                     marks

@@ -27,6 +27,7 @@ use super::buffer::BufferMeta;
 use super::conflict::ProbeGate;
 use super::image_viewer::ImageViewer;
 use super::lines::LineCommand;
+use super::minimap::Minimap;
 use super::occurrence::{OccurrenceTracker, Occurrences, next_selectable, word_range_at};
 use super::preview::{self, Opened, Preview};
 use super::sync::SaveState;
@@ -92,6 +93,8 @@ pub struct EditorView {
     dirty_task: Option<Task<()>>,
     auto_save_task: Option<Task<()>>,
     annotations: Annotations,
+    /// The minimap beside a text buffer; `None` for notices and images.
+    minimap: Option<Entity<Minimap>>,
     _annotation_focus: Subscription,
     painted_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Subscription to the current editor state's changes.
@@ -150,6 +153,7 @@ impl EditorView {
             dirty_task: None,
             auto_save_task: None,
             annotations: Annotations::default(),
+            minimap: None,
             _annotation_focus: annotation_focus,
             painted_bounds: Rc::new(Cell::new(Bounds::default())),
             body_sub: None,
@@ -225,6 +229,7 @@ impl EditorView {
                 }));
                 let meta = BufferMeta::new(path, line_ending, trailing_newline, disk, hash, &text);
                 self.annotations = Annotations::new(&state, cx);
+                self.minimap = Some(cx.new(|cx| Minimap::new(&state, cx)));
                 self.body = Body::Text { state, meta };
                 self.refresh_annotations(cx);
                 self.set_dirty_flag(false, cx);
@@ -255,6 +260,7 @@ impl EditorView {
         self.body_sub = None;
         self.status_sub = None;
         self.annotations = Annotations::default();
+        self.minimap = None;
         self.banner = None;
         self.set_dirty_flag(false, cx);
         cx.notify();
@@ -392,7 +398,9 @@ impl EditorView {
 
     pub(crate) fn refresh_annotations(&mut self, cx: &mut Context<Self>) {
         if let Body::Text { state, .. } = &self.body {
-            self.annotations.refresh(state, self.path.clone(), cx);
+            let minimap = self.minimap.as_ref().map(|minimap| minimap.downgrade());
+            self.annotations
+                .refresh(state, self.path.clone(), minimap, cx);
         }
     }
 
@@ -485,6 +493,9 @@ impl EditorView {
     fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next = cx.global::<AppState>().settings.get().editor;
         let prev = std::mem::replace(&mut self.applied, next);
+        if next.minimap != prev.minimap {
+            cx.notify();
+        }
         if next.auto_save != prev.auto_save {
             self.schedule_auto_save(window, cx);
         }
@@ -805,17 +816,24 @@ impl Render for EditorView {
                     |(message, _)| format!("{diagnostic_count} · {message}"),
                 );
                 let diagnostic_line = diagnostic_summary.map(|(_, line)| line);
+                let minimap = self.applied.minimap.then(|| self.minimap.clone()).flatten();
                 root.flex()
                     .flex_col()
                     .children(banner)
                     .child(
-                        div().flex_1().min_h_0().child(
-                            Editor::new(&state)
-                                .size_full()
-                                .bordered(false)
-                                .font_family(family)
-                                .text_size(px(size)),
-                        ),
+                        h_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .child(
+                                div().flex_1().min_w_0().h_full().child(
+                                    Editor::new(&state)
+                                        .size_full()
+                                        .bordered(false)
+                                        .font_family(family)
+                                        .text_size(px(size)),
+                                ),
+                            )
+                            .children(minimap),
                     )
                     .child(
                         h_flex()
