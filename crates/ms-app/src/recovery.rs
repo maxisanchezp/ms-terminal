@@ -6,6 +6,7 @@ use std::hash::{Hash as _, Hasher as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use gpui_kit::SharedString;
@@ -99,8 +100,10 @@ pub fn run_backup_cycle(
 }
 
 /// A later signal this long after the first means the UI thread is hung.
+#[cfg(unix)]
 const HUNG_AFTER: Duration = Duration::from_secs(2);
 
+#[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 enum SignalAction {
     /// The first signal: ask the app to back up and quit.
@@ -111,6 +114,7 @@ enum SignalAction {
     Exit,
 }
 
+#[cfg(unix)]
 fn signal_action(first: Option<Instant>, now: Instant) -> SignalAction {
     match first {
         None => SignalAction::Forward,
@@ -122,6 +126,7 @@ fn signal_action(first: Option<Instant>, now: Instant) -> SignalAction {
 /// Catch SIGTERM, SIGHUP and SIGINT. The receiver gets one `()` for the first
 /// signal; a thread keeps watching so a hung UI thread cannot make the
 /// process unkillable by signal. `None` when the handlers cannot be set.
+#[cfg(unix)]
 pub fn watch_signals() -> Option<smol::channel::Receiver<()>> {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
     let mut signals = match signal_hook::iterator::Signals::new([SIGTERM, SIGHUP, SIGINT]) {
@@ -157,6 +162,13 @@ pub fn watch_signals() -> Option<smol::channel::Receiver<()>> {
     }
 }
 
+/// Windows has no signals to catch; the periodic backup is the safety net.
+/// A future improvement is to back up on WM_ENDSESSION.
+#[cfg(windows)]
+pub fn watch_signals() -> Option<smol::channel::Receiver<()>> {
+    None
+}
+
 /// The notification shown when an earlier session left backups behind.
 pub fn startup_notice(dir: &std::path::Path, n: usize) -> String {
     let s = if n == 1 { "" } else { "s" };
@@ -169,6 +181,9 @@ pub fn startup_notice(dir: &std::path::Path, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    #[cfg(unix)]
+    use std::time::Instant;
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
@@ -244,6 +259,7 @@ mod tests {
         assert_eq!(written.len(), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn signal_action_forwards_first_ignores_early_repeats_exits_late() {
         let t0 = Instant::now();

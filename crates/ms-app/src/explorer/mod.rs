@@ -556,10 +556,18 @@ mod tests {
     #[test]
     fn symlink_to_dir_is_a_dir_row_and_non_utf8_names_are_lossy() {
         use std::ffi::OsString;
-        use std::os::unix::ffi::OsStringExt;
         let mut m = ExplorerModel::new(p("/r"));
         let mut bad = file("/r", "x");
-        bad.name = OsString::from_vec(b"b\xffd".to_vec());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            bad.name = OsString::from_vec(b"b\xffd".to_vec());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            bad.name = OsString::from_wide(&[u16::from(b'b'), 0xD800, u16::from(b'd')]);
+        }
         m.set_listing(
             &p("/r"),
             vec![
