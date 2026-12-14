@@ -13,9 +13,10 @@ The project is under active development. Features and platform support may chang
 
 Linux and macOS packages are available in the [v0.1.0 prerelease](https://github.com/maxisanchezp/ms-terminal/releases/tag/v0.1.0), alongside [SHA256SUMS](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.0/SHA256SUMS). Windows x64 is available as a preview through GitHub Actions.
 
-### Linux x86_64
+### Linux
 
-On Debian, Ubuntu, and their derivatives, download the [`.deb` package](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.0/ms-terminal-linux-amd64.deb). Run `apt` from the directory where you saved it.
+#### Debian, Ubuntu,etc.
+Download the [`.deb` package](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.0/ms-terminal-linux-amd64.deb). Run `apt` from the directory where you saved it.
 
 ```sh
 sudo apt install ./ms-terminal-linux-amd64.deb
@@ -31,7 +32,7 @@ tar -xzf ms-terminal-linux-x86_64.tar.gz -C ms-terminal
 
 The `.deb` installs the desktop launcher and `mst`. If you use the tarball, add its `usr/bin` directory to your `PATH` to use `mst`.
 
-#### Arch Linux and Omarchy
+#### Arch Linux
 
 The [`ms-terminal-bin` recipe](packaging/aur/ms-terminal-bin/PKGBUILD) packages the published Linux binary with its desktop launcher, icons, and `mst`. While AUR publication is pending, you can build and install the package from this repository with `makepkg`.
 
