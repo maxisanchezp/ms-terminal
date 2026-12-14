@@ -33,6 +33,7 @@ pub struct EditorSettings {
     pub soft_wrap: bool,
     pub tab_size: u8,
     pub line_numbers: bool,
+    pub minimap: bool,
 }
 
 impl Default for EditorSettings {
@@ -42,6 +43,7 @@ impl Default for EditorSettings {
             soft_wrap: false,
             tab_size: 4,
             line_numbers: true,
+            minimap: true,
         }
     }
 }
@@ -225,8 +227,16 @@ mod tests {
         assert!(!d.soft_wrap);
         assert_eq!(d.tab_size, 4);
         assert!(d.line_numbers);
+        assert!(d.minimap);
+
+        let off = parse_settings(r#"{"editor":{"minimap":false}}"#).unwrap();
+        assert!(!off.editor.minimap);
+        assert!(!off.editor.auto_save);
+        assert_eq!(off.editor.tab_size, 4);
+        assert!(off.editor.line_numbers);
 
         let s = parse_settings(r#"{"editor":{"soft_wrap":true}}"#).unwrap();
+        assert!(s.editor.minimap);
         assert!(!s.editor.auto_save);
         assert!(
             parse_settings(r#"{"editor":{"auto_save":true}}"#)
