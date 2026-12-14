@@ -132,6 +132,27 @@ fn drop_target(
 
 type ExplorerCommand = fn(&mut ExplorerView, &mut Window, &mut Context<ExplorerView>);
 
+/// What a plain click (no Shift, Ctrl or Cmd) does to a row besides selecting it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowClick {
+    Nothing,
+    /// Open a collapsed folder.
+    Expand,
+    /// Open a file in the editor.
+    Open,
+}
+
+/// A single click opens a collapsed folder and never closes one, so the second
+/// click of a double-click cannot undo the first. Files open on double-click.
+/// Folders close with their arrow or the Left key.
+fn plain_click_action(is_dir: bool, expanded: bool, click_count: usize) -> RowClick {
+    match (is_dir, click_count) {
+        (true, 1) if !expanded => RowClick::Expand,
+        (false, 2) => RowClick::Open,
+        _ => RowClick::Nothing,
+    }
+}
+
 fn explorer_menu(
     menu: PopupMenu,
     view: &WeakEntity<ExplorerView>,
@@ -1463,8 +1484,17 @@ impl ExplorerView {
         }
         self.sync_list(window, cx);
         self.focus(window, cx);
-        if event.click_count() == 2 && !mods.shift && !mods.control && !mods.platform {
-            self.confirm(index, window, cx);
+        if mods.shift || mods.control || mods.platform {
+            return;
+        }
+        let row = self.model.rows()[index].clone();
+        match plain_click_action(row.is_dir, row.expanded, event.click_count()) {
+            RowClick::Expand => {
+                self.model.expand(&row.path);
+                self.after_change(window, cx);
+            }
+            RowClick::Open => self.confirm(index, window, cx),
+            RowClick::Nothing => {}
         }
     }
 
@@ -1727,5 +1757,33 @@ impl Render for ExplorerView {
                 .map(|row| row.path);
             explorer_menu(menu, &view, directory.clone(), entry, None)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RowClick, plain_click_action};
+
+    #[test]
+    fn collapsed_folder_expands_on_a_single_click() {
+        assert_eq!(plain_click_action(true, false, 1), RowClick::Expand);
+    }
+
+    #[test]
+    fn a_click_never_collapses_an_expanded_folder() {
+        assert_eq!(plain_click_action(true, true, 1), RowClick::Nothing);
+    }
+
+    #[test]
+    fn second_click_of_a_double_click_leaves_a_folder_alone() {
+        assert_eq!(plain_click_action(true, false, 2), RowClick::Nothing);
+        assert_eq!(plain_click_action(true, true, 2), RowClick::Nothing);
+    }
+
+    #[test]
+    fn files_open_on_double_click_only() {
+        assert_eq!(plain_click_action(false, false, 1), RowClick::Nothing);
+        assert_eq!(plain_click_action(false, false, 2), RowClick::Open);
+        assert_eq!(plain_click_action(false, false, 3), RowClick::Nothing);
     }
 }
