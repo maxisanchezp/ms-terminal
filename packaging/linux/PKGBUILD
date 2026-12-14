@@ -1,5 +1,5 @@
 pkgname=ms-terminal
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc='A graphical terminal emulator and code editor'
 arch=('x86_64')

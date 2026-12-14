@@ -4212,7 +4212,7 @@ dependencies = [
 
 [[package]]
 name = "ms-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arboard",
  "chrono",
@@ -4245,7 +4245,7 @@ dependencies = [
 
 [[package]]
 name = "ms-config"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "notify 9.0.0",
  "serde",
@@ -4255,7 +4255,7 @@ dependencies = [
 
 [[package]]
 name = "ms-files"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ignore",
  "libc",
@@ -4266,7 +4266,7 @@ dependencies = [
 
 [[package]]
 name = "ms-git"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "tempfile",
@@ -4276,7 +4276,7 @@ dependencies = [
 
 [[package]]
 name = "ms-keymap"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -4284,7 +4284,7 @@ dependencies = [
 
 [[package]]
 name = "ms-search"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ignore",
  "ms-files",
@@ -4294,7 +4294,7 @@ dependencies = [
 
 [[package]]
 name = "ms-term-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "alacritty_terminal",
  "libc",
@@ -4305,7 +4305,7 @@ dependencies = [
 
 [[package]]
 name = "ms-theme"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ms-config",
  "ms-term-core",
@@ -4316,7 +4316,7 @@ dependencies = [
 
 [[package]]
 name = "ms-usage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "rusqlite",
