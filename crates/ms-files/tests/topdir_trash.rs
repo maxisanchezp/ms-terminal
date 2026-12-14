@@ -1,6 +1,8 @@
 //! Run with MS_TEST_TRASH_MOUNT set to a disposable writable mount root and
 //! XDG_DATA_HOME on a different filesystem.
 
+#![cfg(not(target_os = "macos"))]
+
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 
