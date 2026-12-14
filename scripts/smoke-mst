@@ -1,9 +1,11 @@
 #!/bin/sh
 set -eu
 
+# Usage: smoke-mst APP_BIN_DIR [MST_DIR]; MST_DIR defaults to APP_BIN_DIR.
+mst_dir=${2:-$1}
 test -x "$1/ms-terminal"
-test -x "$1/mst"
-export PATH="$1:$PATH"
+test -x "$mst_dir/mst"
+export PATH="$mst_dir:$1:$PATH"
 sandbox=$(mktemp -d)
 pid=
 cleanup() {

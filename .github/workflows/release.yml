@@ -133,12 +133,17 @@ jobs:
           ARCH: ${{ matrix.arch }}
           BUNDLE_VERSION: ${{ needs.version.outputs.bundle }}
         run: |
-          scripts/package-macos "$BUNDLE_VERSION" "$RUNNER_TEMP/staging" target/release/ms-terminal
-          lipo "$RUNNER_TEMP/staging/MS Terminal.app/Contents/MacOS/ms-terminal" -verify_arch "$ARCH"
-          scripts/smoke-mst "$RUNNER_TEMP/staging/MS Terminal.app/Contents/MacOS"
-          install -m755 packaging/macos/mst "$RUNNER_TEMP/staging/mst"
+          package="$RUNNER_TEMP/package/MS Terminal"
+          app="$package/MS Terminal.app"
+          scripts/package-macos "$BUNDLE_VERSION" "$package" target/release/ms-terminal
+          lipo "$app/Contents/MacOS/ms-terminal" -verify_arch "$ARCH"
+          scripts/smoke-mst "$app/Contents/MacOS" "$app/Contents/Resources"
+          install -m755 packaging/macos/mst "$package/mst"
           mkdir -p dist
-          ditto -c -k --keepParent "$RUNNER_TEMP/staging" "dist/ms-terminal-macos-$ARCH.zip"
+          ditto -c -k --keepParent "$package" "dist/ms-terminal-macos-$ARCH.zip"
+          # Any unzip tool must give back a bundle whose signature still holds.
+          unzip -q "dist/ms-terminal-macos-$ARCH.zip" -d "$RUNNER_TEMP/unzipped"
+          codesign --verify --strict "$RUNNER_TEMP/unzipped/MS Terminal/MS Terminal.app"
       - name: Store verified package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

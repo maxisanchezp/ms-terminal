@@ -21,7 +21,9 @@ icons="$scratch/ms-terminal.iconset"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$icons"
 
 install -m755 "$executable" "$app/Contents/MacOS/ms-terminal"
-install -m755 "$root/packaging/macos/mst" "$app/Contents/MacOS/mst"
+# A resource, not nested code: sealed by the app signature, so the bundle
+# needs no extended attributes and survives any unzip tool.
+install -m755 "$root/packaging/macos/mst" "$app/Contents/Resources/mst"
 install -m644 "$root/LICENSE" "$app/Contents/Resources/LICENSE"
 install -m644 "$root/packaging/macos/Info.plist" "$app/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
@@ -41,7 +43,5 @@ done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/ms-terminal.icns"
 # Ad-hoc signatures: Apple Silicon needs one to run the app; Gatekeeper still
 # asks users to approve the first launch (no Developer ID or notarization).
-# Nested code is signed before the bundle that seals it.
-codesign --force --sign - "$app/Contents/MacOS/mst"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
