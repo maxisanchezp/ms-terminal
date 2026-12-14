@@ -1,0 +1,64 @@
+name: Native release preflight
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['release/native-preflight']
+    paths:
+      - .github/workflows/native-preflight.yml
+      - packaging/macos/**
+      - scripts/package-macos
+      - scripts/smoke-mst
+      - crates/**
+      - Cargo.lock
+      - Cargo.toml
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@7b25afce168f9439cf99dd4cfba0408820bf4d63 # 1.98
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - name: Build and test macOS
+        run: |
+          cargo test --workspace --locked
+          cargo build --release --locked -p ms-app
+      - name: Assemble and test app bundle
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          scripts/package-macos 0.1.0 "$RUNNER_TEMP/staging" target/release/ms-terminal
+          lipo -verify_arch "$ARCH" "$RUNNER_TEMP/staging/MS Terminal.app/Contents/MacOS/ms-terminal"
+          scripts/smoke-mst "$RUNNER_TEMP/staging/MS Terminal.app/Contents/MacOS"
+          mkdir -p dist
+          install -m755 packaging/macos/mst "$RUNNER_TEMP/staging/mst"
+          ditto -c -k --keepParent "$RUNNER_TEMP/staging" "dist/ms-terminal-macos-$ARCH-test.zip"
+          (cd dist && shasum -a 256 *.zip > SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-${{ matrix.arch }}-preflight
+          path: dist/*
+          if-no-files-found: error
+
+  windows-compatibility:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@7b25afce168f9439cf99dd4cfba0408820bf4d63 # 1.98
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - name: Identify Windows port build blockers
+        run: cargo check --workspace --all-targets --locked --keep-going

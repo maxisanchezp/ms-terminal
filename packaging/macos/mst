@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+for app in "$(dirname "$0")/../.." "/Applications/MS Terminal.app" "$HOME/Applications/MS Terminal.app"; do
+    if [ -x "$app/Contents/MacOS/ms-terminal" ]; then
+        exec "$app/Contents/MacOS/ms-terminal" --open "$@"
+    fi
+done
+printf '%s\n' 'Could not find MS Terminal.app in Applications.' >&2
+exit 1

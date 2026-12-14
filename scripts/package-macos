@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+
+version=${1:?usage: package-macos VERSION OUTPUT_DIRECTORY EXECUTABLE}
+output=${2:?missing output directory}
+executable=${3:?missing executable}
+
+case "$version" in
+    ''|*[!0-9.]*)
+        printf '%s\n' 'Use a numeric major.minor.patch version for the bundle.' >&2
+        exit 2
+        ;;
+esac
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+assets="$root/assets/branding/png"
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+app="$output/MS Terminal.app"
+icons="$scratch/ms-terminal.iconset"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$icons"
+
+install -m755 "$executable" "$app/Contents/MacOS/ms-terminal"
+install -m755 "$root/packaging/macos/mst" "$app/Contents/MacOS/mst"
+install -m644 "$root/LICENSE" "$app/Contents/Resources/LICENSE"
+install -m644 "$root/packaging/macos/Info.plist" "$app/Contents/Info.plist"
+plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "$version" "$app/Contents/Info.plist"
+plutil -lint "$app/Contents/Info.plist"
+
+for size in 16 32 128 256 512; do
+    install -m644 "$assets/ms-terminal-$size.png" "$icons/icon_${size}x${size}.png"
+    double=$((size * 2))
+    if [ "$double" -le 512 ]; then
+        install -m644 "$assets/ms-terminal-$double.png" "$icons/icon_${size}x${size}@2x.png"
+    else
+        sips -z "$double" "$double" "$assets/ms-terminal-512.png" \
+            --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
+    fi
+done
+iconutil -c icns "$icons" -o "$app/Contents/Resources/ms-terminal.icns"
+# This signature is for internal testing. Distribution needs Developer ID and notarization.
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"
