@@ -62,8 +62,15 @@ sudo tar -xzf ms-terminal-linux-x86_64.tar.gz -C /
 ```
 
 Both packages include the `ms-terminal` desktop launcher and the `mst`
-terminal command. `mst` opens files in an already-running MST instance.
+terminal command. The Arch package recipe also installs `mst`. With multiple
+windows open, the command opens the file in the primary instance and waits
+for that instance to acknowledge the request. If the app is closed, the file
+is unavailable, or the request queue is full, the command reports an error.
+
 Release checksums are published in `SHA256SUMS` alongside the downloads.
+The Linux packages workflow can be run manually to generate and verify
+downloadable Actions artifacts. Tagged builds publish only after formatting,
+lint, tests, and the packaged `mst` smoke test pass.
 
 ## Configuration
 

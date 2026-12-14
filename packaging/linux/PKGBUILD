@@ -7,9 +7,8 @@ url='https://github.com/maxisanchezp/ms-terminal'
 license=('MIT')
 depends=('fontconfig' 'libxkbcommon' 'vulkan-driver' 'wayland' 'libx11')
 makedepends=('cargo' 'rust')
-source=("ms-terminal-${pkgver}.tar.gz::https://github.com/maxisanchezp/ms-terminal/archive/refs/tags/v${pkgver}.tar.gz"
-        'LICENSE')
-sha256sums=('SKIP' 'SKIP')
+source=("ms-terminal-${pkgver}.tar.gz::https://github.com/maxisanchezp/ms-terminal/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
 
 build() {
   cd "$srcdir/ms-terminal-$pkgver"
@@ -19,6 +18,7 @@ build() {
 package() {
   cd "$srcdir/ms-terminal-$pkgver"
   install -Dm755 target/release/ms-terminal "$pkgdir/usr/bin/ms-terminal"
+  install -Dm755 scripts/mst "$pkgdir/usr/bin/mst"
   install -Dm644 packaging/linux/ms-terminal.desktop "$pkgdir/usr/share/applications/ms-terminal.desktop"
   install -Dm644 packaging/linux/ms-terminal.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/ms-terminal.png"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
