@@ -27,11 +27,22 @@ fn save_target(path: &Path) -> io::Result<PathBuf> {
 
 /// Replace a file atomically and sync the containing directory after the rename.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_checked(path, bytes, |_| Ok(true)).map(drop)
+}
+
+/// Serializes writers using this API in the same directory and validates the
+/// destination after the temporary file is ready to publish.
+pub fn atomic_write_checked(
+    path: &Path,
+    bytes: &[u8],
+    validate: impl FnOnce(&Path) -> io::Result<bool>,
+) -> io::Result<bool> {
     let target = save_target(path)?;
     let parent = target
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent directory"))?;
     let dir = File::open(parent)?;
+    dir.lock()?;
     let permissions = match fs::metadata(&target) {
         Ok(meta) => Some(meta.permissions()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -43,8 +54,15 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
+    if save_target(path)? != target {
+        return Err(io::Error::other("file target changed while saving"));
+    }
+    if !validate(&target)? {
+        return Ok(false);
+    }
     tmp.persist(target)?;
-    dir.sync_all()
+    dir.sync_all()?;
+    Ok(true)
 }
 
 fn create_temp(

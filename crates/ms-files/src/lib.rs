@@ -19,5 +19,5 @@ pub use load::{
 };
 pub use ops::{NameError, create_dir, create_file, rename_no_replace, validate_name};
 pub use recovery::{RecoveryEntry, RecoveryStore};
-pub use save::atomic_write;
+pub use save::{atomic_write, atomic_write_checked};
 pub use trash::{TopTrash, TrashDir, TrashError, find_topdir, move_to_trash, top_trash};

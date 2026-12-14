@@ -361,6 +361,7 @@ mod tests {
         );
         m.expand(&p("/r/.config"));
         m.set_listing(&p("/r/.config"), vec![file("/r/.config", "nested")]);
+        m.set_show_hidden(true);
         m.select(Some(p("/r/.config/nested")));
         m.toggle_hidden();
         assert_eq!(m.rows().len(), 1);

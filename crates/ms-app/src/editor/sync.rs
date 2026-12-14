@@ -9,7 +9,9 @@
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
-use ms_files::{DiskState, Loaded, Observed, atomic_write, hash_bytes, load_file_hashed, observe};
+use ms_files::{
+    DiskState, Loaded, Observed, atomic_write_checked, hash_bytes, load_file_hashed, observe,
+};
 
 use super::banner::Banner;
 use super::buffer::{hash_text, line_col, offset_at};
@@ -58,9 +60,7 @@ pub(super) enum SaveEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SaveAction {
     None,
-    BeginWrite {
-        overwrite: bool,
-    },
+    BeginWrite,
     AskOverwrite,
     /// Saved: release the gate, resolve waiters with `Saved`.
     FinishSaved,
@@ -101,17 +101,17 @@ pub(super) fn save_step(
         "impossible save event {event:?} in state {state:?}"
     );
     match (state, event) {
-        (S::Idle, E::Request) => (S::Writing, A::BeginWrite { overwrite: false }, queued),
+        (S::Idle, E::Request) => (S::Writing, A::BeginWrite, queued),
         (S::Writing, E::Request) => (S::Writing, A::None, true),
         // The question is already on screen; this request shares its answer.
         (S::Confirming, E::Request) => (S::Confirming, A::None, queued),
-        (_, E::WriteOk) if queued => (S::Writing, A::BeginWrite { overwrite: false }, false),
+        (_, E::WriteOk) if queued => (S::Writing, A::BeginWrite, false),
         (_, E::WriteOk) => (S::Idle, A::FinishSaved, false),
         (_, E::WriteFailed) => (S::Idle, A::FinishFailed, false),
         // Overwrite re-reads the live text when it starts, so a queued
         // re-save would only write the same thing twice.
         (_, E::NeedsConfirm) => (S::Confirming, A::AskOverwrite, false),
-        (_, E::ConflictConfirmed) => (S::Writing, A::BeginWrite { overwrite: true }, false),
+        (_, E::ConflictConfirmed) => (S::Writing, A::BeginWrite, false),
         (_, E::ConflictCancelled) => (S::Idle, A::FinishDeclined, false),
     }
 }
@@ -136,12 +136,12 @@ fn probe(path: &std::path::Path) -> Probe {
 enum WriteMode {
     Auto,
     Manual,
-    ConfirmedOverwrite,
+    ConfirmedOverwrite(Option<Observed>),
 }
 
 enum Job {
     AutoConflict(Banner),
-    NeedsConfirm,
+    NeedsConfirm(Option<Observed>),
     Written(DiskState),
     Failed(String),
 }
@@ -153,31 +153,31 @@ fn write_buffer(
     known: DiskState,
     known_hash: Option<u64>,
 ) -> Job {
-    if mode != WriteMode::ConfirmedOverwrite {
-        let now = match observe(path) {
-            Ok(now) => now,
-            Err(e) => return Job::Failed(e.to_string()),
-        };
-        match now {
-            None if mode == WriteMode::Auto => return Job::AutoConflict(Banner::Deleted),
-            Some(seen)
-                if observed_save_decision(&known, known_hash, Some(&seen))
-                    == SaveDecision::ConfirmOverwrite =>
-            {
-                return if mode == WriteMode::Auto {
-                    Job::AutoConflict(Banner::Changed {
-                        state: seen.state,
-                        hash: seen.hash,
-                    })
-                } else {
-                    Job::NeedsConfirm
-                };
+    let mut conflict = None;
+    let result = atomic_write_checked(path, bytes, |target| {
+        let now = observe(target)?;
+        let changed = observed_save_decision(&known, known_hash, now.as_ref())
+            == SaveDecision::ConfirmOverwrite;
+        conflict = match mode {
+            WriteMode::ConfirmedOverwrite(expected) if expected != now => {
+                Some(Job::NeedsConfirm(now))
             }
-            _ => {}
-        }
-    }
-    if let Err(e) = atomic_write(path, bytes) {
-        return Job::Failed(e.to_string());
+            WriteMode::Auto if now.is_none() => Some(Job::AutoConflict(Banner::Deleted)),
+            WriteMode::Auto if changed => now.map(|seen| {
+                Job::AutoConflict(Banner::Changed {
+                    state: seen.state,
+                    hash: seen.hash,
+                })
+            }),
+            WriteMode::Manual if changed && now.is_some() => Some(Job::NeedsConfirm(now)),
+            _ => None,
+        };
+        Ok(conflict.is_none())
+    });
+    match result {
+        Ok(true) => {}
+        Ok(false) => return conflict.expect("validation recorded a save conflict"),
+        Err(e) => return Job::Failed(e.to_string()),
     }
     Job::Written(DiskState::read(path).unwrap_or(DiskState {
         mtime: None,
@@ -439,9 +439,9 @@ impl EditorView {
     /// Ctrl+S needs only one failure notification per completed batch.
     pub(super) fn request_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.body, Body::Text { .. })
-            && let SaveAction::BeginWrite { overwrite } = self.step_save(SaveEvent::Request)
+            && let SaveAction::BeginWrite = self.step_save(SaveEvent::Request)
         {
-            self.begin_save(overwrite, window, cx);
+            self.write(WriteMode::Manual, window, cx);
         }
     }
 
@@ -453,23 +453,8 @@ impl EditorView {
         action
     }
 
-    /// Start the write that `save_step` has already moved to `Writing`.
-    ///
-    /// `overwrite`: the user already agreed to replace a newer disk version.
-    fn begin_save(&mut self, overwrite: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.write(
-            if overwrite {
-                WriteMode::ConfirmedOverwrite
-            } else {
-                WriteMode::Manual
-            },
-            window,
-            cx,
-        );
-    }
-
     pub(super) fn start_auto_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let SaveAction::BeginWrite { .. } = self.step_save(SaveEvent::Request) {
+        if let SaveAction::BeginWrite = self.step_save(SaveEvent::Request) {
             self.write(WriteMode::Auto, window, cx);
         }
     }
@@ -495,8 +480,6 @@ impl EditorView {
             let Ok(path) = this.update(cx, |editor, _| editor.path.clone()) else {
                 return;
             };
-            // Check and write in one job: the window between them is the
-            // stat-to-rename race, kept as small as it can be.
             let job = cx
                 .background_executor()
                 .spawn(async move { write_buffer(&path, &bytes, mode, known, known_hash) })
@@ -527,7 +510,7 @@ impl EditorView {
                 cx.emit(EditorViewEvent::Saved);
                 cx.notify();
                 match action {
-                    SaveAction::BeginWrite { overwrite } => self.begin_save(overwrite, window, cx),
+                    SaveAction::BeginWrite => self.write(WriteMode::Manual, window, cx),
                     _ => self.finish_save(SaveResult::Saved, window, cx),
                 }
             }
@@ -543,9 +526,9 @@ impl EditorView {
                     self.finish_save(SaveResult::Declined, window, cx);
                 }
             }
-            Job::NeedsConfirm => {
+            Job::NeedsConfirm(observed) => {
                 self.step_save(SaveEvent::NeedsConfirm);
-                self.ask_overwrite(window, cx);
+                self.ask_overwrite(observed, window, cx);
             }
             Job::Failed(message) => {
                 self.step_save(SaveEvent::WriteFailed);
@@ -571,7 +554,12 @@ impl EditorView {
         self.run_pending_recheck(window, cx);
     }
 
-    fn ask_overwrite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn ask_overwrite(
+        &mut self,
+        observed: Option<Observed>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let name = file_name(&self.path);
         let view = cx.weak_entity();
         let shown = prompt::open(
@@ -588,7 +576,7 @@ impl EditorView {
                 let _ = view.update(cx, |this, cx| match choice {
                     Some(0) => {
                         this.step_save(SaveEvent::ConflictConfirmed);
-                        this.begin_save(true, window, cx)
+                        this.write(WriteMode::ConfirmedOverwrite(observed), window, cx)
                     }
                     _ => this.decline_save(window, cx),
                 });
@@ -682,7 +670,37 @@ mod tests {
         assert!(matches!(write(WriteMode::Manual), Job::Written(_)));
     }
 
-    const BEGIN: SaveAction = SaveAction::BeginWrite { overwrite: false };
+    #[test]
+    fn confirmed_overwrite_rechecks_the_version_shown_to_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes");
+        std::fs::write(&path, b"initial").unwrap();
+        let initial = observe(&path).unwrap().unwrap();
+        std::fs::write(&path, b"first external edit").unwrap();
+        let Job::NeedsConfirm(expected) = write_buffer(
+            &path,
+            b"buffer",
+            WriteMode::Manual,
+            initial.state,
+            initial.hash,
+        ) else {
+            panic!("expected a conflict");
+        };
+        std::fs::write(&path, b"second external edit").unwrap();
+        assert!(matches!(
+            write_buffer(
+                &path,
+                b"buffer",
+                WriteMode::ConfirmedOverwrite(expected),
+                initial.state,
+                initial.hash
+            ),
+            Job::NeedsConfirm(_)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), b"second external edit");
+    }
+
+    const BEGIN: SaveAction = SaveAction::BeginWrite;
 
     #[test]
     fn request_while_idle_starts_a_write() {
@@ -752,11 +770,7 @@ mod tests {
     fn conflict_confirmed_writes_with_overwrite() {
         assert_eq!(
             save_step(SaveState::Confirming, SaveEvent::ConflictConfirmed, false),
-            (
-                SaveState::Writing,
-                SaveAction::BeginWrite { overwrite: true },
-                false
-            )
+            (SaveState::Writing, SaveAction::BeginWrite, false)
         );
     }
 

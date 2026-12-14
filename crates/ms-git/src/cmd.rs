@@ -125,7 +125,11 @@ impl Git {
         ok_codes: &[i32],
     ) -> Result<(Output, bool), GitError> {
         let mut cmd = Command::new(&self.program);
-        cmd.arg("-C").arg(cwd).args(args);
+        cmd.arg("-c")
+            .arg("core.fsmonitor=false")
+            .arg("-C")
+            .arg(cwd)
+            .args(args);
         for (k, v) in &self.env {
             cmd.env(k, v);
         }

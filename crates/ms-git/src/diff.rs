@@ -32,6 +32,7 @@ impl Repo {
                     o("diff"),
                     o("--no-color"),
                     o("--no-ext-diff"),
+                    o("--no-textconv"),
                 ]);
                 &[0]
             }
@@ -41,6 +42,7 @@ impl Repo {
                     o("diff"),
                     o("--no-color"),
                     o("--no-ext-diff"),
+                    o("--no-textconv"),
                     o("--cached"),
                 ]);
                 &[0]
@@ -50,6 +52,7 @@ impl Repo {
                     o("diff"),
                     o("--no-color"),
                     o("--no-ext-diff"),
+                    o("--no-textconv"),
                     o("--no-index"),
                     o("--"),
                     o("/dev/null"),

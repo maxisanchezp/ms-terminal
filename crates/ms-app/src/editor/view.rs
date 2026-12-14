@@ -674,14 +674,14 @@ impl Render for EditorView {
                     menu.min_w(px(180.))
                         .item(PopupMenuItem::new("Find").icon(Glyph::Search).on_click(
                             move |_, _, cx| {
-                                let _ = find_editor.update(cx, |this, cx| this.find(cx));
+                                find_editor.update(cx, |this, cx| this.find(cx));
                             },
                         ))
                         .item(
                             PopupMenuItem::new("Toggle Soft Wrap")
                                 .icon(Glyph::TextWrap)
                                 .on_click(move |_, window, cx| {
-                                    let _ = wrap_editor
+                                    wrap_editor
                                         .update(cx, |this, cx| this.toggle_soft_wrap(window, cx));
                                 }),
                         )

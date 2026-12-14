@@ -158,10 +158,14 @@ impl TerminalHandle {
             std::thread::Builder::new()
                 .name("pty-waiter".into())
                 .spawn(move || {
-                    let code = wait_exit_code(child_pid);
-                    reaped.store(true, Ordering::SeqCst);
-                    // Pty::drop re-signals and waits the pid we just reaped; harmless (ECHILD).
-                    drop(lock(&pty).take());
+                    let code = observe_exit_code(child_pid);
+                    {
+                        let mut pty = lock(&pty);
+                        // Alacritty signals and reaps on drop. waitid leaves the PID
+                        // reserved until that drop completes under the signal lock.
+                        drop(pty.take());
+                        reaped.store(true, Ordering::Release);
+                    }
                     push_event(&events, TermEvent::ChildExit(code));
                     on_wakeup();
                 })?
@@ -266,45 +270,37 @@ impl Drop for TerminalHandle {
         let waiter = self.waiter.take();
         let reader = self.reader.take();
         let writer = self.writer.take();
-        let reaped = self.reaped.clone();
+        let pty = self.pty.clone();
         let pid = self.pid;
         let spawned = std::thread::Builder::new()
             .name("pty-reaper".into())
-            .spawn(move || reap(pid, &reaped, waiter, reader, writer));
-        if spawned.is_err() && !self.reaped.load(Ordering::SeqCst) {
-            // No thread to wait on: go straight to SIGKILL; the waiter thread
-            // (detached with its handle dropped) still reaps the child.
-            // SAFETY: plain signal send; the child is not yet reaped so the pid is ours.
-            unsafe {
-                libc::kill(self.pid, libc::SIGKILL);
-            }
+            .spawn(move || reap(pid, &pty, waiter, reader, writer));
+        if spawned.is_err() {
+            signal_child(&self.pty, self.pid, libc::SIGKILL);
         }
+    }
+}
+
+fn signal_child(pty: &Mutex<Option<Pty>>, pid: libc::pid_t, signal: libc::c_int) {
+    let child = lock(pty);
+    if child.is_some() {
+        // SAFETY: the waiter holds the same lock while releasing and reaping the PTY.
+        unsafe { libc::kill(pid, signal) };
     }
 }
 
 /// SIGHUP, then SIGKILL after 500 ms, then join the helper threads.
 fn reap(
     pid: libc::pid_t,
-    reaped: &AtomicBool,
+    pty: &Mutex<Option<Pty>>,
     waiter: Option<JoinHandle<()>>,
     reader: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
 ) {
     if let Some(waiter) = waiter {
-        if !reaped.load(Ordering::SeqCst) {
-            // SAFETY: plain signal send; the child is not yet reaped so the pid is ours.
-            unsafe {
-                libc::kill(pid, libc::SIGHUP);
-            }
-            if !wait_finished(&waiter, Duration::from_millis(500)) {
-                // Re-check: never signal a pid that was reaped in the meantime.
-                if !reaped.load(Ordering::SeqCst) {
-                    // SAFETY: SIGKILL cannot be caught; the waiter then reaps.
-                    unsafe {
-                        libc::kill(pid, libc::SIGKILL);
-                    }
-                }
-            }
+        signal_child(pty, pid, libc::SIGHUP);
+        if !wait_finished(&waiter, Duration::from_millis(500)) {
+            signal_child(pty, pid, libc::SIGKILL);
         }
         let _ = waiter.join();
     }
@@ -350,16 +346,25 @@ fn write_all_retry(f: &mut File, mut bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Block until the child is reaped and map its status (`None` when killed by a signal).
-fn wait_exit_code(pid: libc::pid_t) -> Option<i32> {
+/// Observe exit without releasing the PID. Pty::drop owns the actual reap.
+fn observe_exit_code(pid: libc::pid_t) -> Option<i32> {
     loop {
-        let mut status = 0;
-        // SAFETY: `status` is a valid out pointer.
-        let r = unsafe { libc::waitpid(pid, &mut status, 0) };
-        if r == pid {
-            return libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
+        let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: waitid initializes the writable status for this child.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as _,
+                status.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            // SAFETY: waitid succeeded, and si_status is valid for CLD_EXITED.
+            let status = unsafe { status.assume_init() };
+            return (status.si_code == libc::CLD_EXITED).then(|| unsafe { status.si_status() });
         }
-        if r < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
             return None;
         }
     }
