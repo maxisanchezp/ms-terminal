@@ -22,7 +22,7 @@ fn cmd(args: &[&str]) -> TerminalHandle {
     .unwrap()
 }
 
-fn wait_until(mut predicate: impl FnMut() -> bool) {
+fn wait_until(mut predicate: impl FnMut() -> bool, context: impl FnOnce() -> String) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         if predicate() {
@@ -30,27 +30,49 @@ fn wait_until(mut predicate: impl FnMut() -> bool) {
         }
         thread::sleep(Duration::from_millis(10));
     }
-    panic!("ConPTY did not produce the expected result");
+    panic!("ConPTY did not produce the expected result\n{}", context());
+}
+
+fn screen(terminal: &TerminalHandle) -> String {
+    terminal.with_core(|core| {
+        let snapshot = core.snapshot(&Palette::default_dark());
+        (0..24)
+            .map(|row| format!("{row:2}|{}|", snapshot.row_text(row)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
 }
 
 #[test]
 fn reports_the_shell_exit_status() {
     let terminal = cmd(&["/d", "/c", "exit", "7"]);
-    wait_until(|| {
-        terminal
-            .poll_events()
-            .contains(&TermEvent::ChildExit(Some(7)))
-    });
+    wait_until(
+        || {
+            terminal
+                .poll_events()
+                .contains(&TermEvent::ChildExit(Some(7)))
+        },
+        || format!("screen:\n{}", screen(&terminal)),
+    );
 }
 
 #[test]
 fn interactive_shell_receives_input_and_renders_its_output() {
     let terminal = cmd(&["/d", "/q"]);
     terminal.write(b"echo mst-conpty-check\r".to_vec());
-    wait_until(|| {
-        terminal.with_core(|core| {
-            let snapshot = core.snapshot(&Palette::default_dark());
-            (0..24).any(|row| snapshot.row_text(row) == "mst-conpty-check")
-        })
-    });
+    wait_until(
+        || {
+            terminal.with_core(|core| {
+                let snapshot = core.snapshot(&Palette::default_dark());
+                (0..24).any(|row| snapshot.row_text(row) == "mst-conpty-check")
+            })
+        },
+        || {
+            format!(
+                "screen:\n{}\nevents: {:?}",
+                screen(&terminal),
+                terminal.poll_events()
+            )
+        },
+    );
 }
