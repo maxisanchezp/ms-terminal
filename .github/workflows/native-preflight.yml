@@ -61,8 +61,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@7b25afce168f9439cf99dd4cfba0408820bf4d63 # 1.98
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
-      - name: Run ConPTY tests
+      - name: Run tests of the ported crates
         if: github.ref_name == 'release/windows-pty'
-        run: cargo test -p ms-term-core --locked --no-fail-fast
+        run: cargo test -p ms-term-core -p ms-usage --locked --no-fail-fast
       - name: Identify Windows port build blockers
         run: cargo check --workspace --all-targets --locked --keep-going
