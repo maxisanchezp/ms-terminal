@@ -131,11 +131,14 @@ pub fn top_trash(topdir: &Path, uid: u32, dot_trash_ok: bool) -> TopTrash {
     }
 }
 
+/// The sticky bit; `libc::S_ISVTX` is `u16` on macOS but `mode()` is `u32`.
+const STICKY_BIT: u32 = 0o1000;
+
 /// `$topdir/.Trash` is usable only as a real directory (not a symlink) with
 /// the sticky bit set.
 fn dot_trash_ok(topdir: &Path) -> bool {
     std::fs::symlink_metadata(topdir.join(".Trash"))
-        .is_ok_and(|m| m.is_dir() && m.mode() & libc::S_ISVTX != 0)
+        .is_ok_and(|m| m.is_dir() && m.mode() & STICKY_BIT != 0)
 }
 
 fn untrusted() -> io::Error {
