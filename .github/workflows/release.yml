@@ -1,0 +1,182 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Package version (v-prefixed); manual runs build and verify without publishing
+        required: true
+        default: v0.1.0
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      value: ${{ steps.version.outputs.value }}
+      bundle: ${{ steps.version.outputs.bundle }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - name: Read release version
+        id: version
+        env:
+          RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
+        run: |
+          if [[ ! "$RELEASE_VERSION" =~ ^v([0-9]+)\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Release tags must use a v-prefixed semantic version" >&2
+            exit 1
+          fi
+          value=${RELEASE_VERSION#v}
+          echo "value=$value" >> "$GITHUB_OUTPUT"
+          # macOS bundle versions accept only numeric major.minor.patch.
+          echo "bundle=${value%%[-+]*}" >> "$GITHUB_OUTPUT"
+          # 0.x versions and versions with a suffix are marked as pre-releases.
+          if [[ "${BASH_REMATCH[1]}" == 0 || -n "${BASH_REMATCH[2]}" ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  linux:
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@7b25afce168f9439cf99dd4cfba0408820bf4d63 # 1.98
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev fakeroot desktop-file-utils xvfb xauth mesa-vulkan-drivers \
+            libfontconfig1-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Check formatting, lint and tests
+        run: |
+          rustup component add rustfmt clippy
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+      - name: Build Linux executable
+        run: cargo build --release --locked -p ms-app
+      - name: Create package root
+        run: |
+          mkdir -p package-root/usr/bin package-root/usr/share/applications
+          install -m755 target/release/ms-terminal package-root/usr/bin/ms-terminal
+          install -m755 scripts/mst package-root/usr/bin/mst
+          install -m644 packaging/linux/ms-terminal.desktop package-root/usr/share/applications/ms-terminal.desktop
+          scripts/install-icons package-root/usr/share
+      - name: Validate desktop entry and linked libraries
+        run: |
+          desktop-file-validate package-root/usr/share/applications/ms-terminal.desktop
+          ! ldd target/release/ms-terminal | grep 'not found'
+      - name: Build deb package
+        env:
+          PACKAGE_VERSION: ${{ needs.version.outputs.value }}
+        run: |
+          mkdir -p deb-root/DEBIAN
+          cp -a package-root/usr deb-root/
+          cat > deb-root/DEBIAN/control <<EOF
+          Package: ms-terminal
+          Version: ${PACKAGE_VERSION}
+          Section: x11
+          Priority: optional
+          Architecture: amd64
+          Depends: libxcb1, libxcb-xkb1, libx11-6, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libwayland-client0
+          Maintainer: ms-terminal contributors
+          Description: Graphical terminal emulator and code editor
+          EOF
+          dpkg-deb --build --root-owner-group deb-root ms-terminal-linux-amd64.deb
+      - name: Build portable archive
+        run: tar -czf ms-terminal-linux-x86_64.tar.gz -C package-root usr
+      - name: Verify packaged mst
+        run: |
+          dpkg-deb --extract ms-terminal-linux-amd64.deb smoke-deb
+          mkdir smoke-archive
+          tar -xzf ms-terminal-linux-x86_64.tar.gz -C smoke-archive
+          diff -r smoke-deb/usr smoke-archive/usr
+          xvfb-run -a scripts/smoke-mst "$PWD/smoke-deb/usr/bin"
+      - name: Store verified packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-linux
+          path: |
+            ms-terminal-linux-amd64.deb
+            ms-terminal-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  macos:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@7b25afce168f9439cf99dd4cfba0408820bf4d63 # 1.98
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - name: Test and build macOS executable
+        run: |
+          cargo test --workspace --locked --no-fail-fast
+          cargo build --release --locked -p ms-app
+      - name: Assemble and verify app bundle
+        env:
+          ARCH: ${{ matrix.arch }}
+          BUNDLE_VERSION: ${{ needs.version.outputs.bundle }}
+        run: |
+          package="$RUNNER_TEMP/package/MS Terminal"
+          app="$package/MS Terminal.app"
+          scripts/package-macos "$BUNDLE_VERSION" "$package" target/release/ms-terminal
+          lipo "$app/Contents/MacOS/ms-terminal" -verify_arch "$ARCH"
+          scripts/smoke-mst "$app/Contents/MacOS" "$app/Contents/Resources"
+          install -m755 packaging/macos/mst "$package/mst"
+          mkdir -p dist
+          ditto -c -k --keepParent "$package" "dist/ms-terminal-macos-$ARCH.zip"
+          # Any unzip tool must give back a bundle whose signature still holds.
+          unzip -q "dist/ms-terminal-macos-$ARCH.zip" -d "$RUNNER_TEMP/unzipped"
+          codesign --verify --strict "$RUNNER_TEMP/unzipped/MS Terminal/MS Terminal.app"
+      - name: Store verified package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: dist/ms-terminal-macos-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag' && github.event_name == 'push'
+    needs: [version, linux, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-*
+          path: assets
+          merge-multiple: true
+      - name: Create checksums
+        working-directory: assets
+        run: sha256sum * > SHA256SUMS
+      - name: Publish release
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+        run: |
+          flags=()
+          if [[ "$PRERELEASE" == true ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" assets/* --verify-tag \
+            --title "MS Terminal ${GITHUB_REF_NAME}" \
+            --notes-file packaging/release-notes.md --generate-notes "${flags[@]}"

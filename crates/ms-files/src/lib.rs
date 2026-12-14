@@ -8,7 +8,11 @@ mod load;
 mod ops;
 mod recovery;
 mod save;
-#[cfg(unix)]
+/// The freedesktop trash on Linux and other Unix desktops.
+#[cfg(all(unix, not(target_os = "macos")))]
+mod trash;
+#[cfg(target_os = "macos")]
+#[path = "trash_macos.rs"]
 mod trash;
 #[cfg(windows)]
 #[path = "trash_windows.rs"]
@@ -24,7 +28,7 @@ pub use load::{
 pub use ops::{NameError, create_dir, create_file, rename_no_replace, validate_name};
 pub use recovery::{RecoveryEntry, RecoveryStore};
 pub use save::{atomic_write, atomic_write_checked};
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub use trash::{TopTrash, TrashDir, TrashError, find_topdir, move_to_trash, top_trash};
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 pub use trash::{TrashDir, TrashError, move_to_trash};
