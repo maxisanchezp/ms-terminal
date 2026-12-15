@@ -6,6 +6,7 @@
 //! status run is in flight at a time (a trigger during a run queues exactly
 //! one more) and only one operation runs at a time.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,7 +25,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ms_files::{TrashDir, TrashError, move_to_trash};
-use ms_git::{DiffSide, Entry, Git, GitError, Repo, Status, needs_editor};
+use ms_git::{Change, DiffSide, Entry, Git, GitError, Repo, Status, needs_editor};
 
 use super::model::{
     Sections, branch_line, can_commit, commit_blocker, has_diff, row_badge, sections,
@@ -35,7 +36,7 @@ use crate::workspace::Workspace;
 
 /// How often the status is read while the panel is shown.
 const POLL: Duration = Duration::from_secs(2);
-const ROW_HEIGHT: f32 = 36.0;
+const ROW_HEIGHT: f32 = 44.0;
 const GIT_DOWNLOAD_URL: &str = "https://git-scm.com/downloads/";
 
 /// A git command the palette (or the commit shortcut) can run.
@@ -130,6 +131,7 @@ pub struct GitPanel {
     discover_task: Task<()>,
     status: Option<Status>,
     sections: Sections,
+    selected: [HashSet<PathBuf>; 2],
     /// The last status run failed with this.
     status_error: Option<String>,
     status_running: bool,
@@ -182,6 +184,7 @@ impl GitPanel {
             discover_task: Task::ready(()),
             status: None,
             sections: Sections::default(),
+            selected: Default::default(),
             status_error: None,
             status_running: false,
             status_queued: false,
@@ -268,6 +271,7 @@ impl GitPanel {
         self.discover_task = Task::ready(());
         self.status = None;
         self.sections = Sections::default();
+        self.selected = Default::default();
         self.status_error = None;
         self.status_running = false;
         self.status_queued = false;
@@ -470,6 +474,19 @@ impl GitPanel {
                     });
                 }
                 self.sections = sections(&status);
+                for (selected, entries) in self
+                    .selected
+                    .iter_mut()
+                    .zip([&self.sections.changes, &self.sections.staged])
+                {
+                    if !selected.is_empty() {
+                        *selected = entries
+                            .iter()
+                            .filter(|entry| selected.contains(&entry.path))
+                            .map(|entry| entry.path.clone())
+                            .collect();
+                    }
+                }
                 self.status = Some(status);
                 self.status_error = None;
                 if let Some(action) = self.pending.take()
@@ -654,65 +671,85 @@ impl GitPanel {
         .detach();
     }
 
-    fn paths_of(entry: &Entry) -> Vec<PathBuf> {
-        let mut paths = vec![entry.path.clone()];
-        paths.extend(entry.orig_path.clone());
-        paths
+    fn paths_of(entry: &Entry, staged: bool) -> impl Iterator<Item = PathBuf> + '_ {
+        let change = if staged { entry.staged } else { entry.unstaged };
+        std::iter::once(entry.path.clone()).chain(
+            entry
+                .orig_path
+                .iter()
+                .filter(move |_| change == Some(Change::Renamed))
+                .cloned(),
+        )
     }
 
-    fn stage(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = Self::paths_of(entry);
-        self.start_op(
-            "Stage",
-            true,
-            move |repo, cancel| repo.stage(&paths, Some(cancel)),
-            |_, _, _| {},
-            window,
-            cx,
-        );
-    }
-
-    fn unstage(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = Self::paths_of(entry);
+    fn toggle_stage(
+        &mut self,
+        staged: bool,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let unborn = self.status.as_ref().is_some_and(|s| s.branch.unborn);
         self.start_op(
-            "Unstage",
+            if staged { "Unstage" } else { "Stage" },
             true,
-            move |repo, cancel| repo.unstage(&paths, unborn, Some(cancel)),
+            move |repo, cancel| {
+                if staged {
+                    repo.unstage(&paths, unborn, Some(cancel))
+                } else {
+                    repo.stage(&paths, Some(cancel))
+                }
+            },
             |_, _, _| {},
             window,
             cx,
         );
     }
 
-    /// Ask, then throw the change away (an untracked file goes to the Trash).
-    fn discard(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
+    fn discard(
+        &mut self,
+        entries: Vec<Entry>,
+        all: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let RepoState::Ready(repo) = &self.repo else {
             return;
         };
-        if self.busy.is_some() {
+        if self.busy.is_some() || entries.is_empty() {
             return;
         }
         let expected = Arc::clone(repo);
-        let absolute = repo.top().join(&entry.path);
-        let unsaved = self
-            .workspace
-            .upgrade()
-            .is_some_and(|ws| ws.read(cx).has_unsaved_under(&absolute, cx));
+        let unsaved = self.workspace.upgrade().is_some_and(|ws| {
+            entries.iter().any(|entry| {
+                ws.read(cx)
+                    .has_unsaved_under(&repo.top().join(&entry.path), cx)
+            })
+        });
         let mut lines = Vec::new();
-        if entry.untracked {
-            lines.push("The file will be moved to Trash.".to_owned());
+        if all || entries.len() > 1 {
+            lines.push("Working tree edits will be lost. Staged changes will be kept.".to_owned());
+            if self.sections.changes.iter().any(|entry| entry.conflicted) {
+                lines.push("Files with merge conflicts will be skipped.".to_owned());
+            }
+        }
+        if entries.iter().any(|entry| entry.untracked) {
+            lines.push("Untracked files will be moved to Trash.".to_owned());
         }
         if unsaved {
-            lines.push("It has unsaved changes in an open tab.".to_owned());
+            lines.push("Some of these files have unsaved edits in open tabs.".to_owned());
         }
         let question = Prompt {
-            title: format!(
-                "Discard changes to \u{201c}{}\u{201d}?",
-                entry.path.to_string_lossy()
-            ),
+            title: if all || entries.len() > 1 {
+                format!("Discard changes to {} files?", entries.len())
+            } else {
+                format!("Discard changes to “{}”?", entries[0].path.display())
+            },
             lines,
-            buttons: vec![("Discard", Kind::Danger), ("Cancel", Kind::Plain)],
+            buttons: vec![
+                (if all { "Discard All" } else { "Discard" }, Kind::Danger),
+                ("Cancel", Kind::Plain),
+            ],
             initial_focus: 1,
         };
         let view = cx.weak_entity();
@@ -720,31 +757,53 @@ impl GitPanel {
             if choice == Some(0) {
                 let _ = view.update(cx, |this, cx| {
                     if this.showing_repo(&expected) {
-                        this.do_discard(entry, window, cx);
+                        this.do_discard(entries, all, window, cx);
                     }
                 });
             }
         });
     }
 
-    fn do_discard(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
+    fn do_discard(
+        &mut self,
+        entries: Vec<Entry>,
+        all: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cancellable = all || entries.len() > 1 || entries.iter().any(|entry| !entry.untracked);
         self.start_op(
-            "Discard",
-            !entry.untracked,
+            if all { "Discard All" } else { "Discard" },
+            cancellable,
             move |repo, cancel| {
-                if !entry.untracked {
-                    return repo.discard(&entry, Some(cancel));
+                for entry in entries {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(GitError::Cancelled);
+                    }
+                    if !entry.untracked {
+                        repo.discard(&entry, Some(cancel))?;
+                        continue;
+                    }
+                    let target = repo.top().join(&entry.path);
+                    TrashDir::for_path(&target)
+                        .and_then(|trash| move_to_trash(&target, &trash))
+                        .map_err(|err| {
+                            let detail = match err {
+                                TrashError::CrossDevice => {
+                                    "File is on another filesystem.".to_owned()
+                                }
+                                TrashError::Io(err) => err.to_string(),
+                            };
+                            GitError::Failed {
+                                code: None,
+                                stderr: format!(
+                                    "Could not move “{}” to Trash. {detail}",
+                                    entry.path.display()
+                                ),
+                            }
+                        })?;
                 }
-                let failed = |stderr: String| GitError::Failed { code: None, stderr };
-                let target = repo.top().join(&entry.path);
-                let trashed =
-                    TrashDir::for_path(&target).and_then(|trash| move_to_trash(&target, &trash));
-                trashed.map(drop).map_err(|e| match e {
-                    TrashError::CrossDevice => failed(
-                        "This file is on another filesystem. Delete it from a terminal.".to_owned(),
-                    ),
-                    TrashError::Io(e) => failed(e.to_string()),
-                })
+                Ok(())
             },
             |_, _, _| {},
             window,
@@ -796,40 +855,155 @@ impl GitPanel {
             .sum()
     }
 
+    fn section_entries(&self, staged: bool) -> &[Entry] {
+        if staged {
+            &self.sections.staged
+        } else {
+            &self.sections.changes
+        }
+    }
+
+    fn action_entries(&self, staged: bool, all: bool) -> impl Iterator<Item = &Entry> {
+        let selected = &self.selected[usize::from(staged)];
+        self.section_entries(staged)
+            .iter()
+            .filter(move |entry| all || selected.contains(&entry.path))
+    }
+
     fn render_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let staged_len = self.sections.staged.len();
         let changes_start = staged_len + usize::from(staged_len > 0);
         let theme = cx.theme();
-        let header = |label: &str, count: usize| {
+        let header = |staged: bool, entries: &[Entry]| {
+            let selected_count = self.selected[usize::from(staged)].len();
+            let all = selected_count == 0;
+            let (label, action) = match (staged, all) {
+                (true, true) => ("Staged", "Unstage All"),
+                (true, false) => ("Staged", "Unstage"),
+                (false, true) => ("Changes", "Stage All"),
+                (false, false) => ("Changes", "Stage"),
+            };
+            let fully_selected = selected_count == entries.len();
+            let count = if all {
+                entries.len().to_string()
+            } else {
+                format!("{selected_count}/{}", entries.len())
+            };
+            let select_action = if fully_selected {
+                "Clear selection"
+            } else {
+                "Select all"
+            };
             h_flex()
                 .id(("git-header", ix))
                 .w_full()
                 .h(px(ROW_HEIGHT))
-                .px_3()
-                .gap_2()
+                .px_4()
+                .flex_wrap()
+                .content_center()
                 .items_center()
+                .gap_x_2()
                 .bg(theme.sidebar)
                 .border_b_1()
                 .border_color(theme.border)
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(label.to_string())
                 .child(
-                    div()
-                        .rounded_sm()
-                        .px_1()
-                        .bg(theme.muted)
-                        .text_color(theme.muted_foreground)
-                        .child(count.to_string()),
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Checkbox::new(("git-select-all", ix))
+                                .large()
+                                .p_px()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(theme.muted_foreground)
+                                .bg(theme.muted_foreground.opacity(0.28))
+                                .hover(|style| {
+                                    style
+                                        .border_color(theme.primary)
+                                        .bg(theme.primary.opacity(0.35))
+                                })
+                                .checked(fully_selected)
+                                .indeterminate(!all && !fully_selected)
+                                .tooltip(select_action)
+                                .accessibility_label(format!("{select_action} in {label}"))
+                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                    let selected = if *checked {
+                                        this.section_entries(staged)
+                                            .iter()
+                                            .map(|entry| entry.path.clone())
+                                            .collect()
+                                    } else {
+                                        HashSet::new()
+                                    };
+                                    this.selected[usize::from(staged)] = selected;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(label)
+                        .child(
+                            div()
+                                .rounded_full()
+                                .px_1p5()
+                                .bg(theme.muted)
+                                .text_color(theme.muted_foreground)
+                                .child(count),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .ml_auto()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .child(
+                            Button::new(("git-toggle-all", ix))
+                                .label(action)
+                                .secondary()
+                                .xsmall()
+                                .px_2()
+                                .disabled(self.busy.is_some())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let paths = this
+                                        .action_entries(staged, all)
+                                        .flat_map(|entry| Self::paths_of(entry, staged))
+                                        .collect();
+                                    this.toggle_stage(staged, paths, window, cx);
+                                })),
+                        )
+                        .children((!staged).then(|| {
+                            Button::new(("git-discard-all", ix))
+                                .label(if all { "Discard All" } else { "Discard" })
+                                .danger()
+                                .outline()
+                                .xsmall()
+                                .px_2()
+                                .disabled(
+                                    self.busy.is_some()
+                                        || self
+                                            .action_entries(false, all)
+                                            .all(|entry| entry.conflicted),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let entries: Vec<_> = this
+                                        .action_entries(false, all)
+                                        .filter(|entry| !entry.conflicted)
+                                        .cloned()
+                                        .collect();
+                                    this.discard(entries, all, window, cx);
+                                }))
+                        })),
                 )
                 .into_any_element()
         };
         let (staged_row, entry) = if staged_len > 0 && ix == 0 {
-            return header("Staged", staged_len);
+            return header(true, &self.sections.staged);
         } else if ix < changes_start {
             (true, self.sections.staged[ix - 1].clone())
         } else if ix == changes_start {
-            return header("Changes", self.sections.changes.len());
+            return header(false, &self.sections.changes);
         } else {
             (false, self.sections.changes[ix - changes_start - 1].clone())
         };
@@ -851,50 +1025,51 @@ impl GitPanel {
             .into_owned();
         let directory = directory.map(|p| p.to_string_lossy().into_owned());
 
-        let toggle = {
-            let target = entry.clone();
-            if staged_row {
-                Button::new(("git-unstage", ix))
-                    .icon(IconName::Minus)
-                    .ghost()
-                    .xsmall()
-                    .tooltip("Unstage")
-                    .disabled(!idle)
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.unstage(&target, window, cx)),
-                    )
-            } else {
-                Button::new(("git-stage", ix))
-                    .icon(IconName::Plus)
-                    .ghost()
-                    .xsmall()
-                    .tooltip("Stage")
-                    .disabled(!idle)
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.stage(&target, window, cx)),
-                    )
-            }
+        let selection_index = usize::from(staged_row);
+        let path = entry.path.clone();
+        let selected = self.selected[selection_index].contains(&path);
+        let checkbox_bg = if selected {
+            theme.primary.opacity(0.15)
+        } else {
+            theme.muted
         };
-        let discard =
-            (!staged_row && !entry.conflicted).then(|| {
-                let target = entry.clone();
-                Button::new(("git-discard", ix))
-                    .icon(IconName::Undo)
-                    .ghost()
-                    .xsmall()
-                    .tooltip("Discard changes")
-                    .disabled(!idle)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.discard(target.clone(), window, cx)
-                    }))
-            });
+        let toggle = Checkbox::new(("git-select-file", ix))
+            .large()
+            .p_1()
+            .rounded_md()
+            .bg(checkbox_bg)
+            .hover(|style| style.bg(theme.primary.opacity(0.24)))
+            .accessibility_label(format!("Select {name}"))
+            .checked(selected)
+            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                cx.stop_propagation();
+                let selection = &mut this.selected[selection_index];
+                if *checked {
+                    selection.insert(path.clone());
+                } else {
+                    selection.remove(&path);
+                }
+                cx.notify();
+            }));
+        let discard = (!staged_row && !entry.conflicted).then(|| {
+            let target = entry.clone();
+            Button::new(("git-discard", ix))
+                .icon(IconName::Undo)
+                .ghost()
+                .xsmall()
+                .tooltip("Discard changes")
+                .disabled(!idle)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.discard(vec![target.clone()], false, window, cx)
+                }))
+        });
 
         let target = entry;
         h_flex()
             .id(("git-row", ix))
             .w_full()
             .h(px(ROW_HEIGHT))
-            .px_3()
+            .px_4()
             .gap_2()
             .items_center()
             .cursor_pointer()
@@ -902,6 +1077,13 @@ impl GitPanel {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_entry(staged_row, &target, window, cx)
             }))
+            .child(
+                h_flex()
+                    .id(("git-row-selection", ix))
+                    .flex_shrink_0()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(toggle),
+            )
             .child(
                 div()
                     .w_5()
@@ -927,15 +1109,13 @@ impl GitPanel {
                             .child(path)
                     })),
             )
-            .child(
-                // A click on a button is not a click on the row.
+            .children(discard.map(|discard| {
                 h_flex()
                     .id(("git-row-actions", ix))
                     .flex_shrink_0()
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .children(discard)
-                    .child(toggle),
-            )
+                    .child(discard)
+            }))
             .into_any_element()
     }
 
@@ -1040,7 +1220,7 @@ impl GitPanel {
             });
             h_flex()
                 .h(px(ROW_HEIGHT))
-                .px_3()
+                .px_4()
                 .gap_2()
                 .items_center()
                 .text_xs()
@@ -1055,9 +1235,9 @@ impl GitPanel {
             .bg(theme.sidebar)
             .border_b_1()
             .border_color(theme.border)
-            .px_3()
-            .py_2()
-            .gap_1()
+            .px_4()
+            .py_3()
+            .gap_2()
             .child(
                 h_flex()
                     .gap_2()
@@ -1167,7 +1347,8 @@ impl GitPanel {
         v_flex()
             .flex_shrink_0()
             .gap_2()
-            .p_3()
+            .px_4()
+            .py_3()
             .bg(theme.sidebar)
             .border_t_1()
             .border_color(theme.border)
@@ -1276,7 +1457,7 @@ impl Render for GitPanel {
             RepoState::Ready(_) => {
                 let status_error = self.status_error.as_ref().map(|text| {
                     div()
-                        .px_3()
+                        .px_4()
                         .py_1()
                         .text_xs()
                         .text_color(danger)
@@ -1342,7 +1523,7 @@ impl Render for GitPanel {
                 h_flex()
                     .flex_shrink_0()
                     .gap_2()
-                    .px_3()
+                    .px_4()
                     .py_2()
                     .items_center()
                     .border_t_1()
