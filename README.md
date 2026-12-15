@@ -9,13 +9,13 @@ MS Terminal is an open-source terminal emulator and lightweight code editor buil
 
 ## Download and install
 
-Download Linux and macOS packages from [GitHub Releases](https://github.com/maxisanchezp/ms-terminal/releases). Each release includes a `SHA256SUMS` file.
+Download packages for Linux, macOS, and Windows from [GitHub Releases](https://github.com/maxisanchezp/ms-terminal/releases). Each release includes a `SHA256SUMS` file.
 
 ### Linux
 
 #### Debian and Ubuntu
 
-Download the [`.deb` for x64](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.1/ms-terminal-linux-amd64.deb) and install it from your downloads folder.
+Download the [`.deb` for x64](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.2/ms-terminal-linux-amd64.deb) and install it from your downloads folder.
 
 ```sh
 sudo apt install ./ms-terminal-linux-amd64.deb
@@ -34,20 +34,18 @@ makepkg -si
 
 #### Other distributions
 
-Download the [Linux tarball for x64](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.1/ms-terminal-linux-x86_64.tar.gz), extract it, and run `usr/bin/ms-terminal` from the extracted folder.
+Download the [Linux tarball for x64](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.2/ms-terminal-linux-x86_64.tar.gz), extract it, and run `usr/bin/ms-terminal` from the extracted folder.
 
 ### macOS
 
-1. Download the ZIP for [Apple Silicon](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.1/ms-terminal-macos-arm64.zip) or [Intel](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.1/ms-terminal-macos-x86_64.zip).
+1. Download the ZIP for [Apple Silicon](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.2/ms-terminal-macos-arm64.zip) or [Intel](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.2/ms-terminal-macos-x86_64.zip).
 2. Unzip it, move `MS Terminal.app` to **Applications**, and open it from Finder.
 3. If Gatekeeper blocks the first launch, verify the download and follow [Apple's first-launch instructions](https://support.apple.com/en-us/102445).
 
-### Windows preview
+### Windows x64
 
-Sign in to GitHub and [download the Windows x64 preview](https://github.com/maxisanchezp/ms-terminal/actions/runs/49288153581/artifacts/16752925544). The download contains the installer and a portable ZIP. If the link expires, open a successful run from [Windows builds](https://github.com/maxisanchezp/ms-terminal/actions/workflows/native-preflight.yml?query=branch%3Arelease%2Fwindows-pty) and download `windows-x86_64-preview`.
-
-- **Installer.** Run `ms-terminal-windows-x86_64-setup.exe`.
-- **Portable ZIP.** Extract it and run `ms-terminal.exe`. If Windows reports a missing runtime, install the [Visual C++ Redistributable](https://aka.ms/vc14/vc_redist.x64.exe).
+- **Installer.** Download and run the [Windows x64 installer](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.2/ms-terminal-windows-x86_64-setup.exe).
+- **Portable ZIP.** Download the [Windows x64 ZIP](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.2/ms-terminal-windows-x86_64.zip), extract it, and run `ms-terminal.exe`. If Windows reports a missing runtime, install the [Visual C++ Redistributable](https://aka.ms/vc14/vc_redist.x64.exe).
 
 ## Update MS Terminal
 
@@ -56,7 +54,7 @@ Updates are manual. Close MS Terminal and use the same installation method as be
 - **Debian and Ubuntu.** Download the new `.deb` from [GitHub Releases](https://github.com/maxisanchezp/ms-terminal/releases) and run `sudo apt install ./ms-terminal-linux-amd64.deb`.
 - **Arch.** In the existing repository checkout, run `git pull --ff-only`, then run `makepkg -si` from `packaging/aur/ms-terminal-bin`.
 - **macOS.** Download the new ZIP and replace `MS Terminal.app` in **Applications**.
-- **Windows.** Download a newer preview and run the installer again. If you use the portable ZIP, extract the new build into a fresh folder.
+- **Windows.** Download the new installer and run it again. If you use the portable ZIP, extract the new build into a fresh folder.
 - **Linux tarball.** Download the new archive and extract it into a fresh folder.
 
 ## Open a file from the terminal

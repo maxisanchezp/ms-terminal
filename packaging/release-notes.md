@@ -6,6 +6,8 @@
 | `ms-terminal-linux-x86_64.tar.gz` | Other Linux distributions (x86_64) |
 | `ms-terminal-macos-arm64.zip` | macOS on Apple Silicon |
 | `ms-terminal-macos-x86_64.zip` | macOS on Intel |
+| `ms-terminal-windows-x86_64-setup.exe` | Windows x64 installer |
+| `ms-terminal-windows-x86_64.zip` | Windows x64 portable ZIP |
 
 Verify a download with `SHA256SUMS`:
 

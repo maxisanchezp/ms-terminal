@@ -2,6 +2,11 @@ name: Native release preflight
 
 on:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: false
   push:
     branches: ['release/native-preflight', 'release/windows-pty']
     paths:
@@ -19,7 +24,7 @@ permissions:
 
 jobs:
   macos:
-    if: github.ref_name != 'release/windows-pty'
+    if: ${{ !inputs.release && github.ref_name != 'release/windows-pty' }}
     strategy:
       fail-fast: false
       matrix:
@@ -68,21 +73,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@7b25afce168f9439cf99dd4cfba0408820bf4d63 # 1.98
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - name: Run tests of the ported crates
-        if: github.ref_name == 'release/windows-pty'
+        if: inputs.release || github.ref_name == 'release/windows-pty'
         run: cargo test -p ms-term-core -p ms-usage -p ms-git -p ms-files -p ms-app --locked --no-fail-fast
       - name: Identify Windows port build blockers
         run: cargo check --workspace --all-targets --locked --keep-going
       - name: Build Windows release binaries
-        if: github.ref_name == 'release/windows-pty'
+        if: inputs.release || github.ref_name == 'release/windows-pty'
         run: cargo build --release --locked -p ms-app
-      - name: Package Windows preview
-        if: github.ref_name == 'release/windows-pty'
+      - name: Package Windows portable ZIP
+        if: inputs.release || github.ref_name == 'release/windows-pty'
         shell: pwsh
+        env:
+          ZIP_NAME: ${{ inputs.release && 'ms-terminal-windows-x86_64.zip' || 'ms-terminal-windows-x86_64-preview.zip' }}
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive -Force -DestinationPath dist/ms-terminal-windows-x86_64-preview.zip -Path target/release/ms-terminal.exe, target/release/mst.exe
+          Compress-Archive -Force -DestinationPath "dist/$env:ZIP_NAME" -Path target/release/ms-terminal.exe, target/release/mst.exe
       - name: Build Windows installer
-        if: github.ref_name == 'release/windows-pty'
+        if: inputs.release || github.ref_name == 'release/windows-pty'
         shell: pwsh
         run: |
           choco install nsis --yes --no-progress
@@ -105,7 +112,7 @@ jobs:
           & $makensis /WX "/DPRODUCT_VERSION=$version" "/DAPP_EXE=$appExe" "/DMST_EXE=$mstExe" "/DLICENSE_FILE=$license" "/DVC_REDIST=$redist" "/DOUTPUT_FILE=$setup" packaging/windows/ms-terminal.nsi
           if ($LASTEXITCODE -ne 0) { throw "Installer build failed ($LASTEXITCODE)" }
       - name: Test Windows installer
-        if: github.ref_name == 'release/windows-pty'
+        if: inputs.release || github.ref_name == 'release/windows-pty'
         shell: pwsh
         run: |
           $setup = Join-Path $PWD 'dist\ms-terminal-windows-x86_64-setup.exe'
@@ -139,8 +146,8 @@ jobs:
             if (Test-Path $path) { throw "Uninstall left $path behind" }
           }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: github.ref_name == 'release/windows-pty'
+        if: inputs.release || github.ref_name == 'release/windows-pty'
         with:
-          name: windows-x86_64-preview
+          name: ${{ inputs.release && 'release-windows-x86_64' || 'windows-x86_64-preview' }}
           path: dist/*
           if-no-files-found: error
