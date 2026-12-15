@@ -16,9 +16,21 @@ MS Terminal is a Rust desktop application that brings terminal sessions, code ed
 
 The crates are members of the root Cargo workspace. The executable is named `ms-terminal`.
 
-## Current boundaries
+## Editor support
 
-The editor provides syntax highlighting and Tree-sitter syntax diagnostics for supported languages. Language-server integration is not currently included. Linux packaging is being prepared for x86_64. Other operating systems require separate build and runtime validation.
+The editor provides syntax highlighting and Tree-sitter syntax diagnostics for supported languages. Language-server integration is outside the current feature set.
+
+## Distribution
+
+[GitHub Releases](https://github.com/maxisanchezp/ms-terminal/releases) hosts prereleases and a `SHA256SUMS` file for verifying the downloads.
+
+| Platform | Packages |
+| --- | --- |
+| Linux x86_64 | Debian package for Debian and Ubuntu, plus a tarball for other distributions |
+| macOS Apple Silicon and Intel | Separate ZIP archives containing the app and the `mst` launcher |
+| Windows x64 | Installer and portable ZIP |
+
+Arch Linux x86_64 users can build and install the package from the [repository recipe](../packaging/aur/ms-terminal-bin/PKGBUILD) while AUR publication is pending. See the [installation instructions](../README.md#download-and-install) for each platform.
 
 ## Development
 
