@@ -31,6 +31,7 @@
     "bindings": {
       "ctrl-f": "editor::Find",
       "ctrl-s": "editor::Save",
+      "ctrl-x": "editor::Cut",
       "ctrl-shift-z": "editor::Redo",
       "alt-z": "editor::ToggleSoftWrap",
       "ctrl-d": "editor::SelectNextOccurrence",

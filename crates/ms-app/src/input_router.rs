@@ -764,6 +764,7 @@ mod tests {
     fn new_editor_bindings_dispatch() {
         let c = editor_stack();
         let d = |s: &str| Route::Dispatch(s.into());
+        assert_eq!(go(gk("c", "x", None), &c), d("editor::Cut"));
         assert_eq!(go(gk("cs", "z", None), &c), d("editor::Redo"));
         assert_eq!(go(gk("a", "z", None), &c), d("editor::ToggleSoftWrap"));
         assert_eq!(

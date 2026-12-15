@@ -75,6 +75,18 @@ impl LineCommand {
     }
 }
 
+pub(super) fn cut_line(buffer: &Rope, cursor: usize) -> Option<(Range<usize>, String)> {
+    let edit = LineCommand::Delete.edit(buffer, cursor..cursor)?;
+    if edit.range.is_empty() {
+        return None;
+    }
+    let line = buffer.offset_to_position(cursor).line as usize;
+    let start = buffer.line_start_offset(line);
+    // Deleting the last line can consume the preceding newline.
+    let text = buffer.slice(start..edit.range.end).to_string();
+    Some((edit.range, text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +125,14 @@ mod tests {
         assert_eq!(apply(Delete, "α\nb\n", 3..4), ("α\n".into(), 3..3));
         assert!(MoveUp.edit(&Rope::from("a"), 0..0).is_none());
         assert!(MoveDown.edit(&Rope::from("a"), 0..0).is_none());
+    }
+
+    #[test]
+    fn cut_line_copies_the_line_and_deletes_its_separator() {
+        let text = Rope::from("a\nβ\nc");
+        assert_eq!(cut_line(&text, 4), Some((2..5, "β\n".into())));
+        assert_eq!(cut_line(&text, 5), Some((4..6, "c".into())));
+        assert_eq!(cut_line(&Rope::from("β"), 0), Some((0..2, "β".into())));
+        assert_eq!(cut_line(&Rope::from(""), 0), None);
     }
 }

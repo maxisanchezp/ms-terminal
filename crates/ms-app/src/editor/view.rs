@@ -13,7 +13,7 @@ use gpui_kit::component::{IconName, RopeExt as _, Sizable as _, h_flex};
 use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::component::input::{
-    Editor, EditorState, Escape, InputEvent, Position, Redo, TabSize,
+    Cut, Editor, EditorState, Escape, InputEvent, Position, Redo, TabSize,
 };
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -456,6 +456,28 @@ impl EditorView {
         }
     }
 
+    fn cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Body::Text { state, .. } = &self.body else {
+            return;
+        };
+        let editor = state.read(cx);
+        if !editor.focus_handle(cx).is_focused(window) || editor.is_copyable() {
+            window.dispatch_action(Box::new(Cut), cx);
+            return;
+        }
+        if !editor.is_editable() {
+            return;
+        }
+        if let Some((range, text)) = super::lines::cut_line(editor.text(), editor.cursor()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            state.update(cx, |state, cx| {
+                state.set_selected_range(range, cx);
+                state.replace("", window, cx);
+            });
+            self.occurrences.reset();
+        }
+    }
+
     fn edit_lines(&mut self, command: LineCommand, window: &mut Window, cx: &mut Context<Self>) {
         let Body::Text { state, .. } = &self.body else {
             return;
@@ -684,6 +706,7 @@ impl Render for EditorView {
             .track_focus(&self.root_focus)
             .on_action(cx.listener(|this, _: &actions::Save, w, cx| this.request_save(w, cx)))
             .on_action(cx.listener(|this, _: &actions::Find, _, cx| this.find(cx)))
+            .on_action(cx.listener(|this, _: &actions::Cut, w, cx| this.cut(w, cx)))
             .on_action(cx.listener(|this, _: &actions::Redo, w, cx| this.redo(w, cx)))
             .on_action(cx.listener(|this, _: &actions::DuplicateLineUp, w, cx| {
                 this.edit_lines(LineCommand::DuplicateUp, w, cx)

@@ -30,7 +30,7 @@ define_actions! {
     explorer: [NewFile, NewFolder, Rename, Trash, Expand, Collapse, ToggleHiddenFiles, Copy, Cut, Paste, PasteMove, SelectAll],
     git: [Commit, Fetch, Pull, Push, Refresh],
     usage: [Open],
-    editor: [Find, Save, Redo, ToggleSoftWrap, SelectNextOccurrence, DuplicateLineUp, DuplicateLineDown, MoveLineUp, MoveLineDown, DeleteLine],
+    editor: [Find, Save, Cut, Redo, ToggleSoftWrap, SelectNextOccurrence, DuplicateLineUp, DuplicateLineDown, MoveLineUp, MoveLineDown, DeleteLine],
     terminal: [Copy, Cut, Paste, SelectAll, Clear, Reset, PageUp, PageDown, ScrollTop, ScrollBottom, RenameTab, SearchScrollback],
     command_palette: [Toggle],
     file_finder: [Toggle],

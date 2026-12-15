@@ -46,6 +46,7 @@ impl CommandRegistry {
             ("workspace::ToggleGitPanel", "Toggle Git Panel"),
             ("editor::Find", "Find in File"),
             ("editor::Save", "Save"),
+            ("editor::Cut", "Cut Text"),
             ("editor::Redo", "Redo"),
             ("editor::ToggleSoftWrap", "Toggle Soft Wrap"),
             ("editor::SelectNextOccurrence", "Select Next Occurrence"),
