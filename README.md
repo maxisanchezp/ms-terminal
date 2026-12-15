@@ -57,6 +57,18 @@ Updates are manual. Close MS Terminal and use the same installation method as be
 - **Windows.** Download the new installer and run it again. If you use the portable ZIP, extract the new build into a fresh folder.
 - **Linux tarball.** Download the new archive and extract it into a fresh folder.
 
+### Update the Linux app launcher from source
+
+From the repository root, fetch the latest changes on `main` and rebuild the installed app.
+
+```sh
+git switch main
+git pull --ff-only origin main
+./scripts/install-launcher
+```
+
+Close MS Terminal and reopen it from your application menu to use the new build. To compile without updating the launcher, run `cargo build --release --locked -p ms-app --bin ms-terminal`. The binary is at `target/release/ms-terminal` by default.
+
 ## Open a file from the terminal
 
 With MS Terminal running, use `mst path/to/file` to open a file in the editor. If you downloaded an archive, add the folder containing `mst` to your `PATH`.
@@ -100,3 +112,39 @@ MS Terminal is distributed under the MIT License. See [LICENSE](LICENSE).
 ## Contributing
 
 For a high-level description of the codebase, see [Project overview](docs/project-overview.md).
+
+### Publish new downloads for Linux, macOS, and Windows
+
+Pushing to `main` updates the source. Pushing a version tag starts the [release workflow](.github/workflows/release.yml), which builds, tests, and publishes the platform packages and `SHA256SUMS` on GitHub.
+
+Start from an up-to-date `main`. For example, to prepare `v0.1.3`, set the package versions in `crates/*/Cargo.toml` and `pkgver` in `packaging/linux/PKGBUILD` to `0.1.3`. Update the version in the README download links as part of the release commit. Run Cargo once without `--locked` to refresh `Cargo.lock`, then test and push the commit and tag.
+
+```sh
+cargo check --workspace
+cargo test --workspace --locked
+git add Cargo.lock crates/*/Cargo.toml packaging/linux/PKGBUILD README.md
+git commit -m "chore(release): bump version to 0.1.3"
+git tag -a v0.1.3 -m "MS Terminal v0.1.3"
+git push --atomic origin main v0.1.3
+```
+
+Check the workflow and confirm the release after it finishes.
+
+```sh
+gh run list --workflow release.yml --branch v0.1.3
+gh release view v0.1.3
+```
+
+Once the Linux tarball is published, update `pkgver` and reset `pkgrel` to `1` in `packaging/aur/ms-terminal-bin/PKGBUILD`. Run the following commands on Arch from the repository root.
+
+```sh
+cd packaging/aur/ms-terminal-bin
+makepkg -g
+```
+
+Replace the recipe's `sha256sums` array with the generated values and confirm that the tarball hash matches the release's `SHA256SUMS`. Regenerate the package metadata and verify the recipe before committing both files to `main`.
+
+```sh
+makepkg --printsrcinfo > .SRCINFO
+makepkg --verifysource
+```
