@@ -27,6 +27,8 @@ use alacritty_terminal::event::WindowSize;
 use alacritty_terminal::tty::{self, Pty};
 use alacritty_terminal::tty::{Options, Shell};
 
+#[cfg(unix)]
+mod shell_integration;
 #[cfg(windows)]
 mod windows;
 
@@ -61,27 +63,47 @@ fn window_size(size: GridSize) -> WindowSize {
     }
 }
 
-/// PowerShell snippet run via `-Command` (after the user's profile) that makes
-/// the shell report its directory. PowerShell's `cd` changes only its own
-/// location, never the process cwd, and it emits no OSC 7, so the file explorer
-/// could not follow it. The snippet wraps the current `prompt` function (so
-/// custom prompts such as oh-my-posh keep working). It runs the original prompt
-/// first, so that prompt still sees the last command's `$?`, then
-/// writes `ESC ] 7 ; file://<COMPUTERNAME>/<C%3A/percent/encoded/path> BEL` when
-/// the current location is on the `FileSystem` provider. Windows PowerShell 5.1
-/// compatible (no `` `e ``) and free of double quotes so `escape_args` leaves
-/// it intact; `[Console]::Write` keeps it out of the pipeline output.
+/// Loaded after the user's profile. The prompt still sees the previous
+/// command's status and PSReadLine still owns input and key bindings.
+/// Keep the snippet compatible with Windows PowerShell 5.1 and free of
+/// double quotes and backslashes for alacritty's argument escaping.
 #[cfg(any(windows, test))]
-const POWERSHELL_OSC7_SCRIPT: &str = "$global:__ms_prompt=$function:prompt; function global:prompt { $p=& $global:__ms_prompt; $l=$executionContext.SessionState.Path.CurrentLocation; if($l.Provider.Name -eq 'FileSystem'){ [Console]::Write(([char]27)+']7;file://'+$env:COMPUTERNAME+'/'+[uri]::EscapeDataString($l.ProviderPath).Replace('%5C','/')+([char]7)) }; $p }";
+const POWERSHELL_INTEGRATION_SCRIPT: &str = concat!(
+    "Import-Module PSReadLine -ErrorAction SilentlyContinue; ",
+    "if(Test-Path Function:PSConsoleHostReadLine){ ",
+    "$global:__ms_readline=$function:PSConsoleHostReadLine; ",
+    "function global:PSConsoleHostReadLine { ",
+    "$line=& $global:__ms_readline; ",
+    "if($line){ [Console]::Write(([char]27)+']133;C'+([char]7)) }; ",
+    "$line ",
+    "} ",
+    "}; ",
+    "$global:__ms_prompt=$function:prompt; ",
+    "function global:prompt { ",
+    "$p=& $global:__ms_prompt; ",
+    "[Console]::Write(([char]27)+']133;D'+([char]7)); ",
+    "$l=$executionContext.SessionState.Path.CurrentLocation; ",
+    "if($l.Provider.Name -eq 'FileSystem'){ ",
+    "[Console]::Write(([char]27)+']7;file://'+$env:COMPUTERNAME+'/'+",
+    "[uri]::EscapeDataString($l.ProviderPath).Replace('%5C','/')+([char]7)) ",
+    "}; ",
+    "$p ",
+    "}",
+);
 
-/// Default Windows shell: Windows PowerShell with the OSC 7 integration above.
+/// Windows PowerShell with working-directory and command-output integration.
 #[cfg(any(windows, test))]
 fn windows_default_shell() -> (String, Vec<String>) {
     (
         "powershell.exe".into(),
-        ["-NoLogo", "-NoExit", "-Command", POWERSHELL_OSC7_SCRIPT]
-            .map(String::from)
-            .into(),
+        [
+            "-NoLogo",
+            "-NoExit",
+            "-Command",
+            POWERSHELL_INTEGRATION_SCRIPT,
+        ]
+        .map(String::from)
+        .into(),
     )
 }
 
@@ -155,7 +177,11 @@ impl TerminalHandle {
         opts: SpawnOptions,
         on_wakeup: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<TerminalHandle> {
-        let options = tty_options(&opts);
+        let mut options = tty_options(&opts);
+        let integration = shell_integration::configure(&mut options).unwrap_or_else(|error| {
+            eprintln!("ms-terminal: could not enable shell integration ({error})");
+            None
+        });
         let pty = tty::new(
             &options,
             window_size(GridSize::new(opts.cols, opts.rows, 1, 1)),
@@ -240,6 +266,7 @@ impl TerminalHandle {
             std::thread::Builder::new()
                 .name("pty-waiter".into())
                 .spawn(move || {
+                    let _integration = integration;
                     let code = observe_exit_code(child_pid);
                     {
                         let mut pty = lock(&pty);
@@ -526,16 +553,16 @@ mod tests {
         assert_eq!(program, "powershell.exe");
         assert_eq!(&args[..3], ["-NoLogo", "-NoExit", "-Command"]);
         assert_eq!(args.len(), 4);
-        assert_eq!(args[3], POWERSHELL_OSC7_SCRIPT);
+        assert_eq!(args[3], POWERSHELL_INTEGRATION_SCRIPT);
     }
 
     #[test]
     fn powershell_script_survives_arg_escaping_and_is_5_1_safe() {
         // No double quotes or backslashes: alacritty's escape_args only wraps
         // the argument in quotes (it contains spaces) and adds nothing inside.
-        assert!(!POWERSHELL_OSC7_SCRIPT.contains(['"', '\\', '`']));
-        assert!(POWERSHELL_OSC7_SCRIPT.contains("[char]27"));
-        assert!(POWERSHELL_OSC7_SCRIPT.contains("[char]7"));
-        assert!(POWERSHELL_OSC7_SCRIPT.contains("'FileSystem'"));
+        assert!(!POWERSHELL_INTEGRATION_SCRIPT.contains(['"', '\\', '`']));
+        assert!(POWERSHELL_INTEGRATION_SCRIPT.contains("[char]27"));
+        assert!(POWERSHELL_INTEGRATION_SCRIPT.contains("[char]7"));
+        assert!(POWERSHELL_INTEGRATION_SCRIPT.contains("'FileSystem'"));
     }
 }

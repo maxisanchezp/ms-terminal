@@ -1,6 +1,7 @@
 //! Terminal emulation core: wraps `alacritty_terminal` and produces
 //! colour-resolved screen snapshots plus events.
 
+mod command_output;
 mod core;
 mod input;
 mod mouse;

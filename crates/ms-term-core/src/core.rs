@@ -12,6 +12,7 @@ use alacritty_terminal::vte::ansi::{
     ClearMode, Color, Handler, NamedColor, Processor, StdSyncHandler,
 };
 
+use crate::command_output::CommandOutput;
 use crate::osc7::Osc7Scanner;
 use crate::palette::{Palette, Rgb8};
 use crate::search::SearchState;
@@ -58,7 +59,7 @@ impl EventListener for Proxy {
     }
 }
 
-struct Dims {
+pub(crate) struct Dims {
     cols: usize,
     rows: usize,
 }
@@ -78,7 +79,7 @@ impl Dimensions for Dims {
 /// alacritty panics when resizing populated content below 2 columns (MIN_COLUMNS).
 pub(crate) const MIN_COLS: u16 = 2;
 
-fn size(cols: u16, rows: u16) -> Dims {
+pub(crate) fn size(cols: u16, rows: u16) -> Dims {
     Dims {
         cols: cols.max(MIN_COLS) as usize,
         rows: rows.max(1) as usize,
@@ -89,6 +90,7 @@ pub struct TerminalCore {
     pub(crate) term: Term<Proxy>,
     parser: Processor<StdSyncHandler>,
     osc7: Osc7Scanner,
+    command_output: CommandOutput,
     events: EventQueue,
     pub(crate) search: SearchState,
     select_all: bool,
@@ -113,6 +115,7 @@ impl TerminalCore {
             term,
             parser: Processor::new(),
             osc7: Osc7Scanner::new(),
+            command_output: CommandOutput::new(cols, rows, scrollback),
             events,
             search: SearchState::default(),
             select_all: false,
@@ -121,6 +124,7 @@ impl TerminalCore {
 
     /// Feed PTY output. Partial escape/UTF-8 sequences persist across calls.
     pub fn feed(&mut self, bytes: &[u8]) {
+        self.command_output.feed(bytes);
         let cwds = self.osc7.scan(bytes);
         if !cwds.is_empty()
             && let Ok(mut q) = self.events.lock()
@@ -135,6 +139,7 @@ impl TerminalCore {
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let before = self.grid_shape();
         self.term.resize(size(cols, rows));
+        self.command_output.resize(cols, rows);
         self.reconcile_search(before);
     }
 
@@ -232,6 +237,64 @@ impl TerminalCore {
         (!text.is_empty()).then_some(text)
     }
 
+    /// Plain text from the most recent completed shell command in this pane.
+    pub fn last_command_output(&self) -> Option<&str> {
+        self.command_output.latest()
+    }
+
+    pub fn last_command_output_revision(&self) -> u64 {
+        self.command_output.revision()
+    }
+
+    /// The command row (and its occupied columns) and the last visible output
+    /// row, in viewport coordinates. Match grid rows from the end so wrapped
+    /// output follows the terminal's reflow after a resize.
+    pub fn last_command_output_rows(&self) -> Option<(GridPoint, u16)> {
+        let mut remaining = self.last_command_output()?;
+        let grid = self.term.grid();
+        if self.mode().contains(TermMode::ALT_SCREEN) {
+            return None;
+        }
+
+        let top = -(grid.display_offset() as i32);
+        let bottom = top + grid.screen_lines() as i32 - 1;
+        let mut output_end = None;
+        for row in (top + 1..=grid.cursor.point.line.0).rev() {
+            let line = Line(row);
+            let text = self.term.bounds_to_string(
+                Point::new(line, Column(0)),
+                Point::new(line, grid.last_column()),
+            );
+            if output_end.is_some() {
+                if !grid[line][grid.last_column()]
+                    .flags
+                    .contains(Flags::WRAPLINE)
+                {
+                    remaining = remaining.strip_suffix('\n')?;
+                }
+            } else if text.is_empty() || !remaining.ends_with(&text) {
+                continue;
+            } else {
+                output_end = Some(row);
+            }
+            remaining = remaining.strip_suffix(&text)?;
+            if remaining.is_empty() {
+                let command = row - 1;
+                if command > bottom {
+                    return None;
+                }
+                return Some((
+                    GridPoint {
+                        row: (command - top) as u16,
+                        col: grid[Line(command)].line_length().0 as u16,
+                    },
+                    (output_end?.min(bottom) - top) as u16,
+                ));
+            }
+        }
+        None
+    }
+
     pub fn take_events(&mut self) -> Vec<TermEvent> {
         match self.events.lock() {
             Ok(mut q) => std::mem::take(&mut *q),
@@ -245,6 +308,7 @@ impl TerminalCore {
 
     /// Drop all scrollback history, keeping the visible screen (`CSI 3 J`).
     pub fn clear_scrollback(&mut self) {
+        self.command_output.clear();
         let before = self.grid_shape();
         self.term.clear_screen(ClearMode::Saved);
         self.reconcile_search(before);
@@ -264,6 +328,7 @@ impl TerminalCore {
     }
 
     pub fn reset(&mut self) {
+        self.command_output.clear();
         self.flush_sync();
         self.parser = Processor::new();
         self.osc7 = Osc7Scanner::new();

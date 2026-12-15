@@ -18,7 +18,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{component::WindowExt as _, *};
 use ms_term_core::{
     GridPoint, GridSize, MouseAction, MouseButton as TermButton, MouseEvent as TermMouse,
-    SelectionKind, SpawnOptions, TermEvent, TerminalHandle, encode_mouse, encode_paste,
+    SelectionKind, SpawnOptions, TermEvent, TermMode, TerminalHandle, encode_mouse, encode_paste,
     mouse_reporting_active, pattern_is_valid, wheel_to_keys,
 };
 
@@ -123,6 +123,7 @@ pub struct TerminalView {
     title: TabTitle,
     exited: bool,
     sync_timer: Option<Task<()>>,
+    copy_feedback: Option<(u64, Task<()>)>,
     font_cache: Option<FontCache>,
     last_size: Rc<Cell<Option<GridSize>>>,
     /// IME composition text (preedit), drawn underlined at the cursor.
@@ -253,6 +254,7 @@ impl TerminalView {
             title: TabTitle::default(),
             exited: false,
             sync_timer: None,
+            copy_feedback: None,
             font_cache: None,
             last_size: Rc::default(),
             preedit: None,
@@ -440,6 +442,29 @@ impl TerminalView {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             window.push_notification(Notification::info("Copied to clipboard"), cx);
         }
+    }
+
+    pub(super) fn copy_command_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((revision, text)) = self.handle().and_then(|handle| {
+            handle.with_core(|core| {
+                let text = core.last_command_output()?.to_owned();
+                Some((core.last_command_output_revision(), text))
+            })
+        }) else {
+            return;
+        };
+
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        window.focus(&self.focus, cx);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.copy_feedback = None;
+                cx.notify();
+            });
+        });
+        self.copy_feedback = Some((revision, task));
+        cx.notify();
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
@@ -1034,7 +1059,12 @@ impl Render for TerminalView {
             fg: readable_on(accent, palette.foreground, palette.background),
         };
         let search_bar = self.search.as_ref().map(|bar| bar.render(cx));
-        let scrolled_back = handle.with_core(|core| core.display_offset() != 0);
+        let (scrolled_back, has_output) = handle.with_core(|core| {
+            (
+                core.display_offset() != 0,
+                core.last_command_output().is_some() && !core.mode().contains(TermMode::ALT_SCREEN),
+            )
+        });
         div()
             .id("terminal")
             .key_context("Terminal")
@@ -1089,6 +1119,7 @@ impl Render for TerminalView {
                 preedit: self.preedit.clone().map(Into::into),
                 cursor_cell: self.cursor_cell.clone(),
                 painted_bounds: self.painted_bounds.clone(),
+                copied_revision: self.copy_feedback.as_ref().map(|(revision, _)| *revision),
             })
             .children(search_bar)
             .when(scrolled_back, |this| {
@@ -1108,10 +1139,23 @@ impl Render for TerminalView {
             })
             .context_menu({
                 let focus = self.focus.clone();
+                let view = cx.entity().downgrade();
                 move |menu, window, cx| {
                     menu.min_w(px(200.))
                         .action_context(focus.clone())
                         .item(menu_action("Copy", Glyph::Copy, term_actions::Copy))
+                        .when(has_output, |menu| {
+                            let view = view.clone();
+                            menu.item(
+                                PopupMenuItem::new("Copy Output")
+                                    .icon(Glyph::Copy)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = view.update(cx, |this, cx| {
+                                            this.copy_command_output(window, cx);
+                                        });
+                                    }),
+                            )
+                        })
                         .item(menu_action("Cut", Glyph::Scissors, term_actions::Cut))
                         .item(menu_action(
                             "Paste",

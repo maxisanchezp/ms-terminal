@@ -4,6 +4,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::component::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::*;
 use ms_term_core::{GridSize, Palette, Rgb8, ScreenSnapshot, TerminalHandle};
 
@@ -37,6 +39,7 @@ pub struct TerminalElement {
     pub cursor_cell: Rc<Cell<(u16, u16)>>,
     /// Receives the painted grid bounds (mouse mapping, pane navigation).
     pub painted_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub copied_revision: Option<u64>,
 }
 
 pub struct Prepaint {
@@ -46,6 +49,8 @@ pub struct Prepaint {
     rows: Vec<Vec<StyleRun>>,
     ascent: Pixels,
     descent: Pixels,
+    copy_output: Option<AnyElement>,
+    copy_hover: Option<(Bounds<Pixels>, bool)>,
 }
 
 impl TerminalElement {
@@ -162,27 +167,83 @@ impl Element for TerminalElement {
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Self::PrepaintState {
         let (grid_bounds, cols, rows) = centered_grid(bounds, &self.cell);
-        let size = GridSize::new(
+        let grid_size = GridSize::new(
             cols,
             rows,
             f32::from(self.cell.width).round() as u16,
             f32::from(self.cell.height).round() as u16,
         );
-        if self.last_size.get() != Some(size) {
-            self.last_size.set(Some(size));
-            self.handle.resize(size);
+        if self.last_size.get() != Some(grid_size) {
+            self.last_size.set(Some(grid_size));
+            self.handle.resize(grid_size);
         }
         // Lock only for the snapshot copy.
-        let snapshot = self.handle.with_core(|c| c.snapshot(&self.palette));
+        let (snapshot, output_anchor, revision) = self.handle.with_core(|core| {
+            (
+                core.snapshot(&self.palette),
+                core.last_command_output_rows(),
+                core.last_command_output_revision(),
+            )
+        });
         let rows = snapshot
             .cells
             .iter()
             .map(|row| row_runs(row, self.selection, self.search))
             .collect();
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        let mut copy_hover = None;
+        let copy_output = output_anchor.and_then(|(command, output_end)| {
+            let side = self.cell.height;
+            let right_edge = bounds.right() - side;
+            let text_end = grid_bounds.origin.x + self.cell.width * f32::from(command.col);
+            if text_end + px(4.) > right_edge {
+                return None;
+            }
+            let origin = point(
+                right_edge,
+                grid_bounds.origin.y + self.cell.height * f32::from(command.row),
+            );
+
+            let hover_bounds = Bounds::new(
+                point(bounds.left(), origin.y),
+                size(
+                    bounds.size.width,
+                    self.cell.height * f32::from(output_end - command.row + 1),
+                ),
+            );
+            let hovered = hover_bounds.contains(&window.mouse_position());
+            copy_hover = Some((hover_bounds, hovered));
+            let copied = self.copied_revision == Some(revision);
+            if !hovered && !copied {
+                return None;
+            }
+            let view = self.view.downgrade();
+            let mut button = div()
+                .occlude()
+                .child(
+                    Button::new("terminal-copy-command-output")
+                        .ghost()
+                        .size(side)
+                        .icon(if copied {
+                            IconName::Check
+                        } else {
+                            IconName::Copy
+                        })
+                        .tab_stop(false)
+                        .accessibility_label("Copy Output")
+                        .tooltip("Copy Output")
+                        .on_click(move |_, window, cx| {
+                            let _ =
+                                view.update(cx, |this, cx| this.copy_command_output(window, cx));
+                        }),
+                )
+                .into_any_element();
+            button.prepaint_as_root(origin, size(side.into(), side.into()), window, cx);
+            Some(button)
+        });
         let ts = window.text_system();
         let id = ts.resolve_font(&font(self.family.clone()));
         Prepaint {
@@ -192,6 +253,8 @@ impl Element for TerminalElement {
             rows,
             ascent: ts.ascent(id, self.font_size),
             descent: ts.descent(id, self.font_size),
+            copy_output,
+            copy_hover,
         }
     }
 
@@ -218,6 +281,16 @@ impl Element for TerminalElement {
             });
         }
         self.register_mouse(&prepaint.hitbox, bounds, window);
+        if let Some((hover_bounds, hovered)) = prepaint.copy_hover {
+            let view = self.view.downgrade();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture
+                    && hover_bounds.contains(&event.position) != hovered
+                {
+                    let _ = view.update(cx, |_, cx| cx.notify());
+                }
+            });
+        }
         let (cw, ch) = (self.cell.width, self.cell.height);
         let default_bg = self.palette.background;
         let baseline = (ch - prepaint.ascent - prepaint.descent) / 2. + prepaint.ascent;
@@ -322,6 +395,9 @@ impl Element for TerminalElement {
                 ),
                 fg,
             ));
+        }
+        if let Some(button) = &mut prepaint.copy_output {
+            button.paint(window, cx);
         }
     }
 }
