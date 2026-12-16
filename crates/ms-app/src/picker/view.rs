@@ -82,6 +82,7 @@ pub fn open(init: PickerInit, window: &mut Window, cx: &mut App) {
 
 /// Row source for the list. Rows are indices into `files`.
 struct Rows {
+    root: PathBuf,
     files: Option<Arc<FileList>>,
     indexing: bool,
     query: String,
@@ -96,8 +97,9 @@ struct Rows {
 }
 
 impl Rows {
-    fn new(files: Option<Arc<FileList>>) -> Self {
+    fn new(root: PathBuf, files: Option<Arc<FileList>>) -> Self {
         Self {
+            root,
             indexing: files.is_none(),
             files,
             query: String::new(),
@@ -187,11 +189,14 @@ impl ListDelegate for Rows {
         _: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) -> Option<Self::Item> {
-        let (name, dir) = split_display(self.path_at(ix.row)?);
+        let path = self.path_at(ix.row)?;
+        let (name, dir) = split_display(path);
         let muted = cx.theme().muted_foreground;
         Some(
             ListItem::new(("file-row", ix.row)).child(
                 h_flex()
+                    .id(("picker-path", ix.row))
+                    .tooltip(crate::file_icon::path_tooltip(self.root.join(path)))
                     .w_full()
                     .gap_2()
                     .items_baseline()
@@ -256,7 +261,9 @@ impl FilePicker {
         let prev_was_terminal =
             crate::input_router::TerminalRegistry::focused_within(window, cx).is_some();
         let cached = init.cached.is_some();
-        let list = cx.new(|cx| ListState::new(Rows::new(init.cached), window, cx).searchable(true));
+        let list = cx.new(|cx| {
+            ListState::new(Rows::new(init.root.clone(), init.cached), window, cx).searchable(true)
+        });
         let _events =
             cx.subscribe_in(
                 &list,
@@ -368,19 +375,25 @@ impl FilePicker {
 
 impl Render for FilePicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let truncated = self
-            .list
-            .read(cx)
-            .delegate()
-            .files
-            .as_ref()
-            .is_some_and(|f| f.truncated);
+        let rows = self.list.read(cx).delegate();
+        let truncated = rows.files.as_ref().is_some_and(|f| f.truncated);
         v_flex()
             .w_full()
             .child(
                 List::new(&self.list)
                     .search_placeholder("Open file...")
                     .h(px(320.)),
+            )
+            .child(
+                div()
+                    .id("picker-root")
+                    .truncate()
+                    .text_sm()
+                    .px_3()
+                    .py_1()
+                    .text_color(cx.theme().muted_foreground)
+                    .tooltip(crate::file_icon::path_tooltip(rows.root.clone()))
+                    .child(rows.root.display().to_string()),
             )
             .when(truncated, |this| {
                 this.child(

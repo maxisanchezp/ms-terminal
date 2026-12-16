@@ -9,6 +9,41 @@ pub fn new_terminal_cwd(inherited: Option<&Path>, root: &Path) -> PathBuf {
     inherited.unwrap_or(root).to_path_buf()
 }
 
+/// An editor opened outside the workspace (or from a home-directory launch)
+/// should search alongside the file instead of indexing an unrelated tree.
+pub fn editor_picker_root<'a>(
+    directory: &'a Path,
+    file: &'a Path,
+    home: Option<&Path>,
+) -> &'a Path {
+    if directory.parent().is_none() || Some(directory) == home || !file.starts_with(directory) {
+        file.parent().unwrap_or(directory)
+    } else {
+        directory
+    }
+}
+
+#[derive(Default)]
+pub struct ClosedFiles(Vec<PathBuf>);
+
+impl ClosedFiles {
+    pub fn remember(&mut self, path: &Path) {
+        self.forget(path);
+        if self.0.len() == 50 {
+            self.0.remove(0);
+        }
+        self.0.push(path.to_owned());
+    }
+
+    pub fn forget(&mut self, path: &Path) {
+        self.0.retain(|p| p != path);
+    }
+
+    pub fn pop(&mut self) -> Option<PathBuf> {
+        self.0.pop()
+    }
+}
+
 /// A direction for moving pane focus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dir {
@@ -174,6 +209,32 @@ pub fn unsaved_lines(names: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
     use std::prelude::v1::test;
+
+    #[test]
+    fn reopening_skips_files_already_opened_again() {
+        let mut files = ClosedFiles::default();
+        for file in ["a", "b", "a", "c"] {
+            files.remember(Path::new(file));
+        }
+        files.forget(Path::new("b"));
+        assert_eq!(files.pop(), Some("c".into()));
+        assert_eq!(files.pop(), Some("a".into()));
+        assert_eq!(files.pop(), None);
+    }
+
+    #[test]
+    fn picker_stays_in_project_or_uses_external_files_directory() {
+        let home = Path::new("/home/user");
+        let project = Path::new("/home/user/project");
+        let file = project.join("src/main.rs");
+        assert_eq!(editor_picker_root(project, &file, Some(home)), project);
+        for dir in [home, Path::new("/other"), Path::new("/")] {
+            assert_eq!(
+                editor_picker_root(dir, &file, Some(home)),
+                project.join("src")
+            );
+        }
+    }
 
     #[test]
     fn new_terminal_uses_inherited_cwd_else_root() {

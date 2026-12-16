@@ -22,7 +22,7 @@ macro_rules! define_actions {
 define_actions! {
     workspace: [
         SearchAllFiles, FocusSidebar, ToggleAutoSave, ShowPreferences, EditTheme, DuplicateTheme, ToggleExplorer, ToggleGitPanel, OpenKeymap, OpenSettings,
-        NewWindow, NewTerminal, CloseTab, SplitRight, SplitDown, NextTab, PrevTab,
+        NewWindow, NewTerminal, CloseTab, ReopenClosedFile, SplitRight, SplitDown, NextTab, PrevTab,
         FocusPaneLeft, FocusPaneRight, FocusPaneUp, FocusPaneDown,
         FontLarger, FontSmaller, FontReset, Quit,
         OpenFolder,
@@ -30,7 +30,7 @@ define_actions! {
     explorer: [NewFile, NewFolder, Rename, Trash, Expand, Collapse, ToggleHiddenFiles, Copy, Cut, Paste, PasteMove, SelectAll],
     git: [Commit, Fetch, Pull, Push, Refresh],
     usage: [Open],
-    editor: [Find, Save, Cut, Redo, ToggleSoftWrap, SelectNextOccurrence, DuplicateLineUp, DuplicateLineDown, MoveLineUp, MoveLineDown, DeleteLine],
+    editor: [Find, Save, Cut, Redo, ToggleSoftWrap, SelectNextOccurrence, DuplicateLineUp, DuplicateLineDown, MoveLineUp, MoveLineDown, DeleteLine, ToggleComment],
     terminal: [Copy, Cut, Paste, SelectAll, Clear, Reset, PageUp, PageDown, ScrollTop, ScrollBottom, RenameTab, SearchScrollback],
     command_palette: [Toggle],
     file_finder: [Toggle],

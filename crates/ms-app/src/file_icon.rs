@@ -10,6 +10,12 @@ include!("../../../assets/material-icons/index.rs");
 const IMAGES: &[u8] = include_bytes!("../../../assets/material-icons/icons.bin");
 const LICENSE: &[u8] = include_bytes!("../../../assets/material-icons/LICENSE");
 
+pub fn path_tooltip(path: std::path::PathBuf) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    move |window, cx| {
+        gpui_kit::component::tooltip::Tooltip::new(path.display().to_string()).build(window, cx)
+    }
+}
+
 pub struct Assets;
 
 impl AssetSource for Assets {

@@ -762,6 +762,14 @@ mod tests {
 
     #[test]
     fn new_editor_bindings_dispatch() {
+        assert_eq!(
+            go(gk("c", "/", None), &editor_stack()),
+            Route::Dispatch("editor::ToggleComment".into())
+        );
+        assert_eq!(
+            go(gk("cs", "o", None), &editor_stack()),
+            Route::Dispatch("workspace::ReopenClosedFile".into())
+        );
         let c = editor_stack();
         let d = |s: &str| Route::Dispatch(s.into());
         assert_eq!(go(gk("c", "x", None), &c), d("editor::Cut"));

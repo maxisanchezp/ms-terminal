@@ -84,6 +84,21 @@ With MS Terminal running, use `mst path/to/file` to open a file in the editor. I
 - Command palette, file finder, and configurable keyboard shortcuts.
 - Recovery backups for unsaved editor buffers.
 
+## Working with files
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+P` | Find a file under the directory shown at the bottom of the picker. Opening it selects it in the explorer. |
+| `Ctrl+Shift+O` | Reopen the most recently closed editor file. Repeat to step back through this window’s history. |
+| `Ctrl+/` | Toggle comments on the current line or selected lines in the editor. |
+| `Ctrl+Shift+T` | Open a new terminal. |
+
+Hover over an editor tab, explorer entry, file picker result, search file header or Git file name to see its full path.
+
+The picker follows the active terminal directory. From an editor, it uses the project directory. If the file is outside that directory or the directory is your home or filesystem root, the picker starts in the file’s parent folder.
+
+The editor detects languages by filename, extension and script interpreter. Supported formats include JSX, TSX, Vue, Svelte, Astro, C#, Java, Kotlin, Swift, Python, Go, Rust, SQL and GraphQL. Configuration files include Dockerfiles, Makefiles, CMake, Terraform, YAML, TOML, JSONC, INI, Git ignore files and systemd units. Some formats share a parser, including `.env` with properties files and JSONC with JSON5. Unknown formats open as plain text.
+
 ## Building from source
 
 The repository pins its Rust toolchain in `rust-toolchain.toml`.

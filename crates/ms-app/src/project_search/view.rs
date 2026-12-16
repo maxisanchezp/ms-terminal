@@ -89,6 +89,7 @@ fn spawn_search(
 
 /// Row source: file groups as sections, hits as rows.
 struct Rows {
+    root: PathBuf,
     grouped: Grouped,
     font: SharedString,
     font_size: f32,
@@ -124,6 +125,8 @@ impl ListDelegate for Rows {
         let directory = path.parent().filter(|path| !path.as_os_str().is_empty());
         Some(
             h_flex()
+                .id(("search-path", section))
+                .tooltip(file_icon::path_tooltip(self.root.join(path)))
                 .w_full()
                 .h(px(HEADER_HEIGHT))
                 .px_4()
@@ -278,6 +281,7 @@ impl ProjectSearchView {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search in files"));
         let settings = cx.global::<AppState>().settings.get();
         let rows = Rows {
+            root: root.clone(),
             grouped: Grouped::default(),
             font: SharedString::default(),
             font_size: settings.buffer_font_size,
@@ -333,6 +337,8 @@ impl ProjectSearchView {
     ) {
         if self.root != root {
             self.root = root.to_owned();
+            self.list
+                .update(cx, |list, _| list.delegate_mut().root = root.to_owned());
             if let Some(text) = self.last_query.clone() {
                 self.run(text, window, cx);
             }

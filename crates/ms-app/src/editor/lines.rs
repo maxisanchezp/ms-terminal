@@ -9,6 +9,7 @@ pub(super) enum LineCommand {
     MoveUp,
     MoveDown,
     Delete,
+    ToggleComment(gpui_kit::SharedString),
 }
 
 pub(super) struct LineEdit {
@@ -36,6 +37,9 @@ impl LineCommand {
         };
 
         let (range, text, selection) = match self {
+            Self::ToggleComment(language) => {
+                return super::comments::toggle(&language, &block().to_string(), start, selection);
+            }
             Self::DuplicateUp => (start..start, format!("{}\n", block()), selection),
             Self::DuplicateDown => (end..end, format!("\n{}", block()), shift(end + 1)),
             Self::MoveUp if first > 0 => {
@@ -100,6 +104,34 @@ mod tests {
         let mut text = original.to_string();
         text.replace_range(edit.range, &edit.text);
         (text, edit.selection)
+    }
+
+    #[test]
+    fn comments_preserve_indent_unicode_and_exclude_the_next_line() {
+        let cmd = || LineCommand::ToggleComment("python".into());
+        let original = "a\n  é\n\n  b\nc";
+        let selection = 4..original.find('c').unwrap();
+        let (text, selected) = apply(cmd(), original, selection.clone());
+        assert_eq!(text, "a\n  # é\n\n  # b\nc");
+        assert_eq!(apply(cmd(), &text, selected), (original.into(), selection));
+    }
+
+    #[test]
+    fn comment_shortcut_round_trips_at_the_cursor() {
+        for (language, source, expected) in [
+            ("jsx", "<Button />", "{/* <Button /> */}"),
+            ("tsx", "const a = 1;", "// const a = 1;"),
+            ("css", "  color: red;", "  /* color: red; */"),
+            ("html", "<div>", "<!-- <div> -->"),
+            ("sql", "SELECT 1", "-- SELECT 1"),
+            ("rust", "", "// "),
+        ] {
+            let cmd = || LineCommand::ToggleComment(language.into());
+            let cursor = source.len()..source.len();
+            let (text, selected) = apply(cmd(), source, cursor.clone());
+            assert_eq!(text, expected);
+            assert_eq!(apply(cmd(), &text, selected), (source.into(), cursor));
+        }
     }
 
     #[test]

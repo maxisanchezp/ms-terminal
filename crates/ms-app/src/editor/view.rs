@@ -636,9 +636,6 @@ impl gpui_kit::base::dock::Panel for EditorView {
     }
 }
 
-// The dock `Panel` trait has no tooltip hook, so the tab shows the file name
-// only (the brief's path tooltip is skipped). No `tab_name`: the tab draws
-// `title`, which carries our own close button (the kit's is off for editors).
 fn reveal_menu_item(editor: WeakEntity<EditorView>) -> PopupMenuItem {
     PopupMenuItem::new("Reveal in File Explorer")
         .icon(Glyph::FolderOpen)
@@ -662,6 +659,8 @@ impl gpui_kit::component::dock::Panel for EditorView {
             );
         let editor = cx.weak_entity();
         h_flex()
+            .id(("editor-path", cx.entity_id()))
+            .tooltip(file_icon::path_tooltip(self.path.clone()))
             .gap_1()
             .items_center()
             .on_mouse_down(
@@ -719,6 +718,12 @@ impl Render for EditorView {
             }))
             .on_action(cx.listener(|this, _: &actions::MoveLineDown, w, cx| {
                 this.edit_lines(LineCommand::MoveDown, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleComment, w, cx| {
+                if let Body::Text { state, .. } = &this.body {
+                    let language = state.read(cx).language_name();
+                    this.edit_lines(LineCommand::ToggleComment(language), w, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &actions::DeleteLine, w, cx| {
                 this.edit_lines(LineCommand::Delete, w, cx)

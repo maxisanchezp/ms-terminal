@@ -11,6 +11,7 @@
       "ctrl-,": "workspace::ShowPreferences",
       "ctrl-shift-t": "workspace::NewTerminal",
       "ctrl-shift-w": "workspace::CloseTab",
+      "ctrl-shift-o": "workspace::ReopenClosedFile",
       "ctrl-shift-d": "workspace::SplitRight",
       "ctrl-shift-alt-d": "workspace::SplitDown",
       "ctrl-tab": "workspace::NextTab",
@@ -40,6 +41,7 @@
       "alt-up": "editor::MoveLineUp",
       "alt-down": "editor::MoveLineDown",
       "ctrl-shift-k": "editor::DeleteLine",
+      "ctrl-/": "editor::ToggleComment",
       "ctrl-alt-f": null
     }
   },

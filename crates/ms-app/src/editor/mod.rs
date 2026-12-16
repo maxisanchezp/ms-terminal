@@ -3,9 +3,11 @@
 mod annotations;
 mod banner;
 mod buffer;
+mod comments;
 mod conflict;
 mod image_decode;
 mod image_viewer;
+pub(crate) mod languages;
 mod lines;
 mod minimap;
 mod occurrence;

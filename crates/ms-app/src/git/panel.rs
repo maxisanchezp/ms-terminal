@@ -1064,6 +1064,10 @@ impl GitPanel {
                 }))
         });
 
+        let full_path = match &self.repo {
+            RepoState::Ready(repo) => repo.top().join(&entry.path),
+            _ => entry.path.clone(),
+        };
         let target = entry;
         h_flex()
             .id(("git-row", ix))
@@ -1098,6 +1102,8 @@ impl GitPanel {
             )
             .child(
                 v_flex()
+                    .id(("git-path", ix))
+                    .tooltip(crate::file_icon::path_tooltip(full_path))
                     .flex_1()
                     .min_w_0()
                     .child(div().truncate().text_sm().child(name))

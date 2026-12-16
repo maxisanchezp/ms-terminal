@@ -162,6 +162,27 @@ impl ExplorerModel {
         }
     }
 
+    /// Remember even unloaded ancestors so each arriving listing requests the next.
+    pub fn expand_to_file(&mut self, path: &Path) -> bool {
+        let Ok(relative) = path.strip_prefix(&self.root) else {
+            return false;
+        };
+        if relative
+            .components()
+            .any(|part| part.as_os_str().as_encoded_bytes().starts_with(b"."))
+        {
+            self.show_hidden = true;
+        }
+        self.expanded.extend(
+            path.ancestors()
+                .skip(1)
+                .take_while(|p| *p != self.root)
+                .map(Path::to_owned),
+        );
+        self.rebuild();
+        true
+    }
+
     pub fn collapse(&mut self, dir: &Path) {
         if self.expanded.remove(dir) {
             self.select_dir_if_hidden(dir);
@@ -459,6 +480,18 @@ mod tests {
         let mut m = model();
         m.expand(&p("/r/src/deep"));
         assert_eq!(m.expanded_dirs(), [p("/r")]);
+    }
+
+    #[test]
+    fn picker_reveal_expands_unloaded_ancestors_without_leaving_root() {
+        let mut m = model();
+        assert!(!m.expand_to_file(&p("/elsewhere/file")));
+        assert!(m.expand_to_file(&p("/r/src/deep/.env")));
+        assert_eq!(m.needs_listing(), [p("/r/src")]);
+        m.set_listing(&p("/r/src"), vec![dir("/r/src", "deep")]);
+        assert_eq!(m.needs_listing(), [p("/r/src/deep")]);
+        m.set_listing(&p("/r/src/deep"), vec![file("/r/src/deep", ".env")]);
+        assert!(names(&m).contains(&".env".to_owned()));
     }
 
     #[test]

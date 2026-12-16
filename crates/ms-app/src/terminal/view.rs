@@ -136,6 +136,8 @@ pub struct TerminalView {
     painted_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Last known directory of this shell.
     last_cwd: Option<PathBuf>,
+    // Kept separate because OSC 7 can report a foreground tool's directory.
+    last_shell_cwd: Option<PathBuf>,
     cwd_poll: Option<Task<()>>,
     drag: Option<Drag>,
     /// Last cell sent as a drag report, so a held button reports once per cell.
@@ -207,7 +209,6 @@ impl TerminalView {
         let cwd_poll = match &session {
             Session::Running(handle) if cfg!(any(target_os = "linux", target_os = "macos")) => {
                 let handle = Arc::downgrade(handle);
-                let mut previous = cwd.clone();
                 Some(cx.spawn(async move |this, cx| {
                     loop {
                         cx.background_executor()
@@ -218,12 +219,11 @@ impl TerminalView {
                             .background_spawn(async move { shell.upgrade()?.shell_cwd() })
                             .await;
                         if let Some(dir) = dir
-                            && previous.as_ref() != Some(&dir)
+                            && this
+                                .update(cx, |this, cx| this.observe_shell_cwd(dir, cx))
+                                .is_err()
                         {
-                            previous = Some(dir.clone());
-                            if this.update(cx, |this, cx| this.set_cwd(dir, cx)).is_err() {
-                                break;
-                            }
+                            break;
                         }
                     }
                 }))
@@ -260,6 +260,7 @@ impl TerminalView {
             preedit: None,
             cursor_cell: Rc::default(),
             painted_bounds: Rc::default(),
+            last_shell_cwd: cwd.clone(),
             last_cwd: cwd,
             cwd_poll,
             drag: None,
@@ -362,6 +363,22 @@ impl TerminalView {
                 | TermEvent::Wakeup
                 | TermEvent::ClipboardStore(_) => {}
             }
+        }
+    }
+
+    fn observe_shell_cwd(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.last_shell_cwd.as_ref() != Some(&path) {
+            self.last_shell_cwd = Some(path.clone());
+            self.set_cwd(path, cx);
+        }
+    }
+
+    /// Catch a cd just before Ctrl+P, between the regular directory polls.
+    pub fn refresh_shell_cwd(&mut self, cx: &mut Context<Self>) {
+        if let Session::Running(handle) = &self.session
+            && let Some(path) = handle.shell_cwd()
+        {
+            self.observe_shell_cwd(path, cx);
         }
     }
 

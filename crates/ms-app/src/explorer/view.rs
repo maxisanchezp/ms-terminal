@@ -453,6 +453,7 @@ impl ListDelegate for Rows {
                         drop_target(
                             h_flex()
                                 .id(("explorer-row-body", ix.row))
+                                .tooltip(file_icon::path_tooltip(row.path.clone()))
                                 .w_full()
                                 .h(px(ROW_HEIGHT + 8.))
                                 .pl(px(16. + INDENT * row.depth as f32))
@@ -1297,16 +1298,12 @@ impl ExplorerView {
 
     /// Copy the rows into the list and make its selection the model's.
     fn sync_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = self.pending_reveal.as_ref()
-            && self.model.rows().iter().any(|row| &row.path == path)
-            && let Some(path) = self.pending_reveal.take()
-        {
+        let reveal = self
+            .pending_reveal
+            .take_if(|path| self.model.rows().iter().any(|row| row.path == *path));
+        let scroll = reveal.is_some();
+        if let Some(path) = reveal {
             self.select_only(path);
-            if let Some(index) = self.model.selected_index() {
-                self.list.update(cx, |list, cx| {
-                    list.scroll_to_item(IndexPath::new(index), ScrollStrategy::Center, window, cx)
-                });
-            }
         }
         let rows = self.model.rows().to_vec();
         let visible: HashSet<_> = rows.iter().map(|row| &row.path).collect();
@@ -1325,6 +1322,9 @@ impl ExplorerView {
             delegate.selected = selection;
             delegate.drag_selection = drag_selection;
             list.set_selected_index(selected, window, cx);
+            if scroll && let Some(index) = selected {
+                list.scroll_to_item(index, ScrollStrategy::Center, window, cx);
+            }
             cx.notify();
         });
     }
@@ -1503,29 +1503,29 @@ impl ExplorerView {
             let Some(parent) = path.parent() else { return };
             self.set_root(parent.to_path_buf(), cx);
         }
-        if path
-            .strip_prefix(self.model.root())
-            .ok()
-            .is_some_and(|relative| {
-                relative
-                    .components()
-                    .any(|part| part.as_os_str().as_encoded_bytes().starts_with(b"."))
-            })
-        {
-            self.model.set_show_hidden(true);
-        }
-        for parent in path
-            .ancestors()
-            .skip(1)
-            .take_while(|p| *p != self.model.root())
-            .map(Path::to_path_buf)
-            .collect::<Vec<_>>()
-        {
-            self.model.expand(&parent);
-        }
-        self.pending_reveal = Some(path);
-        self.after_change(window, cx);
+        self.reveal_file(path, window, cx);
         self.focus(window, cx);
+    }
+
+    pub fn reveal_picker_file(
+        &mut self,
+        root: &Path,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !path.starts_with(self.model.root()) {
+            self.set_root(root.to_owned(), cx);
+        }
+        self.reveal_file(path, window, cx);
+    }
+
+    /// Follow a picker selection without changing focus or opening the sidebar.
+    pub fn reveal_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.expand_to_file(&path) {
+            self.pending_reveal = Some(path);
+            self.after_change(window, cx);
+        }
     }
 
     /// Enter or double-click toggles a directory or opens a file.

@@ -55,6 +55,7 @@ impl CommandRegistry {
             ("editor::MoveLineUp", "Move Line Up"),
             ("editor::MoveLineDown", "Move Line Down"),
             ("editor::DeleteLine", "Delete Line"),
+            ("editor::ToggleComment", "Toggle Line Comment"),
             ("terminal::SearchScrollback", "Search Terminal Scrollback"),
             ("terminal::Copy", "Copy"),
             ("terminal::Paste", "Paste"),
@@ -74,6 +75,7 @@ impl CommandRegistry {
             ("workspace::OpenSettings", "Open Settings File"),
             ("workspace::NewTerminal", "New Terminal"),
             ("workspace::CloseTab", "Close Tab"),
+            ("workspace::ReopenClosedFile", "Reopen Closed File"),
             ("workspace::SplitRight", "Split Right"),
             ("workspace::SplitDown", "Split Down"),
             ("workspace::NextTab", "Next Tab"),
@@ -231,6 +233,7 @@ mod tests {
         for (key, action) in [
             ("ctrl-shift-t", "workspace::NewTerminal"),
             ("ctrl-shift-w", "workspace::CloseTab"),
+            ("ctrl-shift-o", "workspace::ReopenClosedFile"),
             ("ctrl-shift-d", "workspace::SplitRight"),
             ("ctrl-shift-alt-d", "workspace::SplitDown"),
             ("ctrl-tab", "workspace::NextTab"),

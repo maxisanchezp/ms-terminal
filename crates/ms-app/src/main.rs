@@ -90,6 +90,7 @@ fn main() {
         .with_assets(file_icon::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            editor::languages::register();
             cx.set_quit_mode(QuitMode::LastWindowClosed);
             theme_apply::apply_theme(&state.theme, state.settings.get(), cx);
             cx.set_global(state);

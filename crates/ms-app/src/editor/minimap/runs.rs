@@ -73,7 +73,8 @@ pub(super) fn bucket_for_capture(name: &str) -> Bucket {
 /// captures are applied first so a narrower one inside them wins.
 pub(super) fn resolve(len: usize, captures: &[(Range<usize>, Bucket)]) -> Vec<Bucket> {
     let mut bytes = vec![Bucket::Plain; len];
-    let mut ordered: Vec<_> = captures.iter().collect();
+    // As in GPUI, the first capture wins for an identical range (e.g. JSX tags).
+    let mut ordered: Vec<_> = captures.iter().rev().collect();
     ordered.sort_by_key(|(range, _)| std::cmp::Reverse(range.len()));
     for (range, bucket) in ordered {
         let end = range.end.min(len);
@@ -177,6 +178,14 @@ mod tests {
 
     fn run(start: u16, end: u16, bucket: Bucket) -> Run {
         Run { start, end, bucket }
+    }
+
+    #[test]
+    fn jsx_tags_and_attributes_keep_their_specific_colours() {
+        crate::editor::languages::register();
+        let bytes = highlight_bytes("jsx", r#"<div title="hello" />"#).unwrap();
+        assert_eq!(bytes[1], Bucket::Tag);
+        assert_eq!(bytes[5], Bucket::Attribute);
     }
 
     #[test]

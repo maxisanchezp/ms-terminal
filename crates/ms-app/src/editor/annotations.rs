@@ -211,6 +211,9 @@ mod tests {
 
     #[test]
     fn reports_syntax_errors_for_supported_languages() {
+        crate::editor::languages::register();
+        assert!(syntax_errors("jsx", "const A = () => <Button />;").is_empty());
+        assert!(!syntax_errors("jsx", "const A = () => <Button;").is_empty());
         assert!(syntax_errors("rust", "fn main() {}").is_empty());
         assert!(!syntax_errors("rust", "fn main( {").is_empty());
         assert!(syntax_errors("text", "fn main( {").is_empty());

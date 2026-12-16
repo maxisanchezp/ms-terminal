@@ -43,9 +43,9 @@ use crate::sidebar::Sidebar;
 use crate::terminal::{TerminalView, TerminalViewEvent};
 use crate::usage::{UsageView, UsageViewEvent};
 use crate::workspace_model::{
-    Dir, PaneRect, QuitDecision, SidebarKind, TabKind, neighbour, new_terminal_cwd, next_index,
-    quit_decision, retarget_path, should_quit_when_closed, sidebar_toggle, stale_diff_repo,
-    unsaved_lines,
+    ClosedFiles, Dir, PaneRect, QuitDecision, SidebarKind, TabKind, editor_picker_root, neighbour,
+    new_terminal_cwd, next_index, quit_decision, retarget_path, should_quit_when_closed,
+    sidebar_toggle, stale_diff_repo, unsaved_lines,
 };
 
 /// What a dock tab holds: a terminal or an editor.
@@ -157,6 +157,7 @@ pub struct Workspace {
     root: PathBuf,
     root_request: picker::QueryTracker,
     tabs: Vec<Tab>,
+    closed_files: ClosedFiles,
     /// "Save All" of a quit is running; further quit requests are ignored.
     quit_saving: bool,
     /// The last complete file listing for the open-file picker, and when it
@@ -243,6 +244,7 @@ impl Workspace {
             root,
             root_request: Default::default(),
             tabs: Vec::new(),
+            closed_files: ClosedFiles::default(),
             quit_saving: false,
             file_cache: None,
             sidebar,
@@ -357,8 +359,11 @@ impl Workspace {
                 // The dock closed the tab itself; forget it.
                 EditorViewEvent::Closed => {
                     let item = Item::Editor(editor.clone());
-                    this.tabs.retain(|t| t.item != item);
-                    this.refresh_explorer_buffers(cx);
+                    if let Some(pos) = this.tabs.iter().position(|t| t.item == item) {
+                        this.tabs.remove(pos);
+                        this.closed_files.remember(editor.read(cx).path());
+                        this.refresh_explorer_buffers(cx);
+                    }
                 }
             },
         );
@@ -933,6 +938,7 @@ impl Workspace {
             self.root.join(path)
         };
         let path = std::fs::canonicalize(&joined).unwrap_or(joined);
+        self.closed_files.forget(&path);
         let existing = self
             .tabs
             .iter()
@@ -969,6 +975,19 @@ impl Workspace {
             return;
         }
         let origin = self.focused(window, cx);
+        if let Some(Item::Terminal(term)) = &origin {
+            term.update(cx, |t, cx| t.refresh_shell_cwd(cx));
+            self.follow_terminal_directory(term, window, cx);
+        }
+        let root = match &origin {
+            Some(Item::Editor(editor)) => editor_picker_root(
+                &self.sidebar_directory,
+                editor.read(cx).path(),
+                std::env::home_dir().as_deref(),
+            )
+            .to_owned(),
+            _ => self.sidebar_directory.clone(),
+        };
         // A listing older than the TTL is dropped, not just skipped, so it
         // does not sit in memory until the next picker listing replaces it.
         let now = Instant::now();
@@ -979,13 +998,20 @@ impl Workspace {
         {
             self.file_cache = None;
         }
-        let cached = self.file_cache.as_ref().map(|(files, _)| files.clone());
-        let root = self.sidebar_directory.clone();
+        let cached = self
+            .file_cache
+            .as_ref()
+            .filter(|_| root == self.sidebar_directory)
+            .map(|(files, _)| files.clone());
         let picker_root = root.clone();
         let weak = cx.weak_entity();
         let open_file: picker::OpenFile = Rc::new(move |path, window, cx| {
             let _ = weak.update(cx, |ws, cx| {
-                ws.open_file_from(&picker_root.join(path), None, origin.clone(), window, cx)
+                let path = picker_root.join(path);
+                ws.open_file_from(&path, None, origin.clone(), window, cx);
+                ws.explorer.update(cx, |explorer, cx| {
+                    explorer.reveal_picker_file(&picker_root, path, window, cx);
+                });
             });
         });
         let init = PickerInit {
@@ -1151,7 +1177,8 @@ impl Workspace {
             None
         };
         let tab = self.tabs.remove(pos);
-        if matches!(&tab.item, Item::Editor(_)) {
+        if let Item::Editor(editor) = &tab.item {
+            self.closed_files.remember(editor.read(cx).path());
             self.refresh_explorer_buffers(cx);
         }
         self.dock.update(cx, |dock, cx| match &tab.item {
@@ -1699,6 +1726,14 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &act::NewTerminal, w, cx| this.new_terminal(w, cx)))
+            .on_action(cx.listener(|this, _: &act::ReopenClosedFile, w, cx| {
+                if !w.has_active_dialog(cx)
+                    && let Some(path) = this.closed_files.pop()
+                {
+                    this.open_file(&path, None, w, cx);
+                    this.explorer.update(cx, |e, cx| e.reveal_file(path, w, cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &act::CloseTab, w, cx| this.close_tab(w, cx)))
             .on_action(cx.listener(|this, _: &act::Quit, w, cx| this.quit_requested(w, cx)))
             .on_action(
