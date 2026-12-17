@@ -3,6 +3,8 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable};
 
 use super::*;
 
+const SWITCHER_DELAY: Duration = Duration::from_millis(200);
+
 struct Row {
     id: PanelId,
     title: SharedString,
@@ -55,6 +57,8 @@ pub(super) struct TabSwitcher {
     rows: Vec<Row>,
     selected: usize,
     scroll: UniformListScrollHandle,
+    visible: bool,
+    _reveal: Task<()>,
 }
 
 impl TabSwitcher {
@@ -149,10 +153,19 @@ impl Workspace {
             rows,
             selected: index,
             scroll: UniformListScrollHandle::new(),
+            visible: false,
+            _reveal: cx.spawn(async move |workspace, cx| {
+                cx.background_executor().timer(SWITCHER_DELAY).await;
+                let _ = workspace.update(cx, |workspace, cx| {
+                    if let Some(switcher) = workspace.tab_switcher.as_mut() {
+                        switcher.visible = true;
+                        cx.notify();
+                    }
+                });
+            }),
         };
         switcher.select(index);
         self.tab_switcher = Some(switcher);
-        cx.notify();
     }
 
     pub(crate) fn tab_switch_key(
@@ -168,7 +181,9 @@ impl Workspace {
                 if let Some(switcher) = &mut self.tab_switcher {
                     let forward = key.key == "down" || (key.key == "tab" && !key.modifiers.shift);
                     switcher.select(next_index(switcher.rows.len(), switcher.selected, forward));
-                    cx.notify();
+                    if switcher.visible {
+                        cx.notify();
+                    }
                 }
             }
             _ => {}
@@ -176,7 +191,11 @@ impl Workspace {
     }
 
     pub(super) fn cancel_tab_switch(&mut self, cx: &mut Context<Self>) {
-        if self.tab_switcher.take().is_some() {
+        if self
+            .tab_switcher
+            .take()
+            .is_some_and(|switcher| switcher.visible)
+        {
             cx.notify();
         }
     }
@@ -184,7 +203,9 @@ impl Workspace {
     pub(super) fn confirm_tab_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(switcher) = self.tab_switcher.take() {
             self.activate_switcher_tab(switcher.rows[switcher.selected].id, window, cx);
-            cx.notify();
+            if switcher.visible {
+                cx.notify();
+            }
         }
     }
 
@@ -213,7 +234,10 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let switcher = self.tab_switcher.as_ref()?;
+        let switcher = self
+            .tab_switcher
+            .as_ref()
+            .filter(|switcher| switcher.visible)?;
         let theme = cx.theme();
         let (background, border, text, muted) = (
             theme.popover,
