@@ -28,6 +28,7 @@ pub enum TermEvent {
     ClipboardStore(String),
     PtyWrite(String),
     Cwd(PathBuf),
+    RemoteCwd(PathBuf),
     ChildExit(Option<i32>),
     Wakeup,
 }
@@ -90,6 +91,7 @@ pub struct TerminalCore {
     pub(crate) term: Term<Proxy>,
     parser: Processor<StdSyncHandler>,
     osc7: Osc7Scanner,
+    remote_directory: bool,
     command_output: CommandOutput,
     events: EventQueue,
     pub(crate) search: SearchState,
@@ -97,6 +99,16 @@ pub struct TerminalCore {
 }
 
 impl TerminalCore {
+    #[cfg(unix)]
+    pub fn track_remote_directory(&mut self, remote: bool) {
+        self.osc7 = if remote {
+            Osc7Scanner::remote()
+        } else {
+            Osc7Scanner::new()
+        };
+        self.remote_directory = remote;
+    }
+
     pub fn new(cols: u16, rows: u16, scrollback: usize) -> Self {
         let events: EventQueue = Arc::default();
         let config = Config {
@@ -115,6 +127,7 @@ impl TerminalCore {
             term,
             parser: Processor::new(),
             osc7: Osc7Scanner::new(),
+            remote_directory: false,
             command_output: CommandOutput::new(cols, rows, scrollback),
             events,
             search: SearchState::default(),
@@ -129,7 +142,12 @@ impl TerminalCore {
         if !cwds.is_empty()
             && let Ok(mut q) = self.events.lock()
         {
-            q.extend(cwds.into_iter().map(TermEvent::Cwd));
+            let event = if self.remote_directory {
+                TermEvent::RemoteCwd
+            } else {
+                TermEvent::Cwd
+            };
+            q.extend(cwds.into_iter().map(event));
         }
         let before = self.grid_shape();
         self.parser.advance(&mut self.term, bytes);

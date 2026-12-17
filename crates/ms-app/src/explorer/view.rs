@@ -1329,7 +1329,12 @@ impl ExplorerView {
         });
     }
 
-    fn toggle_hidden_persist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    #[cfg(unix)]
+    pub(crate) fn show_hidden(&self) -> bool {
+        self.model.show_hidden()
+    }
+
+    pub(crate) fn toggle_hidden_persist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let show = !self.model.show_hidden();
         let result = ms_config::config_dir()
             .ok_or_else(|| "No config directory is available".to_string())

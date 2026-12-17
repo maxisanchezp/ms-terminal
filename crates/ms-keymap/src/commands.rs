@@ -74,6 +74,7 @@ impl CommandRegistry {
             ("workspace::DuplicateTheme", "Duplicate Current Theme"),
             ("workspace::OpenSettings", "Open Settings File"),
             ("workspace::NewTerminal", "New Terminal"),
+            ("workspace::ConnectSsh", "Connect via SSH..."),
             ("workspace::CloseTab", "Close Tab"),
             ("workspace::ReopenClosedFile", "Reopen Closed File"),
             ("workspace::SplitRight", "Split Right"),

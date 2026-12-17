@@ -21,15 +21,22 @@ pub struct NamePrompt {
 }
 
 pub enum NameTarget {
-    Entry { parent: PathBuf, select_stem: bool },
+    Entry {
+        parent: PathBuf,
+        select_stem: bool,
+    },
     TerminalTab,
+    #[cfg(unix)]
+    SshDestination,
 }
 
 impl NameTarget {
-    fn error(&self, text: &str, initial: &str) -> Option<NameError> {
+    fn error(&self, text: &str, initial: &str) -> Option<&'static str> {
         match self {
-            Self::Entry { parent, .. } => check(parent, text, initial).err(),
+            Self::Entry { parent, .. } => check(parent, text, initial).err().map(error_text),
             Self::TerminalTab => None,
+            #[cfg(unix)]
+            Self::SshDestination => crate::ssh::validate_destination(text).err(),
         }
     }
 }
@@ -75,7 +82,7 @@ struct NameDialog {
     target: NameTarget,
     initial: String,
     /// What is wrong with the text now. Shown once the user has typed.
-    error: Option<NameError>,
+    error: Option<&'static str>,
     typed: bool,
     pending: Option<Pending>,
     _input_events: Subscription,
@@ -157,7 +164,12 @@ impl NameDialog {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("Name");
+            let placeholder = match target {
+                #[cfg(unix)]
+                NameTarget::SshDestination => "user@host or SSH config alias",
+                _ => "Name",
+            };
+            let mut state = InputState::new(window, cx).placeholder(placeholder);
             state.set_value(initial.clone(), window, cx);
             state
         });
@@ -230,7 +242,7 @@ impl Render for NameDialog {
         let message = self
             .error
             .filter(|_| self.typed)
-            .map(|e| error_text(e).to_string())
+            .map(str::to_owned)
             .unwrap_or_else(|| {
                 if matches!(self.target, NameTarget::TerminalTab) {
                     "Leave blank to use the shell title.".to_string()

@@ -20,6 +20,8 @@ mod preferences;
 mod project_search;
 mod recovery;
 mod sidebar;
+#[cfg(unix)]
+mod ssh;
 mod terminal;
 mod theme_apply;
 mod usage;
@@ -38,6 +40,10 @@ struct MainWindow(AnyWindowHandle, WeakEntity<Workspace>);
 impl Global for MainWindow {}
 
 fn main() {
+    #[cfg(unix)]
+    if let Some(status) = ssh::run_shim() {
+        std::process::exit(status);
+    }
     let primary = match cli::dispatch_cli() {
         Ok(cli::Launch::Forwarded) => return,
         Ok(cli::Launch::Primary) => true,

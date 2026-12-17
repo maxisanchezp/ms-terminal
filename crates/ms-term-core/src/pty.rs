@@ -177,11 +177,44 @@ impl TerminalHandle {
         opts: SpawnOptions,
         on_wakeup: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<TerminalHandle> {
+        Self::spawn_unix(opts, on_wakeup, false, HashMap::new())
+    }
+
+    #[cfg(unix)]
+    pub fn spawn_with_env(
+        opts: SpawnOptions,
+        on_wakeup: impl Fn() + Send + Sync + 'static,
+        env: HashMap<String, String>,
+    ) -> io::Result<TerminalHandle> {
+        Self::spawn_unix(opts, on_wakeup, false, env)
+    }
+
+    /// Spawn an explicit SSH client. Its OSC 7 paths belong to the remote session.
+    #[cfg(unix)]
+    pub fn spawn_ssh(
+        opts: SpawnOptions,
+        on_wakeup: impl Fn() + Send + Sync + 'static,
+    ) -> io::Result<TerminalHandle> {
+        Self::spawn_unix(opts, on_wakeup, true, HashMap::new())
+    }
+
+    #[cfg(unix)]
+    fn spawn_unix(
+        opts: SpawnOptions,
+        on_wakeup: impl Fn() + Send + Sync + 'static,
+        remote: bool,
+        env: HashMap<String, String>,
+    ) -> io::Result<TerminalHandle> {
         let mut options = tty_options(&opts);
-        let integration = shell_integration::configure(&mut options).unwrap_or_else(|error| {
-            eprintln!("ms-terminal: could not enable shell integration ({error})");
+        options.env.extend(env);
+        let integration = if remote {
             None
-        });
+        } else {
+            shell_integration::configure(&mut options).unwrap_or_else(|error| {
+                eprintln!("ms-terminal: could not enable shell integration ({error})");
+                None
+            })
+        };
         let pty = tty::new(
             &options,
             window_size(GridSize::new(opts.cols, opts.rows, 1, 1)),
@@ -200,11 +233,11 @@ impl TerminalHandle {
         let mut write_file = pty.file().try_clone()?;
         let child_pid = pty.child().id() as libc::pid_t;
 
-        let core = Arc::new(Mutex::new(TerminalCore::new(
-            opts.cols,
-            opts.rows,
-            opts.scrollback,
-        )));
+        let mut core = TerminalCore::new(opts.cols, opts.rows, opts.scrollback);
+        if remote {
+            core.track_remote_directory(true);
+        }
+        let core = Arc::new(Mutex::new(core));
         let pty = Arc::new(Mutex::new(Some(pty)));
         let reaped = Arc::new(AtomicBool::new(false));
         let events: Arc<Mutex<VecDeque<TermEvent>>> = Arc::default();

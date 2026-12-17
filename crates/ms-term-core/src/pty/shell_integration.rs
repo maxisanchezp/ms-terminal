@@ -21,6 +21,9 @@ if [[ -n ${MS_TERMINAL_BASH_LOGIN-} ]]; then
 elif [[ -r ~/.bashrc ]]; then
     source ~/.bashrc
 fi
+if [[ -n ${MS_TERMINAL_SSH_BRIDGE_DIR-} && ${PATH%%:*} != "$MS_TERMINAL_SSH_BRIDGE_DIR" ]]; then
+    export PATH="$MS_TERMINAL_SSH_BRIDGE_DIR:$PATH"
+fi
 # PS0 is expanded after readline accepts a complete command (Bash 4.4+).
 PS0=${PS0-}$'\e]133;C\a'
 __ms_command_end() {
@@ -68,6 +71,9 @@ else
 fi
 unset __ms_integration_dir __ms_user_zdotdir __ms_user_zdotdir_set
 [[ -r ${ZDOTDIR-$HOME}/.zshrc ]] && source "${ZDOTDIR-$HOME}/.zshrc"
+if [[ -n ${MS_TERMINAL_SSH_BRIDGE_DIR-} && ${PATH%%:*} != "$MS_TERMINAL_SSH_BRIDGE_DIR" ]]; then
+    export PATH="$MS_TERMINAL_SSH_BRIDGE_DIR:$PATH"
+fi
 autoload -Uz add-zsh-hook
 __ms_command_start() { printf '\033]133;C\007'; }
 __ms_command_end() { printf '\033]133;D\007'; }
@@ -76,6 +82,9 @@ add-zsh-hook precmd __ms_command_end
 "#;
 
 const FISH_INIT: &str = r#"
+if set -q MS_TERMINAL_SSH_BRIDGE_DIR; and test "$PATH[1]" != "$MS_TERMINAL_SSH_BRIDGE_DIR"
+    set -gx PATH "$MS_TERMINAL_SSH_BRIDGE_DIR" $PATH
+end
 function __ms_command_start --on-event fish_preexec
     printf '\033]133;C\007'
 end
@@ -97,7 +106,13 @@ pub(super) fn configure(options: &mut Options) -> io::Result<Option<TempDir>> {
         .and_then(|part| part.to_str());
     let integration = match name {
         // macOS ships Bash 3.2, which has no PS0 hook.
-        Some("bash") if cfg!(target_os = "macos") && program == "/bin/bash" => None,
+        Some("bash")
+            if cfg!(target_os = "macos")
+                && program == "/bin/bash"
+                && !options.env.contains_key("MS_TERMINAL_SSH_BRIDGE_DIR") =>
+        {
+            None
+        }
         Some("bash") => {
             let dir = tempfile::tempdir()?;
             let rc = dir.path().join("bashrc");

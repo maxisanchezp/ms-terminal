@@ -299,6 +299,15 @@ impl Workspace {
     /// Create a terminal and start tracking its events. It is not in the dock yet.
     fn open_terminal(&mut self, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Item {
         let view = cx.new(|cx| TerminalView::new(Some(cwd), window, cx));
+        self.track_terminal(view, window, cx)
+    }
+
+    fn track_terminal(
+        &mut self,
+        view: Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Item {
         let events = cx.subscribe_in(
             &view,
             window,
@@ -571,6 +580,13 @@ impl Workspace {
     /// A git command from the palette or a shortcut; the panel runs it even
     /// while the sidebar is hidden.
     fn git_action(&mut self, action: GitAction, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar.read(cx).is_remote() {
+            window.push_notification(
+                Notification::info("Git actions are available for local folders"),
+                cx,
+            );
+            return;
+        }
         self.git_panel.update(cx, |p, cx| p.run(action, window, cx));
     }
 
@@ -646,6 +662,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(unix)]
+        {
+            let remote = term.read(cx).remote_explorer().cloned();
+            self.sidebar.update(cx, |sidebar, cx| {
+                sidebar.set_remote(remote.clone(), self.sidebar_shown, window, cx);
+            });
+            if remote.is_some() {
+                return;
+            }
+        }
         let Some(dir) = term.read(cx).last_cwd().cloned() else {
             return;
         };
@@ -747,6 +773,53 @@ impl Workspace {
         self.place(&item, target, window, cx);
     }
 
+    fn connect_ssh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(not(unix))]
+        window.push_notification(
+            Notification::info("SSH Explorer is available on Linux and macOS"),
+            cx,
+        );
+        #[cfg(unix)]
+        {
+            use crate::name_prompt::{self, NamePrompt, NameTarget};
+            let workspace = cx.weak_entity();
+            name_prompt::open(
+                NamePrompt {
+                    title: "Connect via SSH".into(),
+                    initial: String::new(),
+                    target: NameTarget::SshDestination,
+                },
+                window,
+                cx,
+                move |destination, window, cx| {
+                    let _ =
+                        workspace.update(cx, |this, cx| this.open_ssh(&destination, window, cx));
+                },
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn open_ssh(&mut self, destination: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let connection = match crate::ssh::SshConnection::new(destination) {
+            Ok(connection) => connection,
+            Err(error) => {
+                window.push_notification(Notification::error(error.to_string()), cx);
+                return;
+            }
+        };
+        let focused = self.focused(window, cx);
+        let target = self.tabs_target(focused.as_ref(), cx);
+        let view = cx.new(|cx| TerminalView::new_ssh(connection, window, cx));
+        let item = self.track_terminal(view, window, cx);
+        self.sidebar_shown = Some(SidebarKind::Explorer);
+        self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_shown(self.sidebar_shown, window, cx)
+        });
+        self.place(&item, target, window, cx);
+        cx.notify();
+    }
+
     /// Open `path` (relative paths resolve against the workspace root) in an
     /// editor tab. A file that is already open is focused instead. `line` is
     /// 1-based.
@@ -781,6 +854,15 @@ impl Workspace {
     /// selection of one line becomes the query; otherwise the query stays.
     fn search_all_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self.focused(window, cx);
+        if self.sidebar.read(cx).is_remote()
+            && !matches!(focused, Some(Item::Editor(_) | Item::Search(_)))
+        {
+            window.push_notification(
+                Notification::info("Project search is available for local folders"),
+                cx,
+            );
+            return;
+        }
         let seed = match &focused {
             Some(Item::Editor(e)) => e.read(cx).single_line_selection(cx),
             _ => None,
@@ -896,7 +978,9 @@ impl Workspace {
             &view,
             window,
             |this, diff, event: &DiffViewEvent, window, cx| match event {
-                DiffViewEvent::HunkChanged => this.git_action(GitAction::Refresh, window, cx),
+                DiffViewEvent::HunkChanged => {
+                    this.git_panel.update(cx, |p, cx| p.refresh(window, cx))
+                }
                 DiffViewEvent::CloseRequested => {
                     this.request_close(&Item::Diff(diff.clone()), window, cx)
                 }
@@ -1016,6 +1100,13 @@ impl Workspace {
         if let Some(Item::Terminal(term)) = &origin {
             term.update(cx, |t, cx| t.refresh_shell_cwd(cx));
             self.follow_terminal_directory(term, window, cx);
+        }
+        if self.sidebar.read(cx).is_remote() && !matches!(origin, Some(Item::Editor(_))) {
+            window.push_notification(
+                Notification::info("Quick Open is available for local files"),
+                cx,
+            );
+            return;
         }
         let root = match &origin {
             Some(Item::Editor(editor)) => editor_picker_root(
@@ -1256,6 +1347,21 @@ impl Workspace {
         if had_focus && self.focused(window, cx).is_none_or(|f| f == *closing) {
             let target = fallback.unwrap_or_else(|| self.tabs[0].item.clone());
             self.focus_item(&target, window, cx);
+        }
+        #[cfg(unix)]
+        if let Some(term) = closing.terminal()
+            && self.sidebar_terminal == Some(term.entity_id())
+            && term.read(cx).remote_explorer().is_some()
+        {
+            if let Some(Item::Terminal(term)) = self.focused(window, cx) {
+                self.sidebar_terminal = Some(term.entity_id());
+                self.follow_terminal_directory(&term, window, cx);
+            } else {
+                self.sidebar_terminal = None;
+                self.sidebar.update(cx, |sidebar, cx| {
+                    sidebar.set_remote(None, self.sidebar_shown, window, cx);
+                });
+            }
         }
         cx.notify();
     }
@@ -1767,6 +1873,7 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &act::NewTerminal, w, cx| this.new_terminal(w, cx)))
+            .on_action(cx.listener(|this, _: &act::ConnectSsh, w, cx| this.connect_ssh(w, cx)))
             .on_action(cx.listener(|this, _: &act::ReopenClosedFile, w, cx| {
                 if !w.has_active_dialog(cx)
                     && let Some(path) = this.closed_files.pop()
