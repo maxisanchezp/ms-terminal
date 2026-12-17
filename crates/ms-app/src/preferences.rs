@@ -89,7 +89,13 @@ pub fn open(existing: &mut Option<AnyWindowHandle>, owner: &Window, cx: &mut App
     Ok(())
 }
 
-fn save(section: Option<&str>, key: &str, value: Value, window: &mut Window, cx: &mut App) {
+pub(crate) fn save(
+    section: Option<&str>,
+    key: &str,
+    value: Value,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let Some(dir) = config_dir() else {
         window.push_notification(Notification::error("No config directory is available"), cx);
         return;

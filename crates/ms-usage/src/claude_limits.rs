@@ -17,6 +17,8 @@ pub enum LimitsError {
     Unauthorized,
     RateLimited,
     CurlMissing,
+    CliFailed,
+    TimedOut,
     Http(u16),
     Network(String),
     BadResponse,
@@ -35,6 +37,8 @@ impl fmt::Display for LimitsError {
             }
             Self::RateLimited => write!(f, "Claude's usage endpoint is rate limiting; will retry."),
             Self::CurlMissing => write!(f, "curl not found on PATH."),
+            Self::CliFailed => write!(f, "The quota command failed."),
+            Self::TimedOut => write!(f, "The quota command timed out."),
             Self::Http(code) => write!(f, "Claude's usage endpoint returned HTTP {code}."),
             Self::Network(msg) => write!(f, "Couldn't reach Claude's usage endpoint: {msg}"),
             Self::BadResponse => write!(
@@ -156,14 +160,20 @@ pub fn curl_args() -> [&'static str; 7] {
     ]
 }
 
-/// Blocking; the only function here that spawns a process.
+/// Blocking; reads the stored sign-in and fetches the account quota.
 pub fn fetch_claude_limits(
     credentials: &Path,
     now_ms: i64,
 ) -> Result<Vec<LimitWindow>, LimitsError> {
     let token = read_access_token(credentials, now_ms)?;
+    parse_usage_response(&request_usage(&curl_config(&token))?)
+}
+
+/// Runs an HTTPS usage request with the bearer credential in stdin only.
+pub(crate) fn request_usage(config: &str) -> Result<String, LimitsError> {
     let mut child = Command::new("curl")
         .args(curl_args())
+        .env_remove("OPENCODE_API_KEY")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -174,17 +184,16 @@ pub fn fetch_claude_limits(
         })?;
     if let Some(mut stdin) = child.stdin.take() {
         // A write failure surfaces through curl's exit status below.
-        let _ = stdin.write_all(curl_config(&token).as_bytes());
+        let _ = stdin.write_all(config.as_bytes());
     }
     let output = child
         .wait_with_output()
         .map_err(|e| LimitsError::Network(e.kind().to_string()))?;
-    let body = interpret_curl(
+    interpret_curl(
         output.status.success(),
         &String::from_utf8_lossy(&output.stdout),
         &String::from_utf8_lossy(&output.stderr),
-    )?;
-    parse_usage_response(&body)
+    )
 }
 
 #[cfg(test)]

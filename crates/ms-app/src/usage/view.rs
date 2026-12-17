@@ -17,14 +17,13 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::chart::BarChart;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, IconName, Selectable as _, Sizable as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ms_usage::{
-    Availability, LimitWindow, LimitsFetcher, RefreshOptions, Row, Summary, Tokens, Tool,
-    ToolReport, UsageEngine, UsagePaths, limit_status,
+    Availability, CLAUDE_LIMITS_OFF, LimitWindow, LimitsFetcher, RefreshOptions, Row, Summary,
+    Tokens, Tool, ToolReport, UsageEngine, UsagePaths, limit_status,
 };
 
 use super::format::{day_label, format_tokens, limit_line, tilde};
@@ -60,10 +59,12 @@ fn plan_refresh(in_flight: bool) -> Refresh {
 
 struct UsageUpdate {
     reports: Vec<ToolReport>,
-    limits_due: Option<(LimitsFetcher, i64)>,
+    limits_due: Vec<(Tool, LimitsFetcher)>,
+    now_ms: i64,
 }
 
-fn installed_tools() -> Vec<Tool> {
+fn available_tools() -> (Vec<Tool>, Option<PathBuf>) {
+    let usage_paths = UsagePaths::resolve(|key| std::env::var_os(key));
     let mut paths = std::env::var_os("PATH")
         .map_or_else(Vec::new, |value| std::env::split_paths(&value).collect());
     if let Some(home) = std::env::var_os("HOME")
@@ -79,44 +80,75 @@ fn installed_tools() -> Vec<Tool> {
     if let Some(appdata) = std::env::var_os("APPDATA").filter(|path| !path.is_empty()) {
         paths.push(PathBuf::from(appdata).join("npm"));
     }
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("LOCALAPPDATA").filter(|path| !path.is_empty()) {
+        paths.push(PathBuf::from(appdata).join("agy/bin"));
+    }
     let paths = std::env::join_paths(paths)
         .ok()
         .or_else(|| std::env::var_os("PATH"));
 
-    Tool::ALL
+    let find = |executable| {
+        which::which_in_global(executable, paths.as_ref())
+            .ok()?
+            .next()
+    };
+    let agy = find("agy");
+    let tools = Tool::ALL
         .into_iter()
         .filter(|tool| {
-            let executable = match tool {
-                Tool::ClaudeCode => "claude",
-                Tool::Codex => "codex",
-                Tool::OpenCode => "opencode",
-            };
-            which::which_in_global(executable, paths.as_ref())
-                .ok()
-                .is_some_and(|mut found| found.next().is_some())
+            let has_source = usage_paths.as_ref().is_some_and(|paths| match tool {
+                Tool::ClaudeCode => {
+                    paths.claude_dir.join("projects").is_dir()
+                        || paths.claude_dir.join(".credentials.json").is_file()
+                }
+                Tool::Codex => paths.codex_home.join("sessions").is_dir(),
+                Tool::OpenCode => {
+                    paths.opencode_db.is_file()
+                        || std::env::var_os("OPENCODE_API_KEY").is_some_and(|key| !key.is_empty())
+                }
+                Tool::Antigravity => false,
+            });
+            has_source
+                || match tool {
+                    Tool::ClaudeCode => find("claude").is_some(),
+                    Tool::Codex => find("codex").is_some(),
+                    Tool::OpenCode => find("opencode").is_some(),
+                    Tool::Antigravity => agy.is_some(),
+                }
         })
-        .collect()
+        .collect();
+    (tools, agy)
 }
 
 fn read_usage(
     engine: &Mutex<UsageEngine>,
     opts: RefreshOptions,
     tools: &[Tool],
+    agy: Option<PathBuf>,
 ) -> Option<UsageUpdate> {
     catch_unwind(AssertUnwindSafe(|| {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
         let reports = engine.refresh_tools(now_ms, &chrono::Local, opts, tools);
-        let limits_due = if tools.contains(&Tool::ClaudeCode) {
-            engine
-                .claude_limits_due(now_ms, opts)
-                .map(|fetcher| (fetcher, now_ms))
-        } else {
-            None
-        };
+        let limits_due = tools
+            .iter()
+            .filter_map(|&tool| {
+                let fetcher = match tool {
+                    Tool::ClaudeCode => engine.claude_limits_due(now_ms, opts),
+                    Tool::OpenCode => engine.go_limits_due(now_ms, opts.force),
+                    Tool::Antigravity => agy.as_ref().and_then(|program| {
+                        engine.antigravity_limits_due(program.clone(), now_ms, opts.force)
+                    }),
+                    Tool::Codex => None,
+                }?;
+                Some((tool, fetcher))
+            })
+            .collect();
         UsageUpdate {
             reports,
             limits_due,
+            now_ms,
         }
     }))
     .ok()
@@ -135,9 +167,10 @@ pub struct UsageView {
     in_flight: bool,
     pending_force: bool,
     refresh_task: Task<()>,
-    /// The Claude limits fetch (curl) runs on its own so a slow network never
-    /// delays the log refreshes. Dropping the view cancels it.
-    limits_task: Task<()>,
+    /// Network requests run independently of each other and of the log refresh.
+    claude_limits_task: Task<()>,
+    go_limits_task: Task<()>,
+    antigravity_limits_task: Task<()>,
     /// Dropping the view cancels the poll.
     _poll: Task<()>,
     root_focus: FocusHandle,
@@ -183,7 +216,9 @@ impl UsageView {
             in_flight: false,
             pending_force: false,
             refresh_task: Task::ready(()),
-            limits_task: Task::ready(()),
+            claude_limits_task: Task::ready(()),
+            go_limits_task: Task::ready(()),
+            antigravity_limits_task: Task::ready(()),
             _poll: poll,
             root_focus: cx.focus_handle(),
             painted_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -221,7 +256,10 @@ impl UsageView {
         };
         self.refresh_task = cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { read_usage(&engine, opts, &installed_tools()) })
+                .background_spawn(async move {
+                    let (tools, agy) = available_tools();
+                    read_usage(&engine, opts, &tools, agy)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.in_flight = false;
@@ -234,8 +272,8 @@ impl UsageView {
                     }
                     this.reports = Some(update.reports);
                     this.updated_at = Some(chrono::Utc::now().timestamp_millis());
-                    if let Some((fetcher, now_ms)) = update.limits_due {
-                        this.fetch_claude_limits(fetcher, now_ms, cx);
+                    for (tool, fetcher) in update.limits_due {
+                        this.fetch_limits(tool, fetcher, update.now_ms, cx);
                     }
                 }
                 cx.notify();
@@ -248,36 +286,52 @@ impl UsageView {
 }
 
 impl UsageView {
-    /// Runs the blocking fetch in the background, outside the engine lock,
-    /// then records the outcome and patches the Claude report.
-    fn fetch_claude_limits(&mut self, fetcher: LimitsFetcher, now_ms: i64, cx: &mut Context<Self>) {
+    /// Runs the blocking request outside the engine lock, then updates its report.
+    fn fetch_limits(
+        &mut self,
+        tool: Tool,
+        fetcher: LimitsFetcher,
+        now_ms: i64,
+        cx: &mut Context<Self>,
+    ) {
         let Some(engine) = self.engine.clone() else {
             return;
         };
-        self.limits_task = cx.spawn(async move |this, cx| {
+        let (task, record) = match tool {
+            Tool::ClaudeCode => (
+                &mut self.claude_limits_task,
+                UsageEngine::record_claude_limits as fn(&mut UsageEngine, _) -> _,
+            ),
+            Tool::OpenCode => (
+                &mut self.go_limits_task,
+                UsageEngine::record_go_limits as fn(&mut UsageEngine, _) -> _,
+            ),
+            Tool::Antigravity => (
+                &mut self.antigravity_limits_task,
+                UsageEngine::record_antigravity_limits as fn(&mut UsageEngine, _) -> _,
+            ),
+            Tool::Codex => return,
+        };
+        *task = cx.spawn(async move |this, cx| {
             let shown = cx
                 .background_spawn(async move {
                     let result = catch_unwind(AssertUnwindSafe(|| fetcher(now_ms)))
                         .unwrap_or(Err(ms_usage::LimitsError::BadResponse));
                     let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
-                    engine.record_claude_limits(result)
+                    record(&mut engine, result)
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| this.apply_claude_limits(shown, cx));
+            let _ = this.update(cx, |this, cx| this.apply_limits(tool, shown, cx));
         });
     }
 
-    fn apply_claude_limits(
+    fn apply_limits(
         &mut self,
+        tool: Tool,
         (limits, note): (Vec<LimitWindow>, Option<String>),
         cx: &mut Context<Self>,
     ) {
-        let claude = self
-            .reports
-            .iter_mut()
-            .flatten()
-            .find(|r| r.tool == Tool::ClaudeCode);
-        if let Some(report) = claude {
+        if let Some(report) = self.reports.iter_mut().flatten().find(|r| r.tool == tool) {
             report.limits = limits;
             report.limits_note = note;
             cx.notify();
@@ -374,8 +428,15 @@ fn limit_row(ix: usize, w: &LimitWindow, now_s: i64, cx: &App) -> impl IntoEleme
         ms_usage::LimitStatus::Expired => (0.0, cx.theme().muted_foreground),
     };
     v_flex()
+        .flex_1()
+        .min_w(px(154.))
         .gap_1()
-        .child(div().text_sm().child(w.label.clone()))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .child(w.label.clone()),
+        )
         .child(
             Progress::new(("usage-limit", ix))
                 .value(percent)
@@ -588,38 +649,105 @@ fn rows_table(title: &str, rows: &[Row], home: Option<&Path>, cx: &App) -> Div {
 }
 
 impl UsageView {
-    fn tool_body(&self, report: &ToolReport, now_s: i64, cx: &App) -> Div {
+    fn quota_panel(report: &ToolReport, now_s: i64, cx: &Context<Self>) -> Div {
+        let is_claude = report.tool == Tool::ClaudeCode;
+        let enabled = cx
+            .global::<AppState>()
+            .settings
+            .get()
+            .usage
+            .claude_limits_opt_in;
+        let windows = if is_claude && !enabled {
+            &[][..]
+        } else {
+            &report.limits
+        };
+        let note = if is_claude && !enabled {
+            Some(CLAUDE_LIMITS_OFF)
+        } else {
+            report
+                .limits_note
+                .as_deref()
+                .filter(|note| *note != CLAUDE_LIMITS_OFF)
+                .or_else(|| windows.is_empty().then_some("Waiting for usage limits…"))
+        };
+        let control = is_claude.then(|| {
+            Button::new("usage-claude-limits")
+                .label(if enabled { "Disable" } else { "Enable" })
+                .accessibility_label(if enabled {
+                    "Disable Claude usage limits"
+                } else {
+                    "Enable Claude usage limits"
+                })
+                .ghost()
+                .small()
+                .on_click(cx.listener(move |_, _, window, cx| {
+                    crate::preferences::save(
+                        Some("usage"),
+                        "claude_limits_opt_in",
+                        (!enabled).into(),
+                        window,
+                        cx,
+                    );
+                    let view = cx.weak_entity();
+                    window.defer(cx, move |_, cx| {
+                        let _ = view.update(cx, |view, cx| view.refresh(true, cx));
+                    });
+                }))
+        });
+        let title = if report.tool == Tool::OpenCode {
+            "OpenCode Go limits"
+        } else {
+            "Usage limits"
+        };
+        v_flex()
+            .gap_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .p_3()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(section_title(title, cx))
+                    .children(control),
+            )
+            .children((!windows.is_empty()).then(|| {
+                h_flex().flex_wrap().items_start().gap_4().children(
+                    windows
+                        .iter()
+                        .enumerate()
+                        .map(|(ix, window)| limit_row(ix, window, now_s, cx)),
+                )
+            }))
+            .children(note.map(|text| muted(text.to_owned(), cx)))
+    }
+
+    fn tool_body(&self, report: &ToolReport, now_s: i64, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
-        let mut col = v_flex().gap_6();
+        let mut col = v_flex().gap_6().child(Self::quota_panel(report, now_s, cx));
+        if report.tool == Tool::Antigravity {
+            return col;
+        }
         match &report.availability {
             Availability::NotFound(p) => {
-                return v_flex()
-                    .gap_2()
-                    .child(muted("No local usage data yet.", cx))
-                    .when(self.show_details, |el| {
-                        let path = tilde(&p.to_string_lossy(), self.home.as_deref());
-                        el.child(muted(format!("Expected at {path}"), cx))
-                    });
+                return col.child(
+                    v_flex()
+                        .gap_2()
+                        .child(muted("No local usage data yet.", cx))
+                        .when(self.show_details, |el| {
+                            let path = tilde(&p.to_string_lossy(), self.home.as_deref());
+                            el.child(muted(format!("Expected at {path}"), cx))
+                        }),
+                );
             }
             Availability::Failed(m) => {
                 col = col.child(div().text_sm().text_color(theme.warning).child(m.clone()));
             }
             Availability::Ready => {}
-        }
-
-        if !report.limits.is_empty() || (self.show_details && report.limits_note.is_some()) {
-            let mut limits = v_flex().gap_3().child(section_title("Limits", cx));
-            if report.tool == Tool::ClaudeCode && !report.limits.is_empty() {
-                limits = limits
-                    .child(div().child(Tag::warning().small().child("unofficial, may break")));
-            }
-            for (ix, w) in report.limits.iter().enumerate() {
-                limits = limits.child(limit_row(ix, w, now_s, cx));
-            }
-            if let Some(note) = &report.limits_note {
-                limits = limits.child(muted(note.clone(), cx));
-            }
-            col = col.child(limits);
         }
 
         let summary = &report.summary;
@@ -801,11 +929,11 @@ mod tests {
             force: true,
             claude_limits_opt_in: false,
         };
-        let absent = read_usage(&engine, opts, &[]).expect("skips absent provider");
+        let absent = read_usage(&engine, opts, &[], None).expect("skips absent provider");
         assert!(absent.reports.is_empty());
-        assert!(absent.limits_due.is_none());
-        assert!(read_usage(&engine, opts, &[Tool::Codex]).is_none());
-        let update = read_usage(&engine, opts, &[Tool::Codex]).expect("retry recovers");
+        assert!(absent.limits_due.is_empty());
+        assert!(read_usage(&engine, opts, &[Tool::Codex], None).is_none());
+        let update = read_usage(&engine, opts, &[Tool::Codex], None).expect("retry recovers");
         assert_eq!(update.reports[0].availability, Availability::Ready);
     }
 

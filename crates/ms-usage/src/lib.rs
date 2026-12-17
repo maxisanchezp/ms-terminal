@@ -2,6 +2,7 @@
 //!
 //! UI-free; every IO call blocks, so run it on a background thread.
 
+mod antigravity;
 mod claude;
 mod claude_limits;
 mod codex;
@@ -10,6 +11,7 @@ mod engine;
 mod limits;
 mod model;
 mod opencode;
+mod opencode_limits;
 pub mod provider;
 mod summary;
 pub mod tail;

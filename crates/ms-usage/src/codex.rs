@@ -75,6 +75,7 @@ impl Totals {
 
 #[derive(Deserialize)]
 struct RateLimits {
+    limit_id: Option<String>,
     primary: Option<RawWindow>,
     secondary: Option<RawWindow>,
 }
@@ -89,7 +90,7 @@ struct RawWindow {
 impl RawWindow {
     fn into_limit(self) -> Option<LimitWindow> {
         Some(LimitWindow {
-            label: window_label(self.window_minutes?),
+            label: window_label(self.window_minutes.filter(|minutes| *minutes > 0)?),
             used_percent: self.used_percent?,
             resets_at_s: Some(self.resets_at?),
         })
@@ -154,6 +155,7 @@ impl Derived {
             }
         }
         if let (Some(limits), Some(at_ms)) = (payload.rate_limits, at_ms)
+            && limits.limit_id.as_deref().is_none_or(|id| id == "codex")
             && self.rate.as_ref().is_none_or(|(known, _)| at_ms >= *known)
         {
             let windows: Vec<LimitWindow> = [limits.primary, limits.secondary]
@@ -504,6 +506,23 @@ mod tests {
         let limits = p.limits();
         assert_eq!(limits.len(), 1);
         assert_eq!(limits[0].used_percent, 10.0);
+    }
+
+    #[test]
+    fn model_specific_windows_do_not_replace_account_limits() {
+        let account = token_count_with(
+            "2026-12-05T09:00:00.000Z",
+            "null",
+            r#"{"limit_id":"codex","primary":{"used_percent":10,"window_minutes":300,"resets_at":111}}"#,
+        );
+        let model = token_count_with(
+            "2026-12-05T11:00:00.000Z",
+            "null",
+            r#"{"limit_id":"model-specific","primary":{"used_percent":98,"window_minutes":300,"resets_at":222}}"#,
+        );
+        let (_d, _f, mut provider) = setup(&[account, model]);
+        provider.refresh();
+        assert_eq!(provider.limits()[0].used_percent, 10.0);
     }
 
     #[test]

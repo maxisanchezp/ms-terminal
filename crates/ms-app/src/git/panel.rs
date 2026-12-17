@@ -6,14 +6,18 @@
 //! status run is in flight at a time (a trigger during a run queues exactly
 //! one more) and only one operation runs at a time.
 
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
@@ -137,6 +141,7 @@ pub struct GitPanel {
     status_running: bool,
     status_queued: bool,
     status_task: Task<()>,
+    branches_task: Option<Task<()>>,
     /// An action waiting for discovery and the first status.
     pending: Option<GitAction>,
     busy: Option<Busy>,
@@ -189,6 +194,7 @@ impl GitPanel {
             status_running: false,
             status_queued: false,
             status_task: Task::ready(()),
+            branches_task: None,
             pending: None,
             busy: None,
             op_task: Task::ready(()),
@@ -276,6 +282,7 @@ impl GitPanel {
         self.status_running = false;
         self.status_queued = false;
         self.status_task = Task::ready(());
+        self.branches_task = None;
         self.pending = None;
         self.amend = false;
         self.busy = None;
@@ -1187,6 +1194,119 @@ impl GitPanel {
         )
     }
 
+    fn choose_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let RepoState::Ready(repo) = &self.repo else {
+            return;
+        };
+        if self.busy.is_some() || self.branches_task.is_some() || window.has_active_dialog(cx) {
+            return;
+        }
+        let repo = Arc::clone(repo);
+        let listing_repo = Arc::clone(&repo);
+        self.branches_task = Some(cx.spawn_in(window, async move |panel, cx| {
+            let result = cx
+                .background_spawn(async move { listing_repo.local_branches() })
+                .await;
+            let _ = panel.update_in(cx, |this, window, cx| {
+                if !this.showing_repo(&repo) {
+                    return;
+                }
+                this.branches_task = None;
+                match result {
+                    Ok(branches)
+                        if this.shown && this.busy.is_none() && !window.has_active_dialog(cx) =>
+                    {
+                        this.show_branches(repo, branches, window, cx);
+                    }
+                    Err(error) => this.fail("List branches", &error, window, cx),
+                    _ => {}
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn show_branches(
+        &self,
+        repo: Arc<Repo>,
+        branches: Vec<OsString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self
+            .status
+            .as_ref()
+            .and_then(|status| status.branch.head.as_deref());
+        let items: Vec<_> = branches
+            .iter()
+            .map(|branch| {
+                let label = branch.to_string_lossy();
+                CommandItem::new()
+                    .label(label.as_ref().to_owned())
+                    .checked(Some(label.as_ref()) == current)
+            })
+            .collect();
+        let empty = if branches.is_empty() {
+            "No local branches"
+        } else {
+            "No matching branches"
+        };
+        let branches = Rc::new(branches);
+        let panel = cx.weak_entity();
+        let state = cx.new(|cx| CommandState::new(window, cx));
+        let initial_focus = Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                state.update(cx, |state, cx| state.focus(window, cx));
+            }
+            let (panel, branches, repo) = (panel.clone(), branches.clone(), repo.clone());
+            dialog
+                .w(px(440.).min(window.viewport_size().width - px(32.)))
+                .margin_top(px(60.))
+                .title("Switch Branch")
+                .close_button(false)
+                .child(
+                    Command::new(&state)
+                        .bordered(false)
+                        .w_full()
+                        .placeholder("Find a local branch…")
+                        .items(items.iter().cloned())
+                        .empty(move |_, _, cx| {
+                            div()
+                                .p_3()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(empty)
+                        })
+                        .on_confirm(move |index, window, cx| {
+                            let Some(branch) = branches.get(index.row).cloned() else {
+                                return;
+                            };
+                            window.close_dialog(cx);
+                            let _ = panel.update(cx, |this, cx| {
+                                if this.showing_repo(&repo)
+                                    && !this
+                                        .status
+                                        .as_ref()
+                                        .and_then(|status| status.branch.head.as_ref())
+                                        .is_some_and(|current| branch == current.as_str())
+                                {
+                                    this.start_op(
+                                        "Switch branch",
+                                        false,
+                                        move |repo, _| repo.switch_branch(&branch),
+                                        |_, _, _| {},
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            });
+                        }),
+                )
+        });
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let idle = matches!(self.repo, RepoState::Ready(_)) && self.busy.is_none();
@@ -1270,23 +1390,39 @@ impl GitPanel {
             )
             .when(ready, |el| {
                 el.child(
-                    h_flex()
-                        .min_h(px(28.))
-                        .gap_2()
-                        .items_center()
+                    Button::new("git-switch-branch")
+                        .w_full()
+                        .min_w_0()
+                        .ghost()
+                        .small()
+                        .dropdown_caret(true)
+                        .disabled(!idle || self.branches_task.is_some())
+                        .accessibility_label("Switch branch")
+                        .tooltip("Switch branch")
                         .child(
-                            Icon::new(gpui_kit::assets::IconName::GitBranch)
-                                .small()
-                                .text_color(theme.primary),
-                        )
-                        .child(
-                            div()
+                            h_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(theme.sidebar_foreground)
-                                .child(branch),
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Icon::new(gpui_kit::assets::IconName::GitBranch)
+                                        .small()
+                                        .flex_shrink_0()
+                                        .text_color(theme.primary),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(theme.sidebar_foreground)
+                                        .child(branch),
+                                ),
+                        )
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.choose_branch(window, cx)),
                         ),
                 )
             })

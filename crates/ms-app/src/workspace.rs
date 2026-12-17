@@ -10,6 +10,8 @@
 //! the bounds of its active terminal (the only one that paints); groups whose
 //! terminal has not painted yet are left out.
 
+mod tab_switcher;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -153,10 +155,12 @@ impl Group {
 
 pub struct Workspace {
     dock: Entity<DockArea>,
+    tab_drag: crate::dock_tabs::TabDragState,
     /// The process's cwd at launch; the cwd of terminals with no known one.
     root: PathBuf,
     root_request: picker::QueryTracker,
     tabs: Vec<Tab>,
+    tab_switcher: Option<tab_switcher::TabSwitcher>,
     closed_files: ClosedFiles,
     /// "Save All" of a quit is running; further quit requests are ignored.
     quit_saving: bool,
@@ -225,11 +229,17 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-        let dock = cx.new(|cx| {
-            DockArea::new("main", Some(1), window, cx)
-                .with_renderer(Rc::new(crate::dock_tabs::WorkspaceDock(DockSkin::new(cx))))
-        });
         let workspace = cx.weak_entity();
+        let tab_drag = crate::dock_tabs::TabDragState::default();
+        let dock = cx.new(|cx| {
+            DockArea::new("main", Some(1), window, cx).with_renderer(Rc::new(
+                crate::dock_tabs::WorkspaceDock::new(
+                    DockSkin::new(cx),
+                    workspace.clone(),
+                    tab_drag.clone(),
+                ),
+            ))
+        });
         let show_hidden = cx.global::<AppState>().settings.get().explorer_show_hidden;
         let explorer = cx
             .new(|cx| ExplorerView::new(root.clone(), workspace.clone(), show_hidden, window, cx));
@@ -238,12 +248,14 @@ impl Workspace {
             cx.new(|cx| Sidebar::new(explorer.clone(), git_panel.clone(), cx, workspace.clone()));
         let mut this = Self {
             dock,
+            tab_drag,
             sidebar_directory: root.clone(),
             sidebar_directory_task: Task::ready(()),
             sidebar_terminal: None,
             root,
             root_request: Default::default(),
             tabs: Vec::new(),
+            tab_switcher: None,
             closed_files: ClosedFiles::default(),
             quit_saving: false,
             file_cache: None,
@@ -262,6 +274,12 @@ impl Workspace {
             .recovery
             .clone()
             .map(|guard| Self::start_backup_cycle(guard, window, cx));
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.cancel_tab_switch(cx);
+            }
+        })
+        .detach();
         // Closing the window goes through the same unsaved-work check as Ctrl+Q.
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -426,6 +444,25 @@ impl Workspace {
         let id = item.id();
         self.dock
             .update(cx, |dock, cx| dock.select_panel(id, window, cx));
+        window.focus(&item.focus_handle(cx), cx);
+    }
+
+    pub(crate) fn is_dragging_tab(&self) -> bool {
+        self.tab_drag.is_active()
+    }
+
+    pub(crate) fn move_dragged_tab(
+        &mut self,
+        panel: PanelId,
+        target: InsertTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.item_for(panel) else {
+            return;
+        };
+        self.dock
+            .update(cx, |dock, cx| dock.move_panel(panel, target, window, cx));
         window.focus(&item.focus_handle(cx), cx);
     }
 
@@ -859,6 +896,7 @@ impl Workspace {
             &view,
             window,
             |this, diff, event: &DiffViewEvent, window, cx| match event {
+                DiffViewEvent::HunkChanged => this.git_action(GitAction::Refresh, window, cx),
                 DiffViewEvent::CloseRequested => {
                     this.request_close(&Item::Diff(diff.clone()), window, cx)
                 }
@@ -1170,6 +1208,7 @@ impl Workspace {
         let Some(pos) = self.tabs.iter().position(|t| t.item == *closing) else {
             return;
         };
+        self.cancel_tab_switch(cx);
         let had_focus = closing.has_focus(window, cx);
         let fallback = if had_focus {
             self.focus_target_after(closing, cx)
@@ -1609,7 +1648,8 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let switcher = self.render_tab_switcher(window, cx);
         let right = cx.global::<AppState>().settings.get().sidebar_position
             == ms_config::SidebarPosition::Right;
         let sidebar = resizable_panel()
@@ -1643,6 +1683,7 @@ impl Render for Workspace {
         let weak = cx.weak_entity();
         div()
             .key_context("Workspace")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1875,5 +1916,13 @@ impl Render for Workspace {
                     ),
             )
             .child(div().flex_1().min_h_0().child(panels))
+            .on_modifiers_changed(
+                cx.listener(|this, event: &ModifiersChangedEvent, window, cx| {
+                    if !event.modifiers.control {
+                        this.confirm_tab_switch(window, cx);
+                    }
+                }),
+            )
+            .children(switcher)
     }
 }

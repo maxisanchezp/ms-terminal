@@ -4,6 +4,7 @@ mod diff_view;
 mod model;
 mod panel;
 
+pub(crate) use diff_view::diff_title;
 pub use diff_view::{DiffView, DiffViewEvent};
 pub use panel::{GitAction, GitPanel};
 

@@ -5,7 +5,7 @@ use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use ms_git::{Change, DiffSide, Git, GitError, MAX_PATCH_BYTES, Repo};
+use ms_git::{Change, DiffSide, Git, GitError, HunkAction, MAX_PATCH_BYTES, Repo};
 use tempfile::TempDir;
 
 const ENV: [(&str, &str); 7] = [
@@ -414,4 +414,69 @@ fn discover_inside_git_dir_is_none() {
     let (dir, _) = repo();
     let found = Repo::discover(git(), &dir.path().join(".git")).unwrap();
     assert!(found.is_none());
+}
+
+#[test]
+fn hunk_actions_keep_other_changes_and_refuse_an_outdated_diff() {
+    let (dir, repo) = repo();
+    let path = Path::new("changes.txt");
+    let file = dir.path().join(path);
+    let base: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+    fs::write(&file, &base).unwrap();
+    sh(dir.path(), &["add", "changes.txt"]);
+    sh(dir.path(), &["commit", "-q", "-m", "initial"]);
+    let first = base.replace("line 3\n", "first change\n");
+    let both = first.replace("line 26\n", "second change\n");
+    fs::write(&file, &both).unwrap();
+
+    let shown = repo.diff(path, DiffSide::Unstaged).unwrap();
+    assert_eq!(shown.hunks().len(), 2);
+    repo.apply_hunk(path, &shown, 0, HunkAction::Stage).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), both);
+    let staged = repo.diff(path, DiffSide::Staged).unwrap();
+    assert!(staged.text.contains("+first change"));
+    assert!(!staged.text.contains("+second change"));
+
+    assert!(
+        repo.apply_hunk(path, &shown, 0, HunkAction::Discard)
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), both);
+    let current = repo.diff(path, DiffSide::Unstaged).unwrap();
+    repo.apply_hunk(path, &current, 0, HunkAction::Discard)
+        .unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), first);
+    assert_eq!(repo.diff(path, DiffSide::Staged).unwrap(), staged);
+
+    repo.apply_hunk(path, &staged, 0, HunkAction::Unstage)
+        .unwrap();
+    assert!(repo.diff(path, DiffSide::Staged).unwrap().text.is_empty());
+    assert_eq!(fs::read_to_string(&file).unwrap(), first);
+}
+
+#[test]
+fn branch_switch_lists_local_names_and_keeps_conflicting_worktree_edits() {
+    let (dir, repo) = repo();
+    let file = dir.path().join("branch.txt");
+    fs::write(&file, "main\n").unwrap();
+    sh(dir.path(), &["add", "branch.txt"]);
+    sh(dir.path(), &["commit", "-q", "-m", "initial"]);
+    sh(dir.path(), &["switch", "-c", "feature/topic"]);
+    fs::write(&file, "feature\n").unwrap();
+    sh(dir.path(), &["commit", "-qam", "feature"]);
+    sh(dir.path(), &["switch", "main"]);
+
+    assert_eq!(repo.local_branches().unwrap(), ["feature/topic", "main"]);
+    fs::write(&file, "local edit\n").unwrap();
+    assert!(repo.switch_branch(OsStr::new("feature/topic")).is_err());
+    assert_eq!(repo.status().unwrap().branch.head.as_deref(), Some("main"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "local edit\n");
+
+    fs::write(&file, "main\n").unwrap();
+    repo.switch_branch(OsStr::new("feature/topic")).unwrap();
+    assert_eq!(
+        repo.status().unwrap().branch.head.as_deref(),
+        Some("feature/topic")
+    );
+    assert_eq!(fs::read_to_string(file).unwrap(), "feature\n");
 }

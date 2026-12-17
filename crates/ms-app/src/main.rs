@@ -34,7 +34,7 @@ use ms_config::{config_dir, state_dir};
 use ms_files::RecoveryStore;
 use workspace::Workspace;
 
-struct MainWindow(AnyWindowHandle);
+struct MainWindow(AnyWindowHandle, WeakEntity<Workspace>);
 impl Global for MainWindow {}
 
 fn main() {
@@ -114,7 +114,7 @@ fn main() {
                 cx.new(|cx| Workspace::new(recovery, window, cx))
             })
             .expect("open window");
-            cx.set_global(MainWindow(window));
+            cx.set_global(MainWindow(window, workspace.downgrade()));
             cx.on_window_closed(move |cx, id| {
                 if id == window.window_id() {
                     cx.quit();

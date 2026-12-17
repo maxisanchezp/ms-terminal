@@ -578,7 +578,7 @@ impl EditorView {
         tracker.set(next);
     }
 
-    fn tab_title(&self) -> SharedString {
+    pub(crate) fn tab_title(&self) -> SharedString {
         let name = file_name(&self.path);
         if self.dirty {
             format!("{name} ●").into()

@@ -11,10 +11,14 @@ use crate::{
     Provider, Summary, Tool, fetch_claude_limits, summarize,
 };
 
-pub const CLAUDE_LIMITS_OFF: &str = "5-hour and weekly limits are off. Set \"usage\": { \"claude_limits_opt_in\": true } in settings.json to read them from Claude's unofficial usage endpoint (may break).";
+use crate::antigravity::{antigravity_error, fetch_antigravity_limits};
+use crate::opencode_limits::{NO_KEY, fetch_go_limits, go_error};
+
+pub const CLAUDE_LIMITS_OFF: &str =
+    "Enable limits to read your account quota from Claude’s unofficial usage endpoint.";
 pub const CODEX_NO_LIMITS: &str = "No rate-limit data in the Codex logs yet.";
 
-/// Minimum gap between two Claude usage fetches, unless forced.
+/// Minimum gap between usage requests to the same provider, unless forced.
 const FETCH_INTERVAL_MS: i64 = 60_000;
 /// Minimum gap even for a forced fetch.
 const FORCED_FETCH_INTERVAL_MS: i64 = 10_000;
@@ -59,42 +63,94 @@ pub struct ToolReport {
 /// Blocking (curl); run it off the engine lock, never on the UI thread.
 pub type LimitsFetcher = Arc<dyn Fn(i64) -> Result<Vec<LimitWindow>, LimitsError> + Send + Sync>;
 
-/// Claude limits state: the last attempt and the last successful windows,
-/// kept apart so a failed fetch never drops good data.
+/// The last attempt and the last successful windows, kept apart so a
+/// failed request never drops the last known quotas.
 #[derive(Default)]
-struct ClaudeLimits {
-    /// True while the opt-in is on; results recorded after it turned off are dropped.
-    enabled: bool,
+struct RemoteLimits {
     fetch_in_flight: bool,
     last_attempt_ms: Option<i64>,
     good: Vec<LimitWindow>,
     note: Option<String>,
 }
 
+impl RemoteLimits {
+    fn begin(&mut self, now_ms: i64, force: bool) -> bool {
+        let min_gap = if force {
+            FORCED_FETCH_INTERVAL_MS
+        } else {
+            FETCH_INTERVAL_MS
+        };
+        if self.fetch_in_flight
+            || self
+                .last_attempt_ms
+                .is_some_and(|at| (0..min_gap).contains(&now_ms.saturating_sub(at)))
+        {
+            return false;
+        }
+        self.last_attempt_ms = Some(now_ms);
+        self.fetch_in_flight = true;
+        true
+    }
+
+    fn shown(&self) -> (Vec<LimitWindow>, Option<String>) {
+        (self.good.clone(), self.note.clone())
+    }
+
+    fn record(&mut self, result: Result<Vec<LimitWindow>, String>) {
+        self.fetch_in_flight = false;
+        match result {
+            Ok(windows) => {
+                self.good = windows;
+                self.note = None;
+            }
+            Err(note) => self.note = Some(note),
+        }
+    }
+}
+
 pub struct UsageEngine {
     providers: Vec<Box<dyn Provider>>,
     fetcher: LimitsFetcher,
-    claude: ClaudeLimits,
+    claude_enabled: bool,
+    claude: RemoteLimits,
+    go_fetcher: Option<LimitsFetcher>,
+    go: RemoteLimits,
+    antigravity: RemoteLimits,
 }
 
 impl UsageEngine {
     pub fn new(paths: &UsagePaths) -> UsageEngine {
         let credentials = paths.claude_dir.join(".credentials.json");
-        UsageEngine::with_parts(
+        let mut engine = UsageEngine::with_parts(
             vec![
                 Box::new(ClaudeProvider::new(paths.claude_dir.join("projects"))),
                 Box::new(CodexProvider::new(paths.codex_home.join("sessions"))),
                 Box::new(OpenCodeProvider::new(paths.opencode_db.clone())),
             ],
             Arc::new(move |now| fetch_claude_limits(&credentials, now)),
-        )
+        );
+        if let Some(key) = std::env::var("OPENCODE_API_KEY")
+            .ok()
+            .filter(|key| !key.is_empty())
+        {
+            engine.go_fetcher = Some(Arc::new(move |_| fetch_go_limits(&key)));
+            engine.go.note = None;
+        }
+        engine
     }
 
     pub fn with_parts(providers: Vec<Box<dyn Provider>>, fetcher: LimitsFetcher) -> UsageEngine {
         UsageEngine {
             providers,
             fetcher,
-            claude: ClaudeLimits::default(),
+            claude_enabled: false,
+            claude: RemoteLimits::default(),
+            go_fetcher: None,
+            go: RemoteLimits {
+                note: Some(NO_KEY.to_owned()),
+                ..RemoteLimits::default()
+            },
+            antigravity: RemoteLimits::default(),
         }
     }
 
@@ -125,13 +181,14 @@ impl UsageEngine {
                 let availability = p.refresh();
                 let summary = summarize(p.records(), now_ms, tz);
                 let (limits, limits_note) = match tool {
-                    Tool::ClaudeCode => (self.claude.good.clone(), self.claude.note.clone()),
+                    Tool::ClaudeCode => self.claude.shown(),
                     Tool::Codex => {
                         let limits = p.limits();
                         let note = limits.is_empty().then(|| CODEX_NO_LIMITS.to_owned());
                         (limits, note)
                     }
-                    Tool::OpenCode => (Vec::new(), None),
+                    Tool::OpenCode => self.go.shown(),
+                    Tool::Antigravity => self.antigravity.shown(),
                 };
                 ToolReport {
                     tool,
@@ -142,68 +199,98 @@ impl UsageEngine {
                 }
             })
             .collect();
+        // Antigravity supplies account quotas, independent of local session history.
+        if tools.contains(&Tool::Antigravity)
+            && !reports.iter().any(|r| r.tool == Tool::Antigravity)
+        {
+            let (limits, limits_note) = self.antigravity.shown();
+            reports.push(ToolReport {
+                tool: Tool::Antigravity,
+                availability: Availability::Ready,
+                summary: Summary::default(),
+                limits,
+                limits_note,
+            });
+        }
         reports.sort_by_key(|r| Tool::ALL.iter().position(|t| *t == r.tool));
         reports
     }
 
-    /// Opt-out resets the cached state and shows the hint; opt-in keeps it.
+    /// Opt-out drops cached Claude quota data and ignores any pending response.
     fn apply_claude_opt_in(&mut self, opts: RefreshOptions) {
-        if opts.claude_limits_opt_in {
-            self.claude.enabled = true;
-        } else {
-            self.claude = ClaudeLimits {
-                note: Some(CLAUDE_LIMITS_OFF.to_owned()),
-                ..ClaudeLimits::default()
-            };
+        let changed = self.claude_enabled != opts.claude_limits_opt_in;
+        self.claude_enabled = opts.claude_limits_opt_in;
+        if !self.claude_enabled {
+            self.claude.good.clear();
+            self.claude.note = Some(CLAUDE_LIMITS_OFF.to_owned());
+        } else if changed {
+            self.claude.note = None;
+            self.claude.last_attempt_ms = None;
         }
     }
 
-    /// The fetcher to run (off any lock) when a Claude limits fetch is due.
-    /// Marks the fetch in flight; pair it with `record_claude_limits`.
+    /// Reserves a request. Run the returned fetcher off the engine lock.
     pub fn claude_limits_due(
         &mut self,
         now_ms: i64,
         opts: RefreshOptions,
     ) -> Option<LimitsFetcher> {
-        if !opts.claude_limits_opt_in || self.claude.fetch_in_flight {
-            return None;
-        }
-        let min_gap = if opts.force {
-            FORCED_FETCH_INTERVAL_MS
-        } else {
-            FETCH_INTERVAL_MS
-        };
-        let due = self.claude.last_attempt_ms.is_none_or(|at| {
-            let gap = now_ms.saturating_sub(at);
-            // A negative gap means the clock stepped back.
-            gap < 0 || gap >= min_gap
-        });
-        if !due {
-            return None;
-        }
-        self.claude.enabled = true;
-        self.claude.last_attempt_ms = Some(now_ms);
-        self.claude.fetch_in_flight = true;
-        Some(self.fetcher.clone())
+        self.apply_claude_opt_in(opts);
+        (self.claude_enabled && self.claude.begin(now_ms, opts.force)).then(|| self.fetcher.clone())
     }
 
-    /// Stores a fetch outcome and returns what the Claude report shows now.
     pub fn record_claude_limits(
         &mut self,
         result: Result<Vec<LimitWindow>, LimitsError>,
     ) -> (Vec<LimitWindow>, Option<String>) {
-        if !self.claude.enabled {
-            return (Vec::new(), Some(CLAUDE_LIMITS_OFF.to_owned()));
+        if !self.claude_enabled {
+            self.claude.fetch_in_flight = false;
+            return self.claude.shown();
         }
-        self.claude.fetch_in_flight = false;
-        match result {
-            Ok(windows) => {
-                self.claude.good = windows;
-                self.claude.note = None;
-            }
-            Err(e) => self.claude.note = Some(e.to_string()),
+        let empty = matches!(&result, Ok(windows) if windows.is_empty());
+        self.claude
+            .record(result.map_err(|error| error.to_string()));
+        if empty {
+            self.claude.note = Some("Claude did not report account limits.".to_owned());
         }
-        (self.claude.good.clone(), self.claude.note.clone())
+        self.claude.shown()
+    }
+
+    pub fn go_limits_due(&mut self, now_ms: i64, force: bool) -> Option<LimitsFetcher> {
+        let fetcher = self.go_fetcher.as_ref()?;
+        self.go.begin(now_ms, force).then(|| fetcher.clone())
+    }
+
+    pub fn record_go_limits(
+        &mut self,
+        result: Result<Vec<LimitWindow>, LimitsError>,
+    ) -> (Vec<LimitWindow>, Option<String>) {
+        self.go.record(result.map_err(go_error));
+        self.go.shown()
+    }
+    pub fn antigravity_limits_due(
+        &mut self,
+        program: PathBuf,
+        now_ms: i64,
+        force: bool,
+    ) -> Option<LimitsFetcher> {
+        if !self.antigravity.begin(now_ms, force) {
+            return None;
+        }
+        Some(Arc::new(move |_| fetch_antigravity_limits(&program)))
+    }
+
+    pub fn record_antigravity_limits(
+        &mut self,
+        result: Result<Vec<LimitWindow>, LimitsError>,
+    ) -> (Vec<LimitWindow>, Option<String>) {
+        let empty = matches!(&result, Ok(windows) if windows.is_empty());
+        self.antigravity.record(result.map_err(antigravity_error));
+        if empty {
+            self.antigravity.note =
+                Some("Antigravity did not report percentage-based account limits.".to_owned());
+        }
+        self.antigravity.shown()
     }
 }
 
@@ -470,13 +557,43 @@ mod tests {
     }
 
     #[test]
-    fn opencode_has_no_limits_and_no_note() {
+    fn opencode_without_a_key_has_a_setup_note() {
         let (fetcher, _) = counting(vec![]);
         let mut engine = UsageEngine::with_parts(all_fakes(), fetcher);
         let r = engine.refresh(0, &Utc, OFF);
         let oc = report(&r, Tool::OpenCode);
         assert!(oc.limits.is_empty());
-        assert_eq!(oc.limits_note, None);
+        assert_eq!(oc.limits_note.as_deref(), Some(NO_KEY));
+        assert!(engine.go_limits_due(0, true).is_none());
+    }
+
+    #[test]
+    fn go_quota_runs_independently_and_keeps_its_last_success() {
+        let (claude, claude_calls) = counting(vec![]);
+        let (go, go_calls) = counting(vec![
+            Ok(vec![win("5 hours", 22.0), win("Weekly", 30.0)]),
+            Err(LimitsError::Unauthorized),
+        ]);
+        let mut engine = UsageEngine::with_parts(all_fakes(), claude);
+        engine.go_fetcher = Some(go);
+        let fetch = engine.go_limits_due(0, false).unwrap();
+        assert!(engine.go_limits_due(70_000, true).is_none());
+        engine.record_go_limits(fetch(0));
+
+        assert!(engine.go_limits_due(5_000, true).is_none());
+        let fetch = engine.go_limits_due(61_000, false).unwrap();
+        engine.record_go_limits(fetch(61_000));
+        let reports = engine.refresh(61_000, &Utc, OFF);
+        let go = report(&reports, Tool::OpenCode);
+        assert_eq!(go.limits, vec![win("5 hours", 22.0), win("Weekly", 30.0)]);
+        assert!(
+            go.limits_note
+                .as_deref()
+                .unwrap()
+                .starts_with("OpenCode Go")
+        );
+        assert_eq!(*go_calls.lock().unwrap(), 2);
+        assert_eq!(*claude_calls.lock().unwrap(), 0);
     }
 
     fn env(pairs: &[(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {

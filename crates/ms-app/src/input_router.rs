@@ -350,6 +350,28 @@ fn on_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
         }
         return;
     }
+    let workspace = cx
+        .try_global::<crate::MainWindow>()
+        .and_then(|main| main.1.upgrade());
+    if event.keystroke.key == "escape"
+        && cx.has_active_drag()
+        && workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.read(cx).is_dragging_tab())
+    {
+        cx.stop_active_drag(window);
+        cx.stop_propagation();
+        return;
+    }
+    if let Some(workspace) = workspace.as_ref()
+        && workspace.read(cx).is_switching_tabs()
+    {
+        workspace.update(cx, |this, cx| {
+            this.tab_switch_key(&event.keystroke, window, cx);
+        });
+        cx.stop_propagation();
+        return;
+    }
     let terminal = TerminalRegistry::focused(window, cx);
     let (mode, composing) = terminal.as_ref().map_or((TermMode::empty(), false), |t| {
         let view = t.read(cx);
@@ -405,6 +427,21 @@ fn on_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
                     cx.stop_propagation();
                     return;
                 }
+            }
+            let key = &event.keystroke;
+            if !overlay_open
+                && key.key == "tab"
+                && key.modifiers.control
+                && !key.modifiers.alt
+                && !key.modifiers.platform
+                && let Some(workspace) = workspace
+                && matches!(name.as_str(), "workspace::NextTab" | "workspace::PrevTab")
+            {
+                workspace.update(cx, |this, cx| {
+                    this.start_tab_switch(name == "workspace::NextTab", window, cx);
+                });
+                cx.stop_propagation();
+                return;
             }
             match cx.build_action(&name, None) {
                 Ok(action) => window.dispatch_action(action, cx),

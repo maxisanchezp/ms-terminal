@@ -5,16 +5,23 @@ pub enum Tool {
     ClaudeCode,
     Codex,
     OpenCode,
+    Antigravity,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 3] = [Tool::ClaudeCode, Tool::Codex, Tool::OpenCode];
+    pub const ALL: [Tool; 4] = [
+        Tool::ClaudeCode,
+        Tool::Codex,
+        Tool::OpenCode,
+        Tool::Antigravity,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Tool::ClaudeCode => "Claude Code",
             Tool::Codex => "Codex",
             Tool::OpenCode => "OpenCode",
+            Tool::Antigravity => "Antigravity",
         }
     }
 }
@@ -76,7 +83,7 @@ mod tests {
     #[test]
     fn tool_labels_and_order() {
         let labels: Vec<_> = Tool::ALL.iter().map(|t| t.label()).collect();
-        assert_eq!(labels, ["Claude Code", "Codex", "OpenCode"]);
+        assert_eq!(labels, ["Claude Code", "Codex", "OpenCode", "Antigravity"]);
     }
 
     #[test]

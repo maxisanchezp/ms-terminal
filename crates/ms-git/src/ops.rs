@@ -19,6 +19,8 @@ pub enum Op<'a> {
     Push,
     PushSetUpstream,
     Remotes,
+    LocalBranches,
+    SwitchBranch(&'a OsStr),
 }
 
 /// The argv for `op`, one element per argument: paths are never split or
@@ -53,6 +55,17 @@ pub fn op_args(op: &Op) -> Vec<OsString> {
         Op::Push => base(&["push"]),
         Op::PushSetUpstream => base(&["push", "-u", "origin", "HEAD"]),
         Op::Remotes => base(&["--no-optional-locks", "remote"]),
+        Op::LocalBranches => base(&[
+            "for-each-ref",
+            "--sort=refname",
+            "--format=%(refname:strip=2)",
+            "refs/heads/",
+        ]),
+        Op::SwitchBranch(branch) => {
+            let mut args = base(&["switch", "--no-guess", "--no-overwrite-ignore", "--"]);
+            args.push((*branch).to_owned());
+            args
+        }
     }
 }
 
@@ -110,6 +123,21 @@ impl Repo {
             });
         }
         self.exec(&Op::Discard(&entry.path), None, cancel).map(drop)
+    }
+
+    /// List the names of local branches without resolving or changing HEAD.
+    pub fn local_branches(&self) -> Result<Vec<OsString>, GitError> {
+        let output = self.exec(&Op::LocalBranches, None, None)?;
+        Ok(output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| crate::path_from_git(line).into_os_string())
+            .collect())
+    }
+
+    pub fn switch_branch(&self, branch: &OsStr) -> Result<(), GitError> {
+        self.exec(&Op::SwitchBranch(branch), None, None).map(drop)
     }
 
     /// The full message of HEAD (ending in one newline), or `None` on an unborn branch.
