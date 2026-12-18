@@ -19,6 +19,8 @@ pub use mouse::{
     MouseAction, MouseButton, MouseEvent, encode_mouse, mouse_reporting_active, wheel_to_keys,
 };
 pub use palette::{Palette, Rgb8};
+#[cfg(unix)]
+pub use pty::ssh_shell_command;
 pub use pty::{SpawnOptions, TerminalHandle};
 pub use search::{SearchMatch, pattern_is_valid};
 pub use selection::{GridPoint, SelectionKind};

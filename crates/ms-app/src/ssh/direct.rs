@@ -142,11 +142,16 @@ pub(crate) fn run_shim() -> Option<i32> {
         .and_then(|host| handshake(host).ok())
     {
         Some((mut bridge, socket)) => {
-            let status = command
-                .args(master_args(&socket))
-                .args(&args)
-                .spawn()
-                .and_then(wait_for_ssh);
+            let integrate = supports_shell_integration(&command, &args);
+            command.args(master_args(&socket));
+            if integrate {
+                command.arg("-t");
+            }
+            command.args(&args);
+            if integrate {
+                command.arg(ms_term_core::ssh_shell_command());
+            }
+            let status = command.spawn().and_then(wait_for_ssh);
             // The local prompt resumes after the Explorer returns to local mode.
             if bridge.shutdown(Shutdown::Write).is_ok() {
                 let _ = bridge.read(&mut [0]);
@@ -159,6 +164,29 @@ pub(crate) fn run_shim() -> Option<i32> {
         eprintln!("ssh: {error}");
         255
     }))
+}
+
+/// Respect effective SSH configuration, including aliases with custom remote
+/// commands or sessions that do not request an interactive terminal.
+fn supports_shell_integration(command: &Command, args: &[OsString]) -> bool {
+    let Ok(output) = Command::new(command.get_program())
+        .arg("-G")
+        .args(args)
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .all(|line| match line.split_once(' ') {
+                Some(("remotecommand", value)) => value == "none",
+                Some(("requesttty", value)) => matches!(value, "auto" | "yes" | "true" | "force"),
+                Some(("sessiontype", value)) => value == "default",
+                Some(("stdinnull", value)) => value != "yes",
+                _ => true,
+            })
 }
 
 fn foreground_terminal() -> bool {
@@ -287,6 +315,32 @@ fn destination(host: &str) -> Option<&str> {
 mod tests {
     use super::*;
     use std::prelude::v1::test;
+
+    #[test]
+    fn shell_integration_respects_effective_ssh_configuration() {
+        let Some(program) = ssh_program() else {
+            return;
+        };
+        let config = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            config.path(),
+            "Host custom\n  RemoteCommand tmux attach\nHost no-tty\n  RequestTTY no\n",
+        )
+        .unwrap();
+        let command = Command::new(program);
+        for (host, expected) in [("plain", true), ("custom", false), ("no-tty", false)] {
+            let args = [
+                OsString::from("-F"),
+                config.path().as_os_str().to_owned(),
+                OsString::from(host),
+            ];
+            assert_eq!(
+                supports_shell_integration(&command, &args),
+                expected,
+                "{host}"
+            );
+        }
+    }
 
     #[test]
     fn only_interactive_logins_get_a_control_socket() {

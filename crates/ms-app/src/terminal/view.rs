@@ -677,10 +677,10 @@ impl TerminalView {
         self.update_core(|core| core.clear_selection(), cx);
     }
 
-    fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn clear_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_search(window, cx);
         self.clear_preedit(cx);
-        self.update_core(|core| core.reset(), cx);
+        self.update_core(|core| core.clear_terminal(), cx);
     }
 
     fn clear_scrollback(&mut self, cx: &mut Context<Self>) {
@@ -1239,9 +1239,9 @@ impl Render for TerminalView {
             .on_action(cx.listener(|this, _: &term_actions::SelectAll, _, cx| {
                 this.update_core(|core| core.select_all(), cx)
             }))
-            .on_action(
-                cx.listener(|this, _: &term_actions::Reset, window, cx| this.reset(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &term_actions::Reset, window, cx| {
+                this.clear_terminal(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &term_actions::PageUp, _, cx| {
                 this.update_core(|core| core.scroll_page(true), cx)
             }))
@@ -1336,8 +1336,8 @@ impl Render for TerminalView {
                             term_actions::Clear,
                         ))
                         .item(menu_action(
-                            "Reset Terminal",
-                            Glyph::RotateCcw,
+                            "Clear Terminal",
+                            Glyph::Eraser,
                             term_actions::Reset,
                         ))
                         .separator()

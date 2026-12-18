@@ -5,7 +5,7 @@ use crate::actions::{usage, workspace as act};
 use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, h_flex, v_flex};
 use gpui_kit::*;
 
@@ -92,7 +92,9 @@ impl Sidebar {
             self.remote = remote;
             if let Some(remote) = &self.remote {
                 let show = self.explorer.read(cx).show_hidden();
-                remote.update(cx, |remote, cx| remote.set_show_hidden(show, cx));
+                remote.update(cx, |remote, cx| {
+                    remote.set_sidebar(self.workspace.clone(), show, cx)
+                });
             }
             self.set_shown(shown, window, cx);
             if had_focus && shown.is_some() {
@@ -172,8 +174,6 @@ impl Render for Sidebar {
             .size_full()
             .bg(theme.background)
             .context_menu(move |menu, _, _| {
-                let left = workspace.clone();
-                let right = workspace.clone();
                 let mut menu = menu.min_w(px(190.));
                 if let Some(explorer) = explorer.clone() {
                     menu = menu
@@ -188,24 +188,7 @@ impl Render for Sidebar {
                         )
                         .separator();
                 }
-                menu.item(
-                    PopupMenuItem::new("Move sidebar to left")
-                        .icon(Glyph::PanelLeft)
-                        .on_click(move |_, _, cx| {
-                            let _ = left.update(cx, |ws, cx| {
-                                ws.set_sidebar_position(ms_config::SidebarPosition::Left, cx)
-                            });
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new("Move sidebar to right")
-                        .icon(Glyph::PanelRight)
-                        .on_click(move |_, _, cx| {
-                            let _ = right.update(cx, |ws, cx| {
-                                ws.set_sidebar_position(ms_config::SidebarPosition::Right, cx)
-                            });
-                        }),
-                )
+                sidebar_position_items(menu, &workspace)
             })
             .child(div().flex_1().min_h_0().overflow_hidden().child(body))
             .child(
@@ -264,4 +247,33 @@ impl Render for Sidebar {
                     ),
             )
     }
+}
+
+pub(crate) fn sidebar_position_items(
+    menu: PopupMenu,
+    workspace: &WeakEntity<Workspace>,
+) -> PopupMenu {
+    [
+        (
+            "Move sidebar to left",
+            Glyph::PanelLeft,
+            ms_config::SidebarPosition::Left,
+        ),
+        (
+            "Move sidebar to right",
+            Glyph::PanelRight,
+            ms_config::SidebarPosition::Right,
+        ),
+    ]
+    .into_iter()
+    .fold(menu, |menu, (label, icon, position)| {
+        let workspace = workspace.clone();
+        menu.item(
+            PopupMenuItem::new(label)
+                .icon(icon)
+                .on_click(move |_, _, cx| {
+                    let _ = workspace.update(cx, |ws, cx| ws.set_sidebar_position(position, cx));
+                }),
+        )
+    })
 }

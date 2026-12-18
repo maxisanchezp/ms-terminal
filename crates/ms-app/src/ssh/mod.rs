@@ -69,6 +69,7 @@ impl SshConnection {
             .into_iter()
             .map(str::to_owned),
         );
+        args.push(ms_term_core::ssh_shell_command());
         (self.program.clone(), args)
     }
 

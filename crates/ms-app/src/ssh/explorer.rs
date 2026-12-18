@@ -11,6 +11,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{SshConnection, sftp::Listing};
+use crate::sidebar::sidebar_position_items;
+use crate::workspace::Workspace;
 
 enum State {
     Waiting,
@@ -26,6 +28,7 @@ pub(crate) struct RemoteExplorer {
     shell_directory: Option<PathBuf>,
     requested_directory: Option<PathBuf>,
     show_hidden: bool,
+    workspace: Option<WeakEntity<Workspace>>,
     state: State,
     request: Option<Task<()>>,
 }
@@ -38,6 +41,7 @@ impl RemoteExplorer {
             shell_directory: None,
             requested_directory: None,
             show_hidden: false,
+            workspace: None,
             state: State::Waiting,
             request: None,
         }
@@ -73,6 +77,16 @@ impl RemoteExplorer {
     pub(crate) fn set_show_hidden(&mut self, show: bool, cx: &mut Context<Self>) {
         self.show_hidden = show;
         cx.notify();
+    }
+
+    pub(crate) fn set_sidebar(
+        &mut self,
+        workspace: WeakEntity<Workspace>,
+        show_hidden: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace = Some(workspace);
+        self.set_show_hidden(show_hidden, cx);
     }
 
     fn load(&mut self, directory: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
@@ -177,19 +191,27 @@ impl RemoteExplorer {
         }
 
         let view = view.clone();
-        menu.item(
-            PopupMenuItem::new("Refresh")
-                .icon(Glyph::RotateCw)
-                .disabled(!self.can_refresh())
-                .on_click(move |_, window, cx| {
-                    let _ = view.update(cx, |this, cx| this.refresh(window, cx));
-                }),
-        )
-        .item(
-            PopupMenuItem::new(self.hidden_files_label())
-                .icon(Glyph::Eye)
-                .action(Box::new(crate::actions::explorer::ToggleHiddenFiles)),
-        )
+        let menu = menu
+            .item(
+                PopupMenuItem::new("Refresh")
+                    .icon(Glyph::RotateCw)
+                    .disabled(!self.can_refresh())
+                    .on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |this, cx| this.refresh(window, cx));
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(self.hidden_files_label())
+                    .icon(Glyph::Eye)
+                    .action(Box::new(crate::actions::explorer::ToggleHiddenFiles)),
+            );
+        if entry.is_none()
+            && let Some(workspace) = &self.workspace
+        {
+            sidebar_position_items(menu.separator(), workspace)
+        } else {
+            menu
+        }
     }
 }
 

@@ -189,4 +189,21 @@ mod tests {
         terminal.clear_scrollback();
         assert_eq!(terminal.last_command_output(), None);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_session_boundaries_reset_command_capture() {
+        let mut terminal = TerminalCore::new(80, 24, 100);
+        terminal.feed(b"\x1b]133;C\x07ssh login\r\n");
+        terminal.track_remote_directory(true);
+        terminal.feed(b"remote welcome\r\n\x1b]133;D\x07");
+        assert_eq!(terminal.last_command_output(), None);
+        terminal.feed(b"\x1b]133;C\x07remote result\r\n\x1b]133;D\x07");
+        assert_eq!(terminal.last_command_output(), Some("remote result"));
+        terminal.track_remote_directory(false);
+        terminal.feed(b"\x1b]133;D\x07");
+        assert_eq!(terminal.last_command_output(), None);
+        terminal.feed(b"\x1b]133;C\x07local result\r\n\x1b]133;D\x07");
+        assert_eq!(terminal.last_command_output(), Some("local result"));
+    }
 }

@@ -41,6 +41,68 @@ fn output_reaches_core() {
 }
 
 #[test]
+fn remote_shell_command_captures_output() {
+    use std::collections::HashMap;
+    use std::process::Command;
+
+    for shell in ["bash", "zsh", "fish"] {
+        if Command::new(shell).arg("--version").output().is_err() {
+            continue;
+        }
+        if shell == "bash"
+            && !Command::new(shell)
+                .args(["-c", "(( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) ))"])
+                .status()
+                .is_ok_and(|status| status.success())
+        {
+            continue;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let home_path = home.path().to_str().unwrap().to_owned();
+        let mut options = sh("");
+        options.shell = Some((
+            shell.into(),
+            vec!["-c".into(), ms_term_core::ssh_shell_command()],
+        ));
+        options.cols = 80;
+        let terminal = TerminalHandle::spawn_with_env(
+            options,
+            || {},
+            HashMap::from([
+                ("HOME".into(), home_path.clone()),
+                ("ZDOTDIR".into(), home_path.clone()),
+                ("TMPDIR".into(), home_path),
+                ("SHELL".into(), shell.into()),
+            ]),
+        )
+        .unwrap();
+        assert!(wait_until(|| rows(&terminal)
+            .iter()
+            .any(|row| !row.is_empty())));
+        terminal.write(b"printf 'remote-result\\n'\r".to_vec());
+        assert!(
+            wait_until(
+                || terminal.with_core(|core| core.last_command_output() == Some("remote-result"))
+            ),
+            "{shell}: {:?}",
+            rows(&terminal)
+        );
+        terminal.write(b"exit\r".to_vec());
+        assert!(wait_until(|| terminal
+            .poll_events()
+            .iter()
+            .any(|event| matches!(event, TermEvent::ChildExit(Some(0))))));
+        assert!(!home.path().read_dir().unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("mst-shell.")
+        }));
+    }
+}
+
+#[test]
 fn input_is_echoed_by_cat() {
     let h = TerminalHandle::spawn(sh("cat"), || {}).unwrap();
     h.write(b"ping\r".to_vec());

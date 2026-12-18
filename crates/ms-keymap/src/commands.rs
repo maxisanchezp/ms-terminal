@@ -61,7 +61,7 @@ impl CommandRegistry {
             ("terminal::Paste", "Paste"),
             ("terminal::Cut", "Cut Terminal Selection"),
             ("terminal::SelectAll", "Select All Terminal Output"),
-            ("terminal::Reset", "Reset Terminal"),
+            ("terminal::Reset", "Clear Terminal"),
             ("terminal::PageUp", "Scroll Terminal Up One Page"),
             ("terminal::PageDown", "Scroll Terminal Down One Page"),
             ("terminal::ScrollTop", "Scroll to Top of Terminal"),
@@ -283,6 +283,7 @@ mod tests {
             reg.get("terminal::Clear").unwrap().title,
             "Clear Scrollback"
         );
+        assert_eq!(reg.get("terminal::Reset").unwrap().title, "Clear Terminal");
         let km = Keymap::defaults();
         assert!(
             km.keystrokes_for("theme::Select", &["Workspace"])

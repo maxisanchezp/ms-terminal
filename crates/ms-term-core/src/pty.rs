@@ -29,6 +29,8 @@ use alacritty_terminal::tty::{Options, Shell};
 
 #[cfg(unix)]
 mod shell_integration;
+#[cfg(unix)]
+pub use shell_integration::ssh_shell_command;
 #[cfg(windows)]
 mod windows;
 

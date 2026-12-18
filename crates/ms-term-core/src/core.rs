@@ -101,6 +101,9 @@ pub struct TerminalCore {
 impl TerminalCore {
     #[cfg(unix)]
     pub fn track_remote_directory(&mut self, remote: bool) {
+        if self.remote_directory != remote {
+            self.command_output.clear();
+        }
         self.osc7 = if remote {
             Osc7Scanner::remote()
         } else {
@@ -332,6 +335,17 @@ impl TerminalCore {
         self.reconcile_search(before);
     }
 
+    /// Clear the screen and scrollback without resetting terminal modes.
+    pub fn clear_terminal(&mut self) {
+        self.flush_sync();
+        self.term.clear_screen(ClearMode::All);
+        self.clear_scrollback();
+        self.term.goto(0, 0);
+        self.clear_selection();
+        self.clear_search();
+        self.scroll_to_bottom();
+    }
+
     pub fn scroll_display(&mut self, delta_lines: i32) {
         self.term.scroll_display(Scroll::Delta(delta_lines));
     }
@@ -473,6 +487,27 @@ mod tests {
         let after = t.snapshot(&dark());
         assert_eq!(after.display_offset, 0, "no history left to scroll into");
         assert_eq!(after.row_text(0), before, "visible screen is untouched");
+    }
+
+    #[test]
+    fn clear_terminal_wipes_screen_and_history_without_resetting_modes() {
+        let mut t = core();
+        for i in 0..30 {
+            t.feed(format!("line{i}\r\n").as_bytes());
+        }
+        t.feed(b"\x1b[?2004h\x1b]133;C\x07command output\x1b]133;D\x07");
+        t.select_all();
+        t.scroll_to_top();
+        t.clear_terminal();
+        t.scroll_to_top();
+        let snapshot = t.snapshot(&dark());
+        assert_eq!(snapshot.display_offset, 0);
+        assert!((0..snapshot.rows as usize).all(|row| snapshot.row_text(row).is_empty()));
+        assert_eq!(snapshot.cursor.row, 0);
+        assert_eq!(snapshot.cursor.col, 0);
+        assert!(t.mode().contains(TermMode::BRACKETED_PASTE));
+        assert!(t.selection_text().is_none());
+        assert!(t.last_command_output().is_none());
     }
 
     #[test]

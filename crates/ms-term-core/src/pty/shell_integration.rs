@@ -93,6 +93,59 @@ function __ms_command_end --on-event fish_postexec
 end
 "#;
 
+/// OpenSSH executes this command with the remote user's login shell. Use sh
+/// for the bootstrap, then start the user's interactive shell with the same
+/// startup hooks as local terminals.
+pub fn ssh_shell_command() -> String {
+    let script = format!(
+        r#"
+shell=${{SHELL:-/bin/sh}}
+case "${{shell##*/}}" in
+    fish) exec "$shell" -l -i --init-command {fish} ;;
+    bash|zsh) ;;
+    *) exec "$shell" -l ;;
+esac
+dir=$(mktemp -d "${{TMPDIR:-/tmp}}/mst-shell.XXXXXXXX") || exec "$shell" -l
+trap 'rm -rf -- "$dir"' EXIT
+trap 'exit 129' HUP
+trap 'exit 143' TERM
+case "${{shell##*/}}" in
+    bash)
+        cat > "$dir/bashrc" <<'MS_BASH_RC'
+{bash}
+MS_BASH_RC
+        MS_TERMINAL_BASH_LOGIN=1 "$shell" --rcfile "$dir/bashrc" -i
+        ;;
+    zsh)
+        cat > "$dir/.zshenv" <<'MS_ZSH_ENV'
+{zsh_env}
+MS_ZSH_ENV
+        cat > "$dir/.zprofile" <<'MS_ZSH_PROFILE'
+{zsh_profile}
+MS_ZSH_PROFILE
+        cat > "$dir/.zshrc" <<'MS_ZSH_RC'
+{zsh_rc}
+MS_ZSH_RC
+        if [ "${{ZDOTDIR+x}}" ]; then
+            export MS_TERMINAL_ORIGINAL_ZDOTDIR="$ZDOTDIR"
+        fi
+        ZDOTDIR="$dir" "$shell" -l -i
+        ;;
+esac
+"#,
+        fish = shell_quote(FISH_INIT),
+        bash = BASH_RC,
+        zsh_env = ZSH_ENV,
+        zsh_profile = ZSH_PROFILE,
+        zsh_rc = ZSH_RC,
+    );
+    format!("sh -c {}", shell_quote(&script))
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
 pub(super) fn configure(options: &mut Options) -> io::Result<Option<TempDir>> {
     // Explicit shell programs may run scripts rather than an interactive prompt.
     if options.shell.is_some() {
