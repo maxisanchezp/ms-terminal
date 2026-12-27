@@ -38,7 +38,12 @@ struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        drop(self.lock.take());
+        // Unlock before closing: a program another thread is starting holds a
+        // copy of the handle until it execs, and closing ours alone would leave
+        // the session looking alive until then.
+        if let Some(lock) = self.lock.take() {
+            let _ = lock.unlock();
+        }
         // The lock file is the marker `visit_leftovers` needs to see a session
         // directory, so it may only go away together with the directory.
         #[cfg(windows)]
