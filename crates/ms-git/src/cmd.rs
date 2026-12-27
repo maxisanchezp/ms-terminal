@@ -637,7 +637,11 @@ mod tests {
         let path = dir.path().join("slow.bat");
         // `ping` is a grandchild that holds the stdout pipe for ~30 s: `run`
         // returns quickly only if it dies with the batch file.
-        fs::write(&path, "@%SystemRoot%\\System32\\ping.exe -n 30 127.0.0.1\r\n").unwrap();
+        fs::write(
+            &path,
+            "@%SystemRoot%\\System32\\ping.exe -n 30 127.0.0.1\r\n",
+        )
+        .unwrap();
         let g = Git::system().with_program(&path);
         let cancel = AtomicBool::new(true);
         let started = Instant::now();
