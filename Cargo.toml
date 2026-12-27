@@ -1,4 +1,8 @@
 [workspace]
 members = ["crates/*"]
-exclude = ["spikes"]
+exclude = ["spikes", "vendor"]
 resolver = "3"
+
+# The published crate does not build with MSVC; see vendor/tree-sitter-scss.
+[patch.crates-io]
+tree-sitter-scss = { path = "vendor/tree-sitter-scss" }
