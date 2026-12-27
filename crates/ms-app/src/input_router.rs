@@ -372,6 +372,11 @@ fn on_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
         cx.stop_propagation();
         return;
     }
+    // AltGr reaches Windows apps as Ctrl+Alt. When it types a character (`@` on
+    // Latin American layouts), leave the key to the text input.
+    if cfg!(windows) && event.input_preference == InputPreference::CharacterInput {
+        return;
+    }
     let terminal = TerminalRegistry::focused(window, cx);
     let (mode, composing) = terminal.as_ref().map_or((TermMode::empty(), false), |t| {
         let view = t.read(cx);
@@ -457,7 +462,15 @@ fn on_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
         Route::Write(bytes) => {
             // No PTY (failed spawn): nothing to write to, leave the key alone.
             if let Some(terminal) = terminal.filter(|t| t.read(cx).handle().is_some()) {
-                terminal.update(cx, |view, cx| view.write_key_input(bytes, cx));
+                terminal.update(cx, |view, cx| {
+                    // Ctrl+V (0x16) is how Windows users paste. With a picture
+                    // or files on the clipboard there is no text for the
+                    // program to take, so paste their paths instead.
+                    if cfg!(windows) && bytes == [0x16] && view.paste_attachment(window, cx) {
+                        return;
+                    }
+                    view.write_key_input(bytes, cx)
+                });
                 cx.stop_propagation();
             }
         }

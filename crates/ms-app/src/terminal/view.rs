@@ -23,6 +23,7 @@ use ms_term_core::{
 };
 
 use super::element::TerminalElement;
+use super::paste::{self, Paste};
 use super::pointer::{
     autoscroll_lines, cell_at, is_openable_url, selection_kind, take_wheel_lines,
 };
@@ -629,13 +630,63 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn paste(&mut self, cx: &mut Context<Self>) {
+    fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.handle().is_none() {
             return;
         }
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.paste_text(&text, cx);
+        match cx.read_from_clipboard().and_then(paste::classify) {
+            Some(Paste::Text(text)) => self.paste_text(&text, cx),
+            Some(Paste::Files(paths)) => self.paste_paths(&paths, cx),
+            Some(Paste::Picture(picture)) => self.paste_picture(picture, window, cx),
+            None => {}
         }
+    }
+
+    /// Paste the clipboard if it holds files or a picture rather than text.
+    /// False leaves the key to the program, which may read the clipboard itself.
+    pub(crate) fn paste_attachment(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match cx.read_from_clipboard().and_then(paste::classify) {
+            Some(Paste::Files(paths)) => self.paste_paths(&paths, cx),
+            Some(Paste::Picture(picture)) => self.paste_picture(picture, window, cx),
+            _ => return false,
+        }
+        true
+    }
+
+    fn paste_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if let Some(words) = paste::shell_words(paths, cfg!(windows)) {
+            self.paste_text(&words, cx);
+        }
+    }
+
+    /// Save the picture off the UI thread, then paste where it went.
+    fn paste_picture(&mut self, picture: Image, window: &mut Window, cx: &mut Context<Self>) {
+        // A local path means nothing to a program on another machine.
+        #[cfg(unix)]
+        if self.remote.is_some() {
+            let note = "Pictures cannot be pasted into an SSH session";
+            window.push_notification(Notification::error(note), cx);
+            return;
+        }
+        let Some(dir) = ms_config::state_dir().map(|dir| dir.join("pasted-images")) else {
+            let note = "Could not paste the picture: there is no folder to save it in";
+            window.push_notification(Notification::error(note), cx);
+            return;
+        };
+        let save = cx
+            .background_executor()
+            .spawn(async move { paste::save_picture(&picture, &dir) });
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = save.await;
+            let _ = this.update_in(cx, |this, window, cx| match saved {
+                Ok(path) => this.paste_paths(&[path], cx),
+                Err(error) => {
+                    let note = format!("Could not paste the picture: {error}");
+                    window.push_notification(Notification::error(note), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -1254,7 +1305,15 @@ impl Render for TerminalView {
             .on_action(cx.listener(|this, _: &term_actions::ScrollBottom, _, cx| {
                 this.update_core(|core| core.scroll_to_bottom(), cx)
             }))
-            .on_action(cx.listener(|this, _: &term_actions::Paste, _, cx| this.paste(cx)))
+            .on_action(
+                cx.listener(|this, _: &term_actions::Paste, window, cx| this.paste(window, cx)),
+            )
+            .on_drop(cx.listener(|this, files: &ExternalPaths, window, cx| {
+                // Dropping does not focus the window the files were dragged to.
+                window.activate_window();
+                window.focus(&this.focus, cx);
+                this.paste_paths(files.paths(), cx);
+            }))
             .on_action(
                 cx.listener(|this, _: &term_actions::Clear, _, cx| this.clear_scrollback(cx)),
             )
