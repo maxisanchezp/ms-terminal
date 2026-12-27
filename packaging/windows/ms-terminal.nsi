@@ -22,6 +22,8 @@ VIAddVersionKey "FileDescription" "MS Terminal x64 Setup"
 VIAddVersionKey "LegalCopyright" "MS Terminal contributors"
 
 !define MUI_ABORTWARNING
+!define MUI_ICON "..\..\assets\branding\ms-terminal.ico"
+!define MUI_UNICON "..\..\assets\branding\ms-terminal.ico"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH

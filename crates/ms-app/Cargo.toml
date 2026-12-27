@@ -14,10 +14,14 @@ path = "src/main.rs"
 name = "mst"
 path = "src/bin/mst.rs"
 
+# Gives the Windows executables their icon and version details (build.rs).
+[build-dependencies]
+embed-resource = "3"
+
 [dependencies]
 chrono = "0.4"
 gpui-kit = { version = "0.11", features = ["tree-sitter-languages", "tree-sitter-markdown-inline"] }
-image = { version = "0.25", default-features = false, features = ["gif", "webp"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "png", "webp"] }
 smallvec = "1"
 resvg = { version = "0.46", default-features = false }
 ms-config = { path = "../ms-config" }

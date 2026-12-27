@@ -86,6 +86,8 @@ With MS Terminal running, use `mst path/to/file` to open a file in the editor. I
 
 ## Working with files
 
+Drop files on a terminal to type their paths. Pasting copied files does the same, and pasting a copied picture saves it and types its path, which Claude Code and Codex attach as an image. The paste shortcut is `Ctrl+Shift+V`; on Windows, `Ctrl+V` also works for files and pictures. Saved pictures are deleted after a day, the next time you paste one.
+
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+P` | Find a file under the directory shown at the bottom of the picker. Opening it selects it in the explorer. |

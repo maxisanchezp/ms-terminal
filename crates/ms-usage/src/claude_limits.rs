@@ -171,7 +171,16 @@ pub fn fetch_claude_limits(
 
 /// Runs an HTTPS usage request with the bearer credential in stdin only.
 pub(crate) fn request_usage(config: &str) -> Result<String, LimitsError> {
-    let mut child = Command::new("curl")
+    let mut command = Command::new("curl");
+    // The app has no console, so Windows would flash one for each request.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command
         .args(curl_args())
         .env_remove("OPENCODE_API_KEY")
         .stdin(Stdio::piped())

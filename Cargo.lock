@@ -4254,6 +4254,7 @@ dependencies = [
  "arboard",
  "chrono",
  "codebook-tree-sitter-latex",
+ "embed-resource",
  "gpui-kit",
  "image",
  "konomanoasa-tree-sitter-gitignore",
