@@ -364,6 +364,19 @@ impl TerminalCore {
         *self.term.mode()
     }
 
+    /// The bytes of a key press as the console on the other end reads them.
+    ///
+    /// ConPTY takes a bare LF, which Shift+Enter and Ctrl+J send, for
+    /// Ctrl+Enter. Codex does not start a new line on that and PowerShell
+    /// starts it above, so once ConPTY offers its input format the key goes
+    /// as Ctrl+J, pressed and released.
+    pub fn key_bytes(&self, bytes: Vec<u8>) -> Vec<u8> {
+        if bytes == b"\n" && self.signals.win32_input() {
+            return b"\x1b[74;36;10;1;8;1_\x1b[74;36;10;0;8;1_".to_vec();
+        }
+        bytes
+    }
+
     /// Drop all scrollback history, keeping the visible screen (`CSI 3 J`).
     pub fn clear_scrollback(&mut self) {
         self.command_output.clear();
@@ -511,6 +524,18 @@ mod tests {
     }
     fn dark() -> Palette {
         Palette::default_dark()
+    }
+
+    #[test]
+    fn a_line_feed_key_goes_to_conpty_as_ctrl_j() {
+        let mut t = core();
+        let key = |t: &TerminalCore, bytes: &[u8]| t.key_bytes(bytes.to_vec());
+        assert_eq!(key(&t, b"\n"), b"\n");
+        t.feed(b"\x1b[?9001h");
+        assert!(key(&t, b"\n").starts_with(b"\x1b[74;36;10;1;8;1_"));
+        assert_eq!(key(&t, b"\r"), b"\r");
+        t.feed(b"\x1b[?9001l");
+        assert_eq!(key(&t, b"\n"), b"\n");
     }
 
     #[test]
