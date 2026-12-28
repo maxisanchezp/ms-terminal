@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use alacritty_terminal::vte::{Parser, Perform};
+use alacritty_terminal::vte::{Params, Parser, Perform};
 
 use crate::core::TermEvent;
 use crate::ssh::{MARKER_OSC, parse_marker};
@@ -46,6 +46,8 @@ struct Collector {
     reported: Option<ProgramStatus>,
     running: bool,
     ssh_token: Option<String>,
+    /// ConPTY asked for keys in its own input format (mode 9001).
+    win32_input: bool,
 }
 
 pub(crate) struct Signals {
@@ -65,6 +67,10 @@ impl Signals {
     #[cfg(any(windows, test))]
     pub(crate) fn set_ssh_token(&mut self, token: String) {
         self.collector.ssh_token = Some(token);
+    }
+
+    pub(crate) fn win32_input(&self) -> bool {
+        self.collector.win32_input
     }
 
     /// Forget the command in progress: what follows belongs to another shell.
@@ -196,6 +202,16 @@ impl Perform for Collector {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _: bool, action: char) {
+        if intermediates == b"?" && params.iter().any(|param| param == [9001]) {
+            match action {
+                'h' => self.win32_input = true,
+                'l' => self.win32_input = false,
+                _ => {}
+            }
         }
     }
 

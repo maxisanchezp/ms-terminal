@@ -711,6 +711,16 @@ impl TerminalView {
         }
     }
 
+    /// A key press, in the form the program's console understands.
+    pub(crate) fn write_key_press(&mut self, mut bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if cfg!(windows)
+            && let Some(handle) = self.running()
+        {
+            bytes = handle.with_core(|core| core.key_bytes(bytes));
+        }
+        self.write_key_input(bytes, cx);
+    }
+
     pub(crate) fn write_key_input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         if let Some(handle) = self.running() {
             let did_scroll = handle.with_core(|core| {

@@ -469,7 +469,7 @@ fn on_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
                     if cfg!(windows) && bytes == [0x16] && view.paste_attachment(window, cx) {
                         return;
                     }
-                    view.write_key_input(bytes, cx)
+                    view.write_key_press(bytes, cx)
                 });
                 cx.stop_propagation();
             }
