@@ -240,16 +240,18 @@ mod tests {
         if Command::new(program).arg("-V").output().is_err() {
             return;
         }
-        let config = tempfile::NamedTempFile::new().unwrap();
+        // Not a NamedTempFile: ssh on Windows cannot open a file we hold open.
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
         std::fs::write(
-            config.path(),
+            &config,
             "Host custom\n  RemoteCommand tmux attach\nHost no-tty\n  RequestTTY no\n",
         )
         .unwrap();
         for (host, expected) in [("plain", true), ("custom", false), ("no-tty", false)] {
             let args = [
                 OsString::from("-F"),
-                config.path().as_os_str().to_owned(),
+                config.clone().into_os_string(),
                 OsString::from(host),
             ];
             assert_eq!(

@@ -156,6 +156,7 @@ impl TerminalCore {
     }
 
     /// Accept SSH session markers that carry `token`.
+    #[cfg(any(windows, test))]
     pub(crate) fn set_ssh_token(&mut self, token: String) {
         self.signals.set_ssh_token(token);
     }
