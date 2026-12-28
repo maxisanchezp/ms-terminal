@@ -26,10 +26,44 @@ VIAddVersionKey "LegalCopyright" "MS Terminal contributors"
 !define MUI_UNICON "..\..\assets\branding\ms-terminal.ico"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_TEXT "Open MS Terminal"
+!define MUI_FINISHPAGE_RUN_FUNCTION OpenApp
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
+
+; Through Explorer, so that the app does not run with the installer's elevation.
+Function OpenApp
+  Exec '"$WINDIR\explorer.exe" "$INSTDIR\ms-terminal.exe"'
+FunctionEnd
+
+; Wait for a program that is about to be replaced to exit: an update starts
+; this setup while the app is still closing.
+!macro WaitForExit FILE ID
+  StrCpy $1 0
+  ${Do}
+    ${IfNot} ${FileExists} "$INSTDIR\${FILE}"
+      ${ExitDo}
+    ${EndIf}
+    ClearErrors
+    ; Opening a running program for writing fails.
+    FileOpen $0 "$INSTDIR\${FILE}" a
+    ${IfNot} ${Errors}
+      FileClose $0
+      ${ExitDo}
+    ${EndIf}
+    IntOp $1 $1 + 1
+    ${If} $1 > 60
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Close MS Terminal to continue." /SD IDCANCEL IDRETRY retry_${ID}
+      Abort "MS Terminal is still running."
+      retry_${ID}:
+      StrCpy $1 0
+    ${EndIf}
+    Sleep 250
+  ${Loop}
+!macroend
 
 Function .onInit
   ${IfNot} ${RunningX64}
@@ -66,6 +100,8 @@ Section "MS Terminal"
       Abort "Microsoft Visual C++ Redistributable setup failed (exit code $0)."
   ${EndSwitch}
 
+  !insertmacro WaitForExit ms-terminal.exe app
+  !insertmacro WaitForExit mst.exe mst
   SetOutPath "$INSTDIR"
   File /oname=ms-terminal.exe "${APP_EXE}"
   File /oname=mst.exe "${MST_EXE}"

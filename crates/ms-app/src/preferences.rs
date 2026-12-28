@@ -1,5 +1,6 @@
 //! Standalone preferences window. Each control updates its own key in settings.json.
 
+use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -15,6 +16,7 @@ use serde_json::Value;
 
 use crate::actions::workspace;
 use crate::app_state::{AppState, write_preference};
+use crate::update::{self, Updater};
 
 mod shortcuts;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -25,12 +27,14 @@ enum Page {
     Editor,
     Terminal,
     Shortcuts,
+    Updates,
 }
-const PAGES: [(Page, &str); 4] = [
+const PAGES: [(Page, &str); 5] = [
     (Page::Appearance, "Appearance"),
     (Page::Editor, "Editor"),
     (Page::Terminal, "Terminal"),
     (Page::Shortcuts, "Shortcuts"),
+    (Page::Updates, "Updates"),
 ];
 
 struct Preferences {
@@ -40,6 +44,94 @@ struct Preferences {
     shortcuts: Entity<shortcuts::Shortcuts>,
     search: Entity<InputState>,
     _search_sub: Subscription,
+    _updates: Subscription,
+}
+
+impl Preferences {
+    /// Turn to the page a "Details" button or command asked for.
+    fn show_wanted_page(&mut self, cx: &mut Context<Self>) {
+        if cx.try_global::<Updater>().is_some_and(|u| u.page_wanted) {
+            cx.global_mut::<Updater>().page_wanted = false;
+            self.page = Page::Updates;
+        }
+        cx.notify();
+    }
+
+    fn update_panel(&self, cx: &Context<Self>) -> Div {
+        let Some(updater) = cx.try_global::<Updater>() else {
+            return div();
+        };
+        let kind = updater.kind;
+        let busy = matches!(
+            updater.state,
+            update::State::Checking | update::State::Downloading(_)
+        );
+        let (status, release) = match &updater.state {
+            update::State::Unchecked => ("Not checked since MS Terminal started".into(), None),
+            update::State::Checking => ("Checking…".into(), None),
+            update::State::UpToDate => ("You have the latest version".into(), None),
+            update::State::Available(release) => (
+                format!("Version {} is available", release.label),
+                Some(release.clone()),
+            ),
+            update::State::Downloading(release) => {
+                (format!("Downloading version {}…", release.label), None)
+            }
+            update::State::Failed(error) => (error.clone(), None),
+        };
+        let muted = cx.theme().muted_foreground;
+        let mut buttons = h_flex().gap_2().child(
+            Button::new("update-check")
+                .small()
+                .label("Check Now")
+                .disabled(busy)
+                .on_click(|_, _, cx| update::check(false, cx)),
+        );
+        if let Some(release) = &release {
+            if kind.installs() {
+                buttons = buttons.child(
+                    Button::new("update-install")
+                        .small()
+                        .primary()
+                        .label("Update Now")
+                        .on_click(|_, _, cx| update::install(cx)),
+                );
+            } else {
+                let url = kind
+                    .asset_name()
+                    .and_then(|name| release.asset(name))
+                    .map_or_else(|| release.page.clone(), |asset| asset.url.clone());
+                buttons = buttons.child(
+                    Button::new("update-download")
+                        .small()
+                        .primary()
+                        .label("Download")
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                );
+            }
+            let page = release.page.clone();
+            buttons = buttons.child(
+                Button::new("update-notes")
+                    .small()
+                    .ghost()
+                    .label("Release Notes")
+                    .on_click(move |_, _, cx| cx.open_url(&page)),
+            );
+        }
+        v_flex()
+            .gap_2()
+            .py_1()
+            .child(
+                div()
+                    .text_sm()
+                    .child(format!("MS Terminal {}", update::CURRENT)),
+            )
+            .child(div().text_sm().text_color(muted).child(status))
+            .when(release.is_some(), |panel| {
+                panel.child(div().text_xs().text_color(muted).child(kind.instructions()))
+            })
+            .child(buttons)
+    }
 }
 
 pub(crate) use shortcuts::capture_key;
@@ -69,6 +161,7 @@ pub fn open(existing: &mut Option<AnyWindowHandle>, owner: &Window, cx: &mut App
     let (handle, _) = gpui_kit::open_window(options, cx, |window, cx| {
         window.set_window_title("Settings — MS Terminal");
         cx.new(|cx: &mut Context<Preferences>| {
+            let updates = cx.observe_global::<Updater>(Preferences::show_wanted_page);
             let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
             search.update(cx, |input, cx| input.focus(window, cx));
             let search_sub = cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
@@ -79,13 +172,16 @@ pub fn open(existing: &mut Option<AnyWindowHandle>, owner: &Window, cx: &mut App
                     cx.notify();
                 }
             });
-            Preferences {
+            let mut preferences = Preferences {
                 page: Page::Appearance,
                 claude_hooks: cfg!(windows) && crate::claude_hooks::installed(),
                 shortcuts: cx.new(shortcuts::Shortcuts::new),
                 search,
                 _search_sub: search_sub,
-            }
+                _updates: updates,
+            };
+            preferences.show_wanted_page(cx);
+            preferences
         })
     })?;
     *existing = Some(handle);
@@ -444,6 +540,18 @@ impl Preferences {
                 );
             }
             Page::Shortcuts => {}
+            Page::Updates => {
+                if matches("Check for updates", "updates version") {
+                    rows.push(self.update_panel(cx).into_any_element());
+                }
+                setting!(
+                    toggle,
+                    "Check for updates automatically",
+                    None,
+                    "check_for_updates",
+                    s.check_for_updates,
+                );
+            }
         }
         rows
     }

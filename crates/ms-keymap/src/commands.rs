@@ -75,6 +75,7 @@ impl CommandRegistry {
             ("workspace::OpenSettings", "Open Settings File"),
             ("workspace::NewTerminal", "New Terminal"),
             ("workspace::ConnectSsh", "Connect via SSH..."),
+            ("workspace::CheckForUpdates", "Check for Updates"),
             ("workspace::CloseTab", "Close Tab"),
             ("workspace::ReopenClosedFile", "Reopen Closed File"),
             ("workspace::SplitRight", "Split Right"),

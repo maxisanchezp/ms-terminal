@@ -43,6 +43,7 @@ use crate::project_search::{ProjectSearchEvent, ProjectSearchView};
 use crate::recovery::{RecoveryGuard, run_backup_cycle};
 use crate::sidebar::Sidebar;
 use crate::terminal::{TerminalView, TerminalViewEvent};
+use crate::update::Updater;
 use crate::usage::{UsageView, UsageViewEvent};
 use crate::workspace_model::{
     ClosedFiles, Dir, PaneRect, QuitDecision, SidebarKind, TabKind, editor_picker_root, neighbour,
@@ -784,6 +785,51 @@ impl Workspace {
         let target = self.tabs_target(focused.as_ref(), cx);
         let item = self.open_terminal(cwd, window, cx);
         self.place(&item, target, window, cx);
+    }
+
+    /// Open Settings on its Updates page.
+    pub(crate) fn show_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cx.has_global::<Updater>() {
+            cx.global_mut::<Updater>().page_wanted = true;
+        }
+        self.show_preferences(window, cx);
+    }
+
+    fn show_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(e) = crate::preferences::open(&mut self.preferences, window, cx) {
+            window.push_notification(
+                Notification::error(format!("Could not open Settings: {e}")),
+                cx,
+            );
+        }
+    }
+
+    /// Open a terminal tab with `command` typed but not run.
+    pub(crate) fn type_in_new_terminal(
+        &mut self,
+        command: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focused = self.focused(window, cx);
+        let cwd = self.new_terminal_cwd(focused.as_ref(), cx);
+        let target = self.tabs_target(focused.as_ref(), cx);
+        let item = self.open_terminal(cwd, window, cx);
+        self.place(&item, target, window, cx);
+        if let Some(terminal) = item.terminal().cloned() {
+            // Give the shell time to show its prompt first.
+            cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(900))
+                    .await;
+                terminal.update(cx, |terminal, _| {
+                    if let Some(handle) = terminal.handle() {
+                        handle.write(command.into_bytes());
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     fn connect_ssh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1825,13 +1871,14 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &act::FocusSidebar, w, cx| this.switch_sidebar_focus(w, cx)),
             )
-            .on_action(cx.listener(|this, _: &act::ShowPreferences, w, cx| {
-                if let Err(e) = crate::preferences::open(&mut this.preferences, w, cx) {
-                    w.push_notification(
-                        Notification::error(format!("Could not open Settings: {e}")),
-                        cx,
-                    );
+            .on_action(
+                cx.listener(|this, _: &act::ShowPreferences, w, cx| this.show_preferences(w, cx)),
+            )
+            .on_action(cx.listener(|this, _: &act::CheckForUpdates, w, cx| {
+                if cx.has_global::<Updater>() {
+                    crate::update::check(false, cx);
                 }
+                this.show_updates(w, cx)
             }))
             .on_action(cx.listener(|this, _: &act::EditTheme, w, cx| this.edit_theme(false, w, cx)))
             .on_action(
