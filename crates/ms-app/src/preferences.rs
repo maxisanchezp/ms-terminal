@@ -160,6 +160,8 @@ pub fn open(existing: &mut Option<AnyWindowHandle>, owner: &Window, cx: &mut App
     };
     let (handle, _) = gpui_kit::open_window(options, cx, |window, cx| {
         window.set_window_title("Settings — MS Terminal");
+        #[cfg(windows)]
+        crate::branding::set_taskbar_icon(window);
         cx.new(|cx: &mut Context<Preferences>| {
             let updates = cx.observe_global::<Updater>(Preferences::show_wanted_page);
             let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
