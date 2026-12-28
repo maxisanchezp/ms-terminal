@@ -113,7 +113,7 @@ impl TerminalView {
         if !window.is_window_active() {
             window.request_attention();
         }
-        let title = title.unwrap_or_else(|| self.title().to_string());
+        let title = title.unwrap_or_else(|| notify::tidy_title(&self.title()).to_owned());
         notify::show(cx.entity_id().as_u64(), &title, &alert.body, cx);
     }
 
