@@ -25,7 +25,7 @@ define_actions! {
         NewWindow, NewTerminal, CloseTab, ReopenClosedFile, SplitRight, SplitDown, NextTab, PrevTab,
         FocusPaneLeft, FocusPaneRight, FocusPaneUp, FocusPaneDown,
         FontLarger, FontSmaller, FontReset, Quit,
-        OpenFolder, ConnectSsh,
+        OpenFolder, ConnectSsh, CheckForUpdates,
     ],
     explorer: [NewFile, NewFolder, Rename, Trash, Expand, Collapse, ToggleHiddenFiles, Copy, Cut, Paste, PasteMove, SelectAll],
     git: [Commit, Fetch, Pull, Push, Refresh],

@@ -90,6 +90,8 @@ pub struct Settings {
     pub usage: UsageSettings,
     pub editor: EditorSettings,
     pub notifications: NotificationSettings,
+    /// Look for a newer release once a day.
+    pub check_for_updates: bool,
 }
 
 impl Default for Settings {
@@ -108,6 +110,7 @@ impl Default for Settings {
             usage: UsageSettings::default(),
             editor: EditorSettings::default(),
             notifications: NotificationSettings::default(),
+            check_for_updates: true,
         }
     }
 }

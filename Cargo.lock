@@ -4270,6 +4270,7 @@ dependencies = [
  "notify 9.0.0",
  "resvg 0.46.0",
  "serde_json",
+ "sha2 0.10.9",
  "signal-hook",
  "similar",
  "smallvec",

@@ -25,6 +25,7 @@ mod sidebar;
 mod ssh;
 mod terminal;
 mod theme_apply;
+mod update;
 mod usage;
 mod workspace;
 mod workspace_model;
@@ -164,6 +165,7 @@ fn main() {
                 })
                 .detach();
             }
+            update::init(window, workspace.clone(), cx);
             let notified = workspace.clone();
             cx.on_system_notification_response(move |response, cx| {
                 let Some(tab) = notify::tab_of(&response.tag) else {

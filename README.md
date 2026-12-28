@@ -49,7 +49,13 @@ Download the [Linux tarball for x64](https://github.com/maxisanchezp/ms-terminal
 
 ## Update MS Terminal
 
-Updates are manual. Close MS Terminal and use the same installation method as before.
+MS Terminal looks for a newer release on GitHub once a day and tells you when there is one. Open **Settings → Updates**, or pick **Check for Updates** in the command palette, to look now or to turn the automatic check off. The request goes to GitHub's public API and carries no information about you beyond what any download does.
+
+- **Windows installer.** **Update Now** downloads the installer, checks its SHA-256 and starts it. MS Terminal asks about unsaved files and closes.
+- **Debian, Ubuntu and Arch.** **Update Now** writes the command in a new tab; press Enter and type your password, then reopen MS Terminal.
+- **Portable ZIP, Linux tarball and macOS.** The page links to the download. Close MS Terminal and replace your copy with it.
+
+To update by hand, use the same installation method as before:
 
 - **Debian and Ubuntu.** Download the new `.deb` from [GitHub Releases](https://github.com/maxisanchezp/ms-terminal/releases) and run `sudo apt install ./ms-terminal-linux-amd64.deb`.
 - **Arch.** In the existing repository checkout, run `git pull --ff-only`, then run `makepkg -si` from `packaging/aur/ms-terminal-bin`.
