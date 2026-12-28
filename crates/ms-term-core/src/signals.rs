@@ -62,6 +62,7 @@ impl Signals {
     }
 
     /// SSH markers carry `token`; without one they are ignored.
+    #[cfg(any(windows, test))]
     pub(crate) fn set_ssh_token(&mut self, token: String) {
         self.collector.ssh_token = Some(token);
     }
