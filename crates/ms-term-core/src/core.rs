@@ -163,14 +163,26 @@ impl TerminalCore {
     /// Feed PTY output. Partial escape/UTF-8 sequences persist across calls.
     pub fn feed(&mut self, bytes: &[u8]) {
         self.command_output.feed(bytes);
-        let mut found: Vec<TermEvent> = if self.remote_directory {
-            let cwds = self.osc7.scan_remote(bytes);
-            cwds.into_iter().map(TermEvent::RemoteCwd).collect()
-        } else {
-            let cwds = self.osc7.scan(bytes);
-            cwds.into_iter().map(TermEvent::Cwd).collect()
-        };
-        found.extend(self.signals.feed(bytes));
+        let mut found = Vec::new();
+        // An SSH marker changes how the directories after it are read, so look
+        // at the output in pieces that end where an OSC can (BEL or ESC \).
+        for piece in bytes.split_inclusive(|&b| b == 0x07 || b == b'\\') {
+            if self.remote_directory {
+                let cwds = self.osc7.scan_remote(piece);
+                found.extend(cwds.into_iter().map(TermEvent::RemoteCwd));
+            } else {
+                let cwds = self.osc7.scan(piece);
+                found.extend(cwds.into_iter().map(TermEvent::Cwd));
+            }
+            for event in self.signals.feed(piece) {
+                match event {
+                    TermEvent::SshStarted(_) => self.track_remote_directory(true),
+                    TermEvent::SshEnded => self.track_remote_directory(false),
+                    _ => {}
+                }
+                found.push(event);
+            }
+        }
         if !found.is_empty()
             && let Ok(mut q) = self.events.lock()
         {
@@ -801,6 +813,31 @@ mod tests {
         assert_eq!(replies.len(), 2, "{replies:?}");
         assert!(replies[0].starts_with("\x1b]7501;?"), "{replies:?}");
         assert!(replies[1].starts_with("\x1b[?"), "{replies:?}");
+    }
+
+    /// A marker and the directories around it can arrive in one read.
+    #[test]
+    fn ssh_markers_switch_how_directories_are_read() {
+        let mut t = core();
+        t.set_ssh_token("t".into());
+        let begin = crate::ssh::begin_marker("t", &["host".into()]);
+        let end = crate::ssh::end_marker("t");
+        let inside = "\x1b]7;file://box/srv/a\x07";
+        let outside = "\x1b]7;file://box/srv/b\x1b\\";
+        t.feed(format!("{begin}{inside}{end}{outside}").as_bytes());
+        let events: Vec<_> = t
+            .take_events()
+            .into_iter()
+            .filter(|event| !matches!(event, TermEvent::Cwd(_)))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                TermEvent::SshStarted(vec!["host".into()]),
+                TermEvent::RemoteCwd(b"/srv/a".to_vec()),
+                TermEvent::SshEnded,
+            ]
+        );
     }
 
     #[test]

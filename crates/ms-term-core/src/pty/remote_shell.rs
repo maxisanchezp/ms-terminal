@@ -1,5 +1,46 @@
 //! The startup hooks of interactive shells, local and remote.
 
+// A remote shell also reports its directory, which the SSH Explorer follows;
+// many servers do not set that up themselves. Paths are percent-encoded byte
+// by byte.
+const BASH_REMOTE_CWD: &str = r#"
+__ms_report_cwd() {
+    local LC_ALL=C dir=$PWD out= c i n
+    for ((i = 0; i < ${#dir}; i++)); do
+        c=${dir:i:1}
+        if [[ $c != [a-zA-Z0-9/._~-] ]]; then
+            printf -v n '%d' "'$c"
+            printf -v c '%%%02X' $((n & 255))
+        fi
+        out+=$c
+    done
+    printf '\033]7;file://%s%s\007' "$HOSTNAME" "$out"
+}
+if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a '* ]]; then
+    PROMPT_COMMAND+=(__ms_report_cwd)
+else
+    PROMPT_COMMAND+=$'\n'__ms_report_cwd
+fi
+"#;
+
+const ZSH_REMOTE_CWD: &str = r#"
+__ms_report_cwd() {
+    emulate -L zsh
+    setopt extendedglob no_multibyte
+    local LC_ALL=C MATCH
+    local dir=${PWD//(#m)[^a-zA-Z0-9\/._~-]/%${(l:2::0:)$(([##16]#MATCH))}}
+    print -rn -- $'\e]7;file://'$HOST$dir$'\a'
+}
+autoload -Uz add-zsh-hook
+add-zsh-hook precmd __ms_report_cwd
+"#;
+
+const FISH_REMOTE_CWD: &str = r#"
+function __ms_report_cwd --on-event fish_prompt
+    printf '\e]7;file://%s%s\a' $hostname (string escape --style=url -- $PWD)
+end
+"#;
+
 pub(super) const BASH_RC: &str = r#"
 if [[ -n ${MS_TERMINAL_BASH_LOGIN-} ]]; then
     unset MS_TERMINAL_BASH_LOGIN
@@ -126,11 +167,11 @@ MS_ZSH_RC
         ;;
 esac
 "#,
-        fish = shell_quote(FISH_INIT),
-        bash = BASH_RC,
+        fish = shell_quote(&format!("{FISH_INIT}{FISH_REMOTE_CWD}")),
+        bash = format_args!("{BASH_RC}{BASH_REMOTE_CWD}"),
         zsh_env = ZSH_ENV,
         zsh_profile = ZSH_PROFILE,
-        zsh_rc = ZSH_RC,
+        zsh_rc = format_args!("{ZSH_RC}{ZSH_REMOTE_CWD}"),
     );
     format!("sh -c {}", shell_quote(&script))
 }

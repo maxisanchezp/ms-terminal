@@ -264,11 +264,11 @@ impl Pipe {
         }
     }
 
-    /// Answer with one byte, then keep the pipe open until the client has
+    /// Answer with one message, then keep the pipe open until the client has
     /// read it. The wait is on a thread: a client that never reads must not
     /// stall the caller.
-    fn reply(self, byte: u8) {
-        if self.write_message(&[byte], REQUEST_TIMEOUT).is_err() {
+    fn reply(self, answer: &[u8]) {
+        if self.write_message(answer, REQUEST_TIMEOUT).is_err() {
             return;
         }
         let _ = thread::Builder::new()
@@ -337,18 +337,27 @@ impl Listener {
     /// served any more.
     fn accept(&mut self) -> io::Result<Pipe> {
         loop {
-            let connected = overlapped(self.next.raw(), Duration::MAX, |state| {
-                // SAFETY: `state` outlives the call; `overlapped` waits for it.
-                unsafe { ConnectNamedPipe(self.next.raw(), state) }
-            });
-            if connected.is_ok() {
-                break;
+            if let Some(pipe) = self.accept_within(Duration::MAX)? {
+                return Ok(pipe);
             }
-            // SAFETY: the instance is valid; reset it for the next client.
-            unsafe { DisconnectNamedPipe(self.next.raw()) };
+        }
+    }
+
+    /// The client that connects within `timeout`, if one does.
+    fn accept_within(&mut self, timeout: Duration) -> io::Result<Option<Pipe>> {
+        let connected = overlapped(self.next.raw(), timeout, |state| {
+            // SAFETY: `state` outlives the call; `overlapped` waits for it.
+            unsafe { ConnectNamedPipe(self.next.raw(), state) }
+        });
+        if let Err(error) = connected {
+            if error.kind() != io::ErrorKind::TimedOut {
+                // SAFETY: the instance is valid; reset it for the next client.
+                unsafe { DisconnectNamedPipe(self.next.raw()) };
+            }
+            return Ok(None);
         }
         let fresh = create_instance(&self.name, &self.security, false)?;
-        Ok(std::mem::replace(&mut self.next, fresh))
+        Ok(Some(std::mem::replace(&mut self.next, fresh)))
     }
 }
 
@@ -359,7 +368,7 @@ pub struct OpenRequest {
 
 impl OpenRequest {
     pub fn finish(self, opened: bool) {
-        self.pipe.reply(if opened { b'1' } else { b'0' });
+        self.pipe.reply(if opened { b"1" } else { b"0" });
     }
 }
 
@@ -378,12 +387,12 @@ pub fn start_server() -> Result<Receiver<OpenRequest>, String> {
 fn accept_files(mut listener: Listener, sender: SyncSender<OpenRequest>) {
     while let Ok(pipe) = listener.accept() {
         let Ok(path) = read_path(&pipe) else {
-            pipe.reply(b'0');
+            pipe.reply(b"0");
             continue;
         };
         match sender.try_send(OpenRequest { path, pipe }) {
             Ok(()) => {}
-            Err(TrySendError::Full(request)) => request.pipe.reply(b'2'),
+            Err(TrySendError::Full(request)) => request.pipe.reply(b"2"),
             Err(TrySendError::Disconnected(_)) => return,
         }
     }
@@ -471,8 +480,104 @@ pub fn send(path: &Path) -> Result<u8, ForwardError> {
     send_to(&pipe_name().map_err(ForwardError::Failed)?, path)
 }
 
+/// The longest question or answer of an askpass exchange.
+const MAX_PROMPT_BYTES: usize = 4096;
+/// How long a person may take to type an answer.
+#[allow(dead_code)] // used by the `mst` binary
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The app's end of the pipe through which `ssh` asks for a password: its
+/// askpass helper is `mst`, which forwards the question here.
+pub struct PromptServer {
+    listener: Listener,
+    name: String,
+}
+
+/// A question waiting for its answer.
+pub struct PromptReply(Pipe);
+
+impl PromptServer {
+    pub fn new() -> io::Result<Self> {
+        use std::hash::BuildHasher as _;
+        let part = || std::collections::hash_map::RandomState::new().hash_one(std::process::id());
+        let name = format!(
+            r"\\.\pipe\ms-terminal-askpass-{:016x}{:016x}",
+            part(),
+            part()
+        );
+        let listener = Listener::bind(&name)?;
+        Ok(Self { listener, name })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The next question, if one arrives within `wait`.
+    pub fn next(&mut self, wait: Duration) -> io::Result<Option<(String, PromptReply)>> {
+        let Some(pipe) = self.listener.accept_within(wait)? else {
+            return Ok(None);
+        };
+        let question = pipe.read_message(MAX_PROMPT_BYTES, REQUEST_TIMEOUT)?;
+        let question = String::from_utf8_lossy(&question).into_owned();
+        Ok(Some((question, PromptReply(pipe))))
+    }
+}
+
+impl PromptReply {
+    /// `None` tells `ssh` the question was dismissed.
+    pub fn answer(self, answer: Option<&str>) {
+        let mut message = Vec::new();
+        match answer {
+            Some(answer) if answer.len() < MAX_PROMPT_BYTES => {
+                message.push(b'1');
+                message.extend_from_slice(answer.as_bytes());
+            }
+            _ => message.push(b'0'),
+        }
+        self.0.reply(&message);
+    }
+}
+
+/// The helper's end: put `question` to the app and wait for the answer.
+#[allow(dead_code)] // used by the `mst` binary
+pub fn ask(name: &str, question: &str) -> Result<Option<String>, ForwardError> {
+    let failed = |error: io::Error| ForwardError::Failed(error.to_string());
+    let pipe = connect(name)?;
+    let mut end = question.len().min(MAX_PROMPT_BYTES);
+    while !question.is_char_boundary(end) {
+        end -= 1;
+    }
+    pipe.write_message(&question.as_bytes()[..end], REQUEST_TIMEOUT)
+        .map_err(failed)?;
+    let message = pipe
+        .read_message(MAX_PROMPT_BYTES, ANSWER_TIMEOUT)
+        .map_err(failed)?;
+    Ok(match message.split_first() {
+        Some((b'1', answer)) => String::from_utf8(answer.to_vec()).ok(),
+        _ => None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_question_is_answered_or_dismissed() {
+        let mut server = PromptServer::new().unwrap();
+        for expected in [Some("contraseña con espacios"), Some(""), None] {
+            let name = server.name().to_owned();
+            let client = thread::spawn(move || ask(&name, "ana@box's password: "));
+            let (question, reply) = loop {
+                if let Some(next) = server.next(Duration::from_millis(50)).unwrap() {
+                    break next;
+                }
+            };
+            assert_eq!(question, "ana@box's password: ");
+            reply.answer(expected);
+            assert_eq!(client.join().unwrap().unwrap().as_deref(), expected);
+        }
+    }
+
     use super::*;
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;

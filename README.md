@@ -88,6 +88,12 @@ With MS Terminal running, use `mst path/to/file` to open a file in the editor. I
 
 Drop files on a terminal to type their paths. Pasting copied files does the same, and pasting a copied picture saves it and types its path, which Claude Code and Codex attach as an image. The paste shortcut is `Ctrl+Shift+V`; on Windows, `Ctrl+V` also works for files and pictures. Saved pictures are deleted after a day, the next time you paste one.
 
+## SSH
+
+Run `ssh` in a tab, or pick **Connect via SSH** in the command palette, and the Explorer shows the server's files. It follows the folder of the remote shell (bash, zsh and fish).
+
+On Linux and macOS the Explorer shares the terminal's connection. Windows OpenSSH cannot share one, so there the Explorer opens its own: with a key or `ssh-agent` this needs nothing; otherwise press **Sign In** in the Explorer and type the password or passphrase. On Windows, typing `ssh` is picked up in PowerShell tabs.
+
 ## Notifications
 
 When something finishes in a terminal tab you are not looking at, MS Terminal marks the tab and sends a system notification; clicking it brings you to the tab. It notifies when:

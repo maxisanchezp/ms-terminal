@@ -21,12 +21,8 @@ pub struct NamePrompt {
 }
 
 pub enum NameTarget {
-    Entry {
-        parent: PathBuf,
-        select_stem: bool,
-    },
+    Entry { parent: PathBuf, select_stem: bool },
     TerminalTab,
-    #[cfg(unix)]
     SshDestination,
 }
 
@@ -35,7 +31,6 @@ impl NameTarget {
         match self {
             Self::Entry { parent, .. } => check(parent, text, initial).err().map(error_text),
             Self::TerminalTab => None,
-            #[cfg(unix)]
             Self::SshDestination => crate::ssh::validate_destination(text).err(),
         }
     }
@@ -165,7 +160,6 @@ impl NameDialog {
     ) -> Self {
         let input = cx.new(|cx| {
             let placeholder = match target {
-                #[cfg(unix)]
                 NameTarget::SshDestination => "user@host or SSH config alias",
                 _ => "Name",
             };

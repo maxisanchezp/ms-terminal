@@ -11,19 +11,33 @@
 #[cfg(windows)]
 #[path = "../cli.rs"]
 mod cli;
+#[cfg(windows)]
+#[path = "../ssh/helper.rs"]
+mod ssh;
 
 #[cfg(windows)]
 fn main() {
-    if let Err(message) = open() {
+    let mut args = std::env::args_os().skip(1);
+    // Set only for the `ssh` whose questions the app answers.
+    if let Some(pipe) = std::env::var_os("MS_TERMINAL_ASKPASS") {
+        std::process::exit(ssh::askpass(&pipe, args.next()));
+    }
+    let args: Vec<_> = args.collect();
+    if let [flag, token, rest @ ..] = args.as_slice()
+        && flag == "--ssh"
+    {
+        std::process::exit(ssh::session(token.to_str().unwrap_or_default(), rest));
+    }
+    if let Err(message) = open(args) {
         eprintln!("mst: {message}");
         std::process::exit(2);
     }
 }
 
 #[cfg(windows)]
-fn open() -> Result<(), String> {
+fn open(args: Vec<std::ffi::OsString>) -> Result<(), String> {
     use cli::ForwardError;
-    let mut args = std::env::args_os().skip(1);
+    let mut args = args.into_iter();
     let (Some(file), None) = (args.next(), args.next()) else {
         return Err("Usage: mst <file>".into());
     };

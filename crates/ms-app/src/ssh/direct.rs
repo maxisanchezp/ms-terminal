@@ -1,7 +1,6 @@
 //! Link interactive OpenSSH commands in a local tab to that tab's Explorer.
 
 use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal as _, Read as _, Write as _};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -15,7 +14,8 @@ use gpui_kit::*;
 use smol::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use smol::net::unix::UnixListener;
 
-use super::{SshConnection, master_args, ssh_program};
+use super::SshConnection;
+use super::unix::{master_args, ssh_program};
 use crate::terminal::TerminalView;
 
 const BRIDGE_DIR: &str = "MS_TERMINAL_SSH_BRIDGE_DIR";
@@ -137,12 +137,13 @@ pub(crate) fn run_shim() -> Option<i32> {
     let args: Vec<_> = args.collect();
     let mut command = Command::new(program);
     command.env_remove(BRIDGE_DIR);
-    let status = match interactive_destination(&args)
+    let status = match ms_term_core::ssh_interactive_destination(&args)
         .filter(|_| foreground_terminal())
         .and_then(|host| handshake(host).ok())
     {
         Some((mut bridge, socket)) => {
-            let integrate = supports_shell_integration(&command, &args);
+            let integrate =
+                ms_term_core::ssh_supports_shell_integration(command.get_program().as_ref(), &args);
             command.args(master_args(&socket));
             if integrate {
                 command.arg("-t");
@@ -164,29 +165,6 @@ pub(crate) fn run_shim() -> Option<i32> {
         eprintln!("ssh: {error}");
         255
     }))
-}
-
-/// Respect effective SSH configuration, including aliases with custom remote
-/// commands or sessions that do not request an interactive terminal.
-fn supports_shell_integration(command: &Command, args: &[OsString]) -> bool {
-    let Ok(output) = Command::new(command.get_program())
-        .arg("-G")
-        .args(args)
-        .stderr(std::process::Stdio::null())
-        .output()
-    else {
-        return false;
-    };
-    output.status.success()
-        && String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .all(|line| match line.split_once(' ') {
-                Some(("remotecommand", value)) => value == "none",
-                Some(("requesttty", value)) => matches!(value, "auto" | "yes" | "true" | "force"),
-                Some(("sessiontype", value)) => value == "default",
-                Some(("stdinnull", value)) => value != "yes",
-                _ => true,
-            })
 }
 
 fn foreground_terminal() -> bool {
@@ -232,140 +210,6 @@ fn wait_for_ssh(child: std::process::Child) -> io::Result<i32> {
             return Ok(libc::WEXITSTATUS(status));
         } else if libc::WIFSIGNALED(status) {
             return Ok(128 + libc::WTERMSIG(status));
-        }
-    }
-}
-
-/// Install a mux only for a foreground login. Commands, forwarding-only modes
-/// and invocations with explicit mux configuration retain their original args.
-fn interactive_destination(args: &[OsString]) -> Option<&str> {
-    let mut args = args.iter();
-    let mut host = None;
-    while let Some(arg) = args.next() {
-        let arg = arg.to_str()?;
-        if arg == "--" {
-            let host = match host {
-                Some(host) => host,
-                None => args.next()?.to_str()?,
-            };
-            return args.next().is_none().then_some(host).and_then(destination);
-        }
-        let Some(flags) = arg.strip_prefix('-') else {
-            if host.replace(arg).is_some() {
-                return None;
-            }
-            continue;
-        };
-        if flags.is_empty() {
-            return None;
-        }
-        for (index, flag) in flags.char_indices() {
-            match flag {
-                '4' | '6' | 'A' | 'a' | 'C' | 'g' | 'K' | 'k' | 'q' | 't' | 'v' | 'X' | 'x'
-                | 'Y' | 'y' => {}
-                'B' | 'b' | 'c' | 'D' | 'E' | 'e' | 'F' | 'I' | 'i' | 'J' | 'L' | 'l' | 'm'
-                | 'o' | 'P' | 'p' | 'R' | 'w' => {
-                    let value = &flags[index + 1..];
-                    let value = if value.is_empty() {
-                        args.next()?.as_os_str()
-                    } else {
-                        OsStr::new(value)
-                    };
-                    if flag == 'o' && conflicts_with_tracking(value.to_str()?) {
-                        return None;
-                    }
-                    break;
-                }
-                _ => return None,
-            }
-        }
-    }
-    host.and_then(destination)
-}
-
-fn conflicts_with_tracking(option: &str) -> bool {
-    let key = option
-        .trim_start()
-        .split(|c: char| c == '=' || c.is_ascii_whitespace())
-        .next()
-        .unwrap_or("");
-    [
-        "ControlMaster",
-        "ControlPath",
-        "ControlPersist",
-        "ForkAfterAuthentication",
-        "RemoteCommand",
-        "RequestTTY",
-        "SessionType",
-        "StdinNull",
-    ]
-    .iter()
-    .any(|option| key.eq_ignore_ascii_case(option))
-}
-
-fn destination(host: &str) -> Option<&str> {
-    (!host.starts_with('-')
-        && !host.is_empty()
-        && host.len() <= MAX_DESTINATION
-        && !host.chars().any(char::is_control))
-    .then_some(host)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::prelude::v1::test;
-
-    #[test]
-    fn shell_integration_respects_effective_ssh_configuration() {
-        let Some(program) = ssh_program() else {
-            return;
-        };
-        let config = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(
-            config.path(),
-            "Host custom\n  RemoteCommand tmux attach\nHost no-tty\n  RequestTTY no\n",
-        )
-        .unwrap();
-        let command = Command::new(program);
-        for (host, expected) in [("plain", true), ("custom", false), ("no-tty", false)] {
-            let args = [
-                OsString::from("-F"),
-                config.path().as_os_str().to_owned(),
-                OsString::from(host),
-            ];
-            assert_eq!(
-                supports_shell_integration(&command, &args),
-                expected,
-                "{host}"
-            );
-        }
-    }
-
-    #[test]
-    fn only_interactive_logins_get_a_control_socket() {
-        let destination = |args: &[&str]| {
-            let args: Vec<_> = args.iter().map(OsString::from).collect();
-            interactive_destination(&args).map(str::to_owned)
-        };
-        assert_eq!(
-            destination(&["-vt", "-p2222", "-i", "key", "-J", "bastion", "user@dev"]).as_deref(),
-            Some("user@dev")
-        );
-        assert_eq!(
-            destination(&["--", "ssh://user@dev:2222"]).as_deref(),
-            Some("ssh://user@dev:2222")
-        );
-        assert_eq!(destination(&["dev", "-p", "2222"]).as_deref(), Some("dev"));
-        for args in [
-            &["dev", "ls"][..],
-            &["-N", "dev"],
-            &["-S", "/tmp/existing", "dev"],
-            &["-oControlPath=/tmp/existing", "dev"],
-            &["-o", "SessionType none", "dev"],
-            &["-p"],
-        ] {
-            assert_eq!(destination(args), None, "{args:?}");
         }
     }
 }

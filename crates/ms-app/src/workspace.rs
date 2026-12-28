@@ -678,15 +678,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(unix)]
-        {
-            let remote = term.read(cx).remote_explorer().cloned();
-            self.sidebar.update(cx, |sidebar, cx| {
-                sidebar.set_remote(remote.clone(), self.sidebar_shown, window, cx);
-            });
-            if remote.is_some() {
-                return;
-            }
+        let remote = term.read(cx).remote_explorer().cloned();
+        self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_remote(remote.clone(), self.sidebar_shown, window, cx);
+        });
+        if remote.is_some() {
+            return;
         }
         let Some(dir) = term.read(cx).last_cwd().cloned() else {
             return;
@@ -790,32 +787,22 @@ impl Workspace {
     }
 
     fn connect_ssh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(not(unix))]
-        window.push_notification(
-            Notification::info("SSH Explorer is available on Linux and macOS"),
+        use crate::name_prompt::{self, NamePrompt, NameTarget};
+        let workspace = cx.weak_entity();
+        name_prompt::open(
+            NamePrompt {
+                title: "Connect via SSH".into(),
+                initial: String::new(),
+                target: NameTarget::SshDestination,
+            },
+            window,
             cx,
+            move |destination, window, cx| {
+                let _ = workspace.update(cx, |this, cx| this.open_ssh(&destination, window, cx));
+            },
         );
-        #[cfg(unix)]
-        {
-            use crate::name_prompt::{self, NamePrompt, NameTarget};
-            let workspace = cx.weak_entity();
-            name_prompt::open(
-                NamePrompt {
-                    title: "Connect via SSH".into(),
-                    initial: String::new(),
-                    target: NameTarget::SshDestination,
-                },
-                window,
-                cx,
-                move |destination, window, cx| {
-                    let _ =
-                        workspace.update(cx, |this, cx| this.open_ssh(&destination, window, cx));
-                },
-            );
-        }
     }
 
-    #[cfg(unix)]
     fn open_ssh(&mut self, destination: &str, window: &mut Window, cx: &mut Context<Self>) {
         let connection = match crate::ssh::SshConnection::new(destination) {
             Ok(connection) => connection,
@@ -1364,7 +1351,6 @@ impl Workspace {
             let target = fallback.unwrap_or_else(|| self.tabs[0].item.clone());
             self.focus_item(&target, window, cx);
         }
-        #[cfg(unix)]
         if let Some(term) = closing.terminal()
             && self.sidebar_terminal == Some(term.entity_id())
             && term.read(cx).remote_explorer().is_some()

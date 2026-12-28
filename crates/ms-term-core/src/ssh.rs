@@ -235,6 +235,32 @@ mod tests {
     }
 
     #[test]
+    fn shell_integration_respects_effective_ssh_configuration() {
+        let program = Path::new("ssh");
+        if Command::new(program).arg("-V").output().is_err() {
+            return;
+        }
+        let config = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            config.path(),
+            "Host custom\n  RemoteCommand tmux attach\nHost no-tty\n  RequestTTY no\n",
+        )
+        .unwrap();
+        for (host, expected) in [("plain", true), ("custom", false), ("no-tty", false)] {
+            let args = [
+                OsString::from("-F"),
+                config.path().as_os_str().to_owned(),
+                OsString::from(host),
+            ];
+            assert_eq!(
+                supports_shell_integration(program, &args),
+                expected,
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
     fn a_second_connection_keeps_how_to_reach_the_server() {
         let args = strings(&[
             "-4At",

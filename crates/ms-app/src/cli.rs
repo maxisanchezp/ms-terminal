@@ -17,6 +17,9 @@ mod transport;
 
 #[allow(unused_imports)] // the `mst` binary only forwards
 pub use transport::start_server;
+#[cfg(windows)]
+#[allow(unused_imports)] // each side of the pipe is used by one binary
+pub use transport::{PromptReply, PromptServer, ask};
 
 const MAX_PATH_BYTES: usize = 4096;
 const QUEUE_CAPACITY: usize = 16;

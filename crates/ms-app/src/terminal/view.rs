@@ -35,7 +35,8 @@ use crate::app_state::AppState;
 use crate::input_router::TerminalRegistry;
 use crate::metrics::{CellMetrics, cached_mono_family, measure_resolved};
 #[cfg(unix)]
-use crate::ssh::{Bridge, RemoteExplorer, SshConnection};
+use crate::ssh::Bridge;
+use crate::ssh::{RemoteExplorer, RemotePath, SshConnection};
 
 /// Minimum gap between repaints caused by PTY output.
 const COALESCE: Duration = Duration::from_millis(4);
@@ -76,7 +77,6 @@ enum Session {
 
 enum Launch {
     Local(Option<PathBuf>),
-    #[cfg(unix)]
     Ssh(Arc<SshConnection>),
 }
 
@@ -131,7 +131,6 @@ impl TabTitle {
 
 pub struct TerminalView {
     session: Session,
-    #[cfg(unix)]
     remote: Option<Entity<RemoteExplorer>>,
     #[cfg(unix)]
     _ssh_bridge: Option<Task<()>>,
@@ -185,7 +184,6 @@ impl TerminalView {
         Self::launch(Launch::Local(cwd), window, cx)
     }
 
-    #[cfg(unix)]
     pub(crate) fn new_ssh(
         connection: SshConnection,
         window: &mut Window,
@@ -210,7 +208,6 @@ impl TerminalView {
         };
         let cwd = match &launch {
             Launch::Local(cwd) => cwd.clone(),
-            #[cfg(unix)]
             Launch::Ssh(_) => None,
         };
         #[cfg(unix)]
@@ -236,7 +233,6 @@ impl TerminalView {
                     wake,
                 )
             }),
-            #[cfg(unix)]
             Launch::Ssh(connection) => {
                 TerminalHandle::spawn_ssh(opts(None, Some(connection.shell())), wake)
             }
@@ -319,13 +315,11 @@ impl TerminalView {
 
         let title = match &launch {
             Launch::Local(_) => TabTitle::default(),
-            #[cfg(unix)]
             Launch::Ssh(connection) => TabTitle {
                 fallback: Some(format!("SSH · {}", connection.destination()).into()),
                 ..TabTitle::default()
             },
         };
-        #[cfg(unix)]
         let remote = match launch {
             Launch::Ssh(connection) if matches!(session, Session::Running(_)) => {
                 Some(cx.new(|cx| RemoteExplorer::new(connection, cx)))
@@ -338,7 +332,6 @@ impl TerminalView {
             .map(|bridge| bridge.serve(window, cx));
         Self {
             session,
-            #[cfg(unix)]
             remote,
             #[cfg(unix)]
             _ssh_bridge: ssh_bridge,
@@ -409,26 +402,34 @@ impl TerminalView {
         self.title.displayed()
     }
 
-    #[cfg(unix)]
     pub(crate) fn remote_explorer(&self) -> Option<&Entity<RemoteExplorer>> {
         self.remote.as_ref()
     }
 
-    #[cfg(unix)]
     pub(crate) fn begin_direct_ssh(
         &mut self,
         connection: Arc<SshConnection>,
         cx: &mut Context<Self>,
     ) {
+        // On Windows the terminal core switched when it read the marker.
+        #[cfg(unix)]
         if let Some(handle) = self.handle() {
             handle.with_core(|core| core.track_remote_directory(true));
-            self.remote = Some(cx.new(|cx| RemoteExplorer::new(connection, cx)));
-            cx.emit(TerminalViewEvent::DirectoryChanged);
+        }
+        self.remote = Some(cx.new(|cx| RemoteExplorer::new(connection, cx)));
+        cx.emit(TerminalViewEvent::DirectoryChanged);
+    }
+
+    #[cfg(windows)]
+    fn begin_typed_ssh(&mut self, args: &[String], cx: &mut Context<Self>) {
+        match SshConnection::from_command(args, self.last_cwd.clone()) {
+            Ok(connection) => self.begin_direct_ssh(Arc::new(connection), cx),
+            Err(error) => eprintln!("ms-terminal: SSH explorer unavailable ({error})"),
         }
     }
 
-    #[cfg(unix)]
     pub(crate) fn end_direct_ssh(&mut self, cx: &mut Context<Self>) {
+        #[cfg(unix)]
         if let Some(handle) = self.handle() {
             handle.with_core(|core| core.track_remote_directory(false));
         }
@@ -474,7 +475,6 @@ impl TerminalView {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
                 TermEvent::ChildExit(code) => {
-                    #[cfg(unix)]
                     if let Some(remote) = &self.remote {
                         remote.update(cx, |remote, cx| remote.disconnect(cx));
                     }
@@ -485,13 +485,7 @@ impl TerminalView {
                     self.search = None;
                     // OpenSSH uses 255 for connection errors. Keep the output
                     // visible so the user can read the cause.
-                    #[cfg(unix)]
                     let keep_tab = self.remote.is_some() && code == Some(255);
-                    #[cfg(not(unix))]
-                    let keep_tab = {
-                        let _ = code;
-                        false
-                    };
                     if !keep_tab {
                         cx.emit(TerminalViewEvent::Exited);
                     }
@@ -499,12 +493,10 @@ impl TerminalView {
                 TermEvent::Cwd(path) => {
                     self.set_cwd(path, cx);
                 }
-                TermEvent::RemoteCwd(_path) =>
-                {
-                    #[cfg(unix)]
-                    if let Some(remote) = &self.remote {
-                        use std::os::unix::ffi::OsStringExt as _;
-                        let path = std::ffi::OsString::from_vec(_path).into();
+                TermEvent::RemoteCwd(path) => {
+                    if let Some(remote) = &self.remote
+                        && let Some(path) = RemotePath::new(path)
+                    {
                         remote.update(cx, |remote, cx| remote.follow_directory(path, window, cx));
                     }
                 }
@@ -517,17 +509,18 @@ impl TerminalView {
                 TermEvent::Bell => {
                     self.program_alert(None, "Needs your attention".into(), window, cx)
                 }
-                TermEvent::SshStarted(_)
-                | TermEvent::SshEnded
-                | TermEvent::PtyWrite(_)
-                | TermEvent::Wakeup
-                | TermEvent::ClipboardStore(_) => {}
+                // `ssh` typed in a local shell (Windows; Unix uses the bridge).
+                TermEvent::SshStarted(_args) => {
+                    #[cfg(windows)]
+                    self.begin_typed_ssh(&_args, cx);
+                }
+                TermEvent::SshEnded => self.end_direct_ssh(cx),
+                TermEvent::PtyWrite(_) | TermEvent::Wakeup | TermEvent::ClipboardStore(_) => {}
             }
         }
     }
 
     fn observe_shell_cwd(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        #[cfg(unix)]
         if self.remote.is_some() {
             return;
         }
@@ -539,7 +532,6 @@ impl TerminalView {
 
     /// Catch a cd just before Ctrl+P, between the regular directory polls.
     pub fn refresh_shell_cwd(&mut self, cx: &mut Context<Self>) {
-        #[cfg(unix)]
         if self.remote.is_some() {
             return;
         }
@@ -684,7 +676,6 @@ impl TerminalView {
     /// Save the picture off the UI thread, then paste where it went.
     fn paste_picture(&mut self, picture: Image, window: &mut Window, cx: &mut Context<Self>) {
         // A local path means nothing to a program on another machine.
-        #[cfg(unix)]
         if self.remote.is_some() {
             let note = "Pictures cannot be pasted into an SSH session";
             window.push_notification(Notification::error(note), cx);
