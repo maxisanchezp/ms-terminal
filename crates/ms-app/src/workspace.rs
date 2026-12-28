@@ -456,6 +456,22 @@ impl Workspace {
         window.focus(&item.focus_handle(cx), cx);
     }
 
+    /// Show and focus the terminal tab a notification came from.
+    pub(crate) fn focus_terminal(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let item = self
+            .tabs
+            .iter()
+            .map(|tab| &tab.item)
+            .find(|item| {
+                item.terminal()
+                    .is_some_and(|t| t.entity_id().as_u64() == id)
+            })
+            .cloned();
+        if let Some(item) = item {
+            self.focus_item(&item, window, cx);
+        }
+    }
+
     pub(crate) fn is_dragging_tab(&self) -> bool {
         self.tab_drag.is_active()
     }

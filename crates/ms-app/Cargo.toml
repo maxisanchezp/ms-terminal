@@ -83,6 +83,8 @@ signal-hook = "0.4"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
+# Already used by the UI library; names the notification icon.
+windows-registry = "0.6"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",

@@ -17,6 +17,7 @@ use crate::osc7::Osc7Scanner;
 use crate::palette::{Palette, Rgb8};
 use crate::search::SearchState;
 use crate::selection::{GridPoint, SelectionKind};
+use crate::signals::{ProgramStatus, Signals};
 use crate::snapshot::{CellView, CursorView, ScreenSnapshot};
 
 /// Events surfaced to the UI. `Cwd` comes from the OSC 7 scanner, `ChildExit` by Task 10.
@@ -28,7 +29,21 @@ pub enum TermEvent {
     ClipboardStore(String),
     PtyWrite(String),
     Cwd(PathBuf),
-    RemoteCwd(PathBuf),
+    /// A directory on the other machine of an SSH session, in its own bytes.
+    RemoteCwd(Vec<u8>),
+    /// The shell started a command, and later got its prompt back (OSC 133).
+    CommandStarted,
+    CommandFinished,
+    /// A program asked to notify the user (OSC 9 or 777).
+    Notification {
+        title: Option<String>,
+        body: String,
+    },
+    /// What the program says it is doing changed (OSC 7501).
+    Status(Option<ProgramStatus>),
+    /// An interactive `ssh` started from the local shell, with its arguments.
+    SshStarted(Vec<String>),
+    SshEnded,
     ChildExit(Option<i32>),
     Wakeup,
 }
@@ -93,16 +108,17 @@ pub struct TerminalCore {
     osc7: Osc7Scanner,
     remote_directory: bool,
     command_output: CommandOutput,
+    signals: Signals,
     events: EventQueue,
     pub(crate) search: SearchState,
     select_all: bool,
 }
 
 impl TerminalCore {
-    #[cfg(unix)]
     pub fn track_remote_directory(&mut self, remote: bool) {
         if self.remote_directory != remote {
             self.command_output.clear();
+            self.signals.reset_command();
         }
         self.osc7 = if remote {
             Osc7Scanner::remote()
@@ -132,25 +148,33 @@ impl TerminalCore {
             osc7: Osc7Scanner::new(),
             remote_directory: false,
             command_output: CommandOutput::new(cols, rows, scrollback),
+            signals: Signals::new(),
             events,
             search: SearchState::default(),
             select_all: false,
         }
     }
 
+    /// Accept SSH session markers that carry `token`.
+    pub(crate) fn set_ssh_token(&mut self, token: String) {
+        self.signals.set_ssh_token(token);
+    }
+
     /// Feed PTY output. Partial escape/UTF-8 sequences persist across calls.
     pub fn feed(&mut self, bytes: &[u8]) {
         self.command_output.feed(bytes);
-        let cwds = self.osc7.scan(bytes);
-        if !cwds.is_empty()
+        let mut found: Vec<TermEvent> = if self.remote_directory {
+            let cwds = self.osc7.scan_remote(bytes);
+            cwds.into_iter().map(TermEvent::RemoteCwd).collect()
+        } else {
+            let cwds = self.osc7.scan(bytes);
+            cwds.into_iter().map(TermEvent::Cwd).collect()
+        };
+        found.extend(self.signals.feed(bytes));
+        if !found.is_empty()
             && let Ok(mut q) = self.events.lock()
         {
-            let event = if self.remote_directory {
-                TermEvent::RemoteCwd
-            } else {
-                TermEvent::Cwd
-            };
-            q.extend(cwds.into_iter().map(event));
+            q.extend(found);
         }
         let before = self.grid_shape();
         self.parser.advance(&mut self.term, bytes);
@@ -364,6 +388,10 @@ impl TerminalCore {
         self.flush_sync();
         self.parser = Processor::new();
         self.osc7 = Osc7Scanner::new();
+        self.signals.reset();
+        if let Ok(mut q) = self.events.lock() {
+            q.extend(self.signals.take());
+        }
         self.term.reset_state();
         self.clear_search();
     }
@@ -756,6 +784,25 @@ mod tests {
         assert!(!s.cursor.visible);
         assert_eq!(s.row_text(0), "line11");
     }
+    /// A program sends the status query followed by DA1 and takes a DA1 reply
+    /// arriving first as "not supported".
+    #[test]
+    fn the_status_query_is_answered_before_device_attributes() {
+        let mut t = core();
+        t.feed(b"\x1b]7501;?\x1b\\\x1b[c");
+        let replies: Vec<String> = t
+            .take_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                TermEvent::PtyWrite(reply) => Some(reply),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert!(replies[0].starts_with("\x1b]7501;?"), "{replies:?}");
+        assert!(replies[1].starts_with("\x1b[?"), "{replies:?}");
+    }
+
     #[test]
     fn core_emits_cwd_event() {
         #[cfg(unix)]

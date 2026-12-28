@@ -1,5 +1,6 @@
 //! Terminal view and grid element.
 
+mod activity;
 mod element;
 mod paste;
 mod pointer;

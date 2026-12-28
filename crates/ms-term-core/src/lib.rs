@@ -10,7 +10,9 @@ mod palette;
 mod pty;
 mod search;
 mod selection;
+mod signals;
 mod snapshot;
+mod ssh;
 
 pub use alacritty_terminal::term::TermMode;
 pub use core::{TermEvent, TerminalCore};
@@ -19,12 +21,16 @@ pub use mouse::{
     MouseAction, MouseButton, MouseEvent, encode_mouse, mouse_reporting_active, wheel_to_keys,
 };
 pub use palette::{Palette, Rgb8};
-#[cfg(unix)]
-pub use pty::ssh_shell_command;
-pub use pty::{SpawnOptions, TerminalHandle};
+pub use pty::{SpawnOptions, TerminalHandle, ssh_shell_command};
 pub use search::{SearchMatch, pattern_is_valid};
 pub use selection::{GridPoint, SelectionKind};
+pub use signals::{ProgramState, ProgramStatus};
 pub use snapshot::{CellView, CursorView, ScreenSnapshot};
+pub use ssh::{
+    begin_marker as ssh_begin_marker, connection_options as ssh_connection_options,
+    end_marker as ssh_end_marker, interactive_destination as ssh_interactive_destination,
+    supports_shell_integration as ssh_supports_shell_integration,
+};
 
 /// Terminal grid size in cells plus the pixel size of one cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

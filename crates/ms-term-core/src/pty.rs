@@ -27,12 +27,12 @@ use alacritty_terminal::event::WindowSize;
 use alacritty_terminal::tty::{self, Pty};
 use alacritty_terminal::tty::{Options, Shell};
 
+mod remote_shell;
 #[cfg(unix)]
 mod shell_integration;
-#[cfg(unix)]
-pub use shell_integration::ssh_shell_command;
 #[cfg(windows)]
 mod windows;
+pub use remote_shell::ssh_shell_command;
 
 use crate::GridSize;
 use crate::core::{TermEvent, TerminalCore};
@@ -72,6 +72,18 @@ fn window_size(size: GridSize) -> WindowSize {
 #[cfg(any(windows, test))]
 const POWERSHELL_INTEGRATION_SCRIPT: &str = concat!(
     "Import-Module PSReadLine -ErrorAction SilentlyContinue; ",
+    // Interactive `ssh` goes through `mst`, which tells the app about the
+    // session so the file explorer can follow it. The token keeps other
+    // output from faking that; child processes never see it.
+    "if($env:MS_TERMINAL_SSH_TOKEN){ ",
+    "$global:__ms_ssh_token=$env:MS_TERMINAL_SSH_TOKEN; ",
+    "$global:__ms_mst=$env:MS_TERMINAL_MST; ",
+    "Remove-Item Env:MS_TERMINAL_SSH_TOKEN,Env:MS_TERMINAL_MST -ErrorAction SilentlyContinue; ",
+    "if(-not (Get-Command ssh -CommandType Function,Alias -ErrorAction SilentlyContinue)){ ",
+    "function global:ssh { ",
+    "if($MyInvocation.ExpectingInput){ $input | & ssh.exe @args } ",
+    "else { & $global:__ms_mst --ssh $global:__ms_ssh_token @args } ",
+    "} } }; ",
     "if(Test-Path Function:PSConsoleHostReadLine){ ",
     "$global:__ms_readline=$function:PSConsoleHostReadLine; ",
     "function global:PSConsoleHostReadLine { ",
