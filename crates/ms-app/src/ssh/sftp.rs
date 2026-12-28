@@ -1,15 +1,15 @@
 //! The read-only subset of SFTP v3 used by the remote directory browser.
 
-use std::ffi::OsStr;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
 
 use smol::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use smol::process::{ChildStdin, ChildStdout};
 
+use super::RemotePath;
+
 const INIT: u8 = 1;
 const VERSION: u8 = 2;
+const CLOSE: u8 = 4;
 const OPEN_DIR: u8 = 11;
 const READ_DIR: u8 = 12;
 const REAL_PATH: u8 = 16;
@@ -23,51 +23,56 @@ const MAX_PATH: usize = 16 * 1024;
 const MAX_ENTRIES: usize = 2_000;
 
 pub(super) struct Entry {
-    pub name: std::ffi::OsString,
+    pub name: Vec<u8>,
     pub directory: bool,
 }
 
 pub(super) struct Listing {
-    pub directory: PathBuf,
+    pub directory: RemotePath,
     pub entries: Vec<Entry>,
     pub truncated: bool,
 }
 
-struct Sftp {
+/// One SFTP channel; it can list any number of directories.
+pub(super) struct Session {
     input: ChildStdin,
     output: ChildStdout,
     request_id: u32,
 }
 
-pub(super) async fn list(
-    input: ChildStdin,
-    output: ChildStdout,
-    directory: &Path,
-) -> io::Result<Listing> {
-    let mut sftp = Sftp {
-        input,
-        output,
-        request_id: 0,
-    };
-    sftp.send(INIT, 3, &[]).await?;
-    let version = sftp.receive().await?;
-    let (kind, mut data) = header(&version)?;
-    if kind != VERSION || number(&mut data)? != 3 {
-        return Err(invalid());
+impl Session {
+    pub(super) async fn open(input: ChildStdin, output: ChildStdout) -> io::Result<Self> {
+        let mut sftp = Self {
+            input,
+            output,
+            request_id: 0,
+        };
+        sftp.send(INIT, 3, &[]).await?;
+        let version = sftp.receive().await?;
+        let (kind, mut data) = header(&version)?;
+        if kind != VERSION || number(&mut data)? != 3 {
+            return Err(invalid());
+        }
+        Ok(sftp)
     }
 
-    let response = sftp
-        .request(REAL_PATH, directory.as_os_str().as_bytes())
-        .await?;
+    /// The home directory when `directory` is `None`.
+    pub(super) async fn list(&mut self, directory: Option<&RemotePath>) -> io::Result<Listing> {
+        list(self, directory.map_or(b".", RemotePath::as_bytes)).await
+    }
+}
+
+async fn list(sftp: &mut Session, directory: &[u8]) -> io::Result<Listing> {
+    let response = sftp.request(REAL_PATH, directory).await?;
     let mut data = expect(&response, NAME)?;
     if number(&mut data)? != 1 {
         return Err(invalid());
     }
     let path = string(&mut data)?;
-    if path.len() > MAX_PATH || !path.starts_with(b"/") || path.contains(&0) {
+    if path.len() > MAX_PATH {
         return Err(invalid());
     }
-    let directory = PathBuf::from(OsStr::from_bytes(path));
+    let directory = RemotePath::new(path.to_vec()).ok_or_else(invalid)?;
 
     let response = sftp.request(OPEN_DIR, path).await?;
     let handle = string(&mut expect(&response, HANDLE)?)?;
@@ -94,7 +99,7 @@ pub(super) async fn list(
                 continue;
             }
             entries.push(Entry {
-                name: OsStr::from_bytes(filename).to_owned(),
+                name: filename.to_vec(),
                 directory: permissions & 0o170000 == 0o040000,
             });
         }
@@ -103,7 +108,7 @@ pub(super) async fn list(
             break true;
         }
     };
-    // The SSH subsystem is scoped to this listing and closes its directory handle on exit.
+    sftp.request(CLOSE, handle).await?;
     entries.sort_unstable_by(|a, b| b.directory.cmp(&a.directory).then(a.name.cmp(&b.name)));
     Ok(Listing {
         directory,
@@ -112,7 +117,7 @@ pub(super) async fn list(
     })
 }
 
-impl Sftp {
+impl Session {
     async fn send(&mut self, kind: u8, id: u32, data: &[u8]) -> io::Result<()> {
         let mut packet = Vec::with_capacity(9 + data.len());
         packet.extend_from_slice(&(5 + data.len() as u32).to_be_bytes());

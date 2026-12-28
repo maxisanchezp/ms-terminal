@@ -1329,7 +1329,6 @@ impl ExplorerView {
         });
     }
 
-    #[cfg(unix)]
     pub(crate) fn show_hidden(&self) -> bool {
         self.model.show_hidden()
     }

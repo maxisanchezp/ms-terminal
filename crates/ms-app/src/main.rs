@@ -22,7 +22,6 @@ mod preferences;
 mod project_search;
 mod recovery;
 mod sidebar;
-#[cfg(unix)]
 mod ssh;
 mod terminal;
 mod theme_apply;

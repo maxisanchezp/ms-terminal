@@ -11,7 +11,6 @@ use gpui_kit::*;
 
 use crate::explorer::view::ExplorerView;
 use crate::git::GitPanel;
-#[cfg(unix)]
 use crate::ssh::RemoteExplorer;
 use crate::workspace::Workspace;
 use crate::workspace_model::SidebarKind;
@@ -19,7 +18,6 @@ use crate::workspace_model::SidebarKind;
 pub struct Sidebar {
     explorer: Entity<ExplorerView>,
     git: Entity<GitPanel>,
-    #[cfg(unix)]
     remote: Option<Entity<RemoteExplorer>>,
     kind: SidebarKind,
     /// Ancestor of whatever the sidebar shows.
@@ -37,7 +35,6 @@ impl Sidebar {
         Self {
             explorer,
             git,
-            #[cfg(unix)]
             remote: None,
             kind: SidebarKind::Explorer,
             focus: cx.focus_handle(),
@@ -59,7 +56,6 @@ impl Sidebar {
             self.kind = kind;
             cx.notify();
         }
-        #[cfg(unix)]
         if shown == Some(SidebarKind::Explorer)
             && let Some(remote) = &self.remote
         {
@@ -73,13 +69,9 @@ impl Sidebar {
     }
 
     pub fn is_remote(&self) -> bool {
-        #[cfg(unix)]
-        return self.remote.is_some();
-        #[cfg(not(unix))]
-        false
+        self.remote.is_some()
     }
 
-    #[cfg(unix)]
     pub fn set_remote(
         &mut self,
         remote: Option<Entity<RemoteExplorer>>,
@@ -110,7 +102,6 @@ impl Sidebar {
 
     /// Move keyboard focus into the panel being shown.
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(unix)]
         if let Some(remote) = &self.remote {
             let focus = match self.kind {
                 SidebarKind::Explorer => remote.read(cx).focus_handle(cx),
@@ -140,7 +131,6 @@ impl Render for Sidebar {
             SidebarKind::Explorer => self.explorer.clone().into_any_element(),
             SidebarKind::Git => self.git.clone().into_any_element(),
         };
-        #[cfg(unix)]
         let body = if let Some(remote) = &self.remote {
             match self.kind {
                 SidebarKind::Explorer => remote.clone().into_any_element(),
@@ -156,7 +146,6 @@ impl Render for Sidebar {
             body
         };
         let sidebar = v_flex().track_focus(&self.focus);
-        #[cfg(unix)]
         let sidebar = sidebar.on_action(cx.listener(
             |this, _: &crate::actions::explorer::ToggleHiddenFiles, window, cx| {
                 if this.kind == SidebarKind::Explorer
