@@ -4,7 +4,8 @@ use gpui_kit::component::h_flex;
 use gpui_kit::*;
 
 const NATIVE_ICON: &[u8] = include_bytes!("../../../assets/branding/png/ms-terminal-128.png");
-const TITLE_ICON: &[u8] = include_bytes!("../../../assets/branding/png/ms-terminal-32.png");
+/// The name in a wide tile, at twice the size the title bar shows it.
+const TITLE_MARK: &[u8] = include_bytes!("../../../assets/branding/png/ms-terminal-header.png");
 
 pub fn window_icon() -> Option<Arc<image::RgbaImage>> {
     static ICON: OnceLock<Option<Arc<image::RgbaImage>>> = OnceLock::new();
@@ -17,14 +18,14 @@ pub fn window_icon() -> Option<Arc<image::RgbaImage>> {
 }
 
 pub fn title(label: &'static str) -> impl IntoElement {
-    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
-    let icon =
-        ICON.get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, TITLE_ICON.to_vec())));
+    static MARK: OnceLock<Arc<Image>> = OnceLock::new();
+    let mark =
+        MARK.get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, TITLE_MARK.to_vec())));
     h_flex()
         .gap_2()
         .text_sm()
         .font_weight(FontWeight::SEMIBOLD)
-        .child(img(icon.clone()).size(px(18.)).flex_shrink_0())
+        .child(img(mark.clone()).w(px(44.)).h(px(18.)).flex_shrink_0())
         .child(label)
 }
 
