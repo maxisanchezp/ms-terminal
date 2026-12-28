@@ -34,6 +34,7 @@ use crate::actions::{terminal as term_actions, workspace as workspace_actions};
 use crate::app_state::AppState;
 use crate::input_router::TerminalRegistry;
 use crate::metrics::{CellMetrics, cached_mono_family, measure_resolved};
+use crate::notify::Source;
 #[cfg(unix)]
 use crate::ssh::Bridge;
 use crate::ssh::{RemoteExplorer, RemotePath, SshConnection};
@@ -504,10 +505,11 @@ impl TerminalView {
                 TermEvent::CommandFinished => self.command_finished(window, cx),
                 TermEvent::Status(status) => self.program_status(status, window, cx),
                 TermEvent::Notification { title, body } => {
-                    self.program_alert(title, body, window, cx)
+                    self.program_alert(Source::Program, title, body, window, cx)
                 }
                 TermEvent::Bell => {
-                    self.program_alert(None, "Needs your attention".into(), window, cx)
+                    let body = "Needs your attention".into();
+                    self.program_alert(Source::Bell, None, body, window, cx)
                 }
                 // `ssh` typed in a local shell (Windows; Unix uses the bridge).
                 TermEvent::SshStarted(_args) => {

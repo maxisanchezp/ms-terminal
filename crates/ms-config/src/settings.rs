@@ -31,15 +31,27 @@ pub struct UsageSettings {
 pub struct NotificationSettings {
     /// System notifications for a terminal tab that is not being looked at.
     pub enabled: bool,
+    /// Play a sound with each notification.
+    pub sound: bool,
+    /// Notify when a long command ends.
+    pub commands: bool,
     /// Notify when a command that ran at least this long ends; 0 never does.
     pub command_seconds: u32,
+    /// Notify what programs report, AI agents among them.
+    pub programs: bool,
+    /// Notify when a program rings the terminal bell.
+    pub bell: bool,
 }
 
 impl Default for NotificationSettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            sound: true,
+            commands: true,
             command_seconds: 10,
+            programs: true,
+            bell: true,
         }
     }
 }

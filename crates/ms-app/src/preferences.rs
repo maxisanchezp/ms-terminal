@@ -26,13 +26,15 @@ enum Page {
     Appearance,
     Editor,
     Terminal,
+    Notifications,
     Shortcuts,
     Updates,
 }
-const PAGES: [(Page, &str); 5] = [
+const PAGES: [(Page, &str); 6] = [
     (Page::Appearance, "Appearance"),
     (Page::Editor, "Editor"),
     (Page::Terminal, "Terminal"),
+    (Page::Notifications, "Notifications"),
     (Page::Shortcuts, "Shortcuts"),
     (Page::Updates, "Updates"),
 ];
@@ -218,6 +220,32 @@ fn row(label: &'static str, control: impl IntoElement) -> Div {
         .items_center()
         .child(div().text_sm().child(label))
         .child(control)
+}
+
+/// Put a subtitle over the rows added since `start`, if there are any.
+fn heading(rows: &mut Vec<AnyElement>, start: usize, title: &'static str, cx: &App) {
+    if rows.len() == start {
+        return;
+    }
+    let subtitle = div()
+        .pt_2()
+        .pb_1()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(cx.theme().muted_foreground)
+        .child(title);
+    rows.insert(start, subtitle.into_any_element());
+}
+
+/// A line that explains the settings above it.
+fn note(text: &'static str, cx: &App) -> AnyElement {
+    div()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text)
+        .into_any_element()
 }
 
 fn toggle(
@@ -430,6 +458,7 @@ impl Preferences {
                 );
             }
             Page::Editor => {
+                let start = rows.len();
                 setting!(
                     choice,
                     "Font size",
@@ -454,13 +483,8 @@ impl Preferences {
                     s.editor.tab_size.to_string(),
                     &[2, 4, 8],
                 );
-                setting!(
-                    toggle,
-                    "AutoSave",
-                    Some("editor"),
-                    "auto_save",
-                    s.editor.auto_save,
-                );
+                heading(&mut rows, start, "Text", cx);
+                let start = rows.len();
                 setting!(
                     toggle,
                     "Wrap lines",
@@ -489,33 +513,19 @@ impl Preferences {
                     "cursor_blink",
                     s.cursor_blink,
                 );
+                heading(&mut rows, start, "View", cx);
+                let start = rows.len();
+                setting!(
+                    toggle,
+                    "AutoSave",
+                    Some("editor"),
+                    "auto_save",
+                    s.editor.auto_save,
+                );
+                heading(&mut rows, start, "Files", cx);
             }
             Page::Terminal => {
-                setting!(
-                    toggle,
-                    "Notifications",
-                    Some("notifications"),
-                    "enabled",
-                    s.notifications.enabled,
-                );
-                setting!(
-                    choice,
-                    "Notify after commands longer than (seconds, 0 = never)",
-                    Some("notifications"),
-                    "command_seconds",
-                    s.notifications.command_seconds.to_string(),
-                    &[0u32, 5, 10, 30, 60, 300],
-                );
-                if cfg!(windows) && matches("Claude Code notifications", "notifications") {
-                    rows.push(self.claude_row(cx).into_any_element());
-                }
-                setting!(
-                    toggle,
-                    "Allow programs to write to the clipboard (OSC 52)",
-                    None,
-                    "allow_osc52_write",
-                    s.allow_osc52_write,
-                );
+                let start = rows.len();
                 setting!(
                     choice,
                     "Font size",
@@ -532,6 +542,8 @@ impl Preferences {
                     s.terminal_font_family.clone(),
                     FONT_FAMILIES,
                 );
+                heading(&mut rows, start, "Text", cx);
+                let start = rows.len();
                 setting!(
                     choice,
                     "History (new tabs)",
@@ -540,6 +552,92 @@ impl Preferences {
                     s.scrollback_lines.to_string(),
                     &[1000, 10000, 50000, 100000, 1000000],
                 );
+                if matches("Let programs copy to the clipboard", "allow_osc52_write") {
+                    rows.push(
+                        toggle(
+                            "Let programs copy to the clipboard",
+                            None,
+                            "allow_osc52_write",
+                            s.allow_osc52_write,
+                        )
+                        .into_any_element(),
+                    );
+                    rows.push(note(
+                        "Used by vim or tmux, also over SSH (OSC 52). Off by default: any output could then replace what you are about to paste.",
+                        cx,
+                    ));
+                }
+                heading(&mut rows, start, "Behavior", cx);
+            }
+            Page::Notifications => {
+                let start = rows.len();
+                setting!(
+                    toggle,
+                    "Notifications",
+                    Some("notifications"),
+                    "enabled",
+                    s.notifications.enabled,
+                );
+                setting!(
+                    toggle,
+                    "Play a sound",
+                    Some("notifications"),
+                    "sound",
+                    s.notifications.sound,
+                );
+                if rows.len() > start {
+                    rows.push(note(
+                        "Only for tabs you are not looking at. A dot marks the tab even with notifications off.",
+                        cx,
+                    ));
+                }
+                heading(&mut rows, start, "General", cx);
+                let start = rows.len();
+                setting!(
+                    toggle,
+                    "When a long command ends",
+                    Some("notifications"),
+                    "commands",
+                    s.notifications.commands,
+                );
+                setting!(
+                    choice,
+                    "Long means at least (seconds)",
+                    Some("notifications"),
+                    "command_seconds",
+                    s.notifications.command_seconds.to_string(),
+                    &[5u32, 10, 30, 60, 300],
+                );
+                setting!(
+                    toggle,
+                    "When a program rings the bell",
+                    Some("notifications"),
+                    "bell",
+                    s.notifications.bell,
+                );
+                heading(&mut rows, start, "Terminal", cx);
+                let start = rows.len();
+                setting!(
+                    toggle,
+                    "Messages from AI agents and other programs",
+                    Some("notifications"),
+                    "programs",
+                    s.notifications.programs,
+                );
+                if cfg!(windows) && matches("Claude Code notifications", "notifications") {
+                    rows.push(self.claude_row(cx).into_any_element());
+                }
+                if rows.len() > start {
+                    rows.push(note(
+                        if cfg!(windows) {
+                            "Claude Code needs the setup above once. Codex and others work on their own, some through the bell."
+                        } else {
+                            "Claude Code, Codex and others work on their own, some through the bell."
+                        },
+                        cx,
+                    ));
+                }
+                heading(&mut rows, start, "AI agents and programs", cx);
             }
             Page::Shortcuts => {}
             Page::Updates => {
