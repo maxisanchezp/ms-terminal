@@ -76,3 +76,48 @@ fn interactive_shell_receives_input_and_renders_its_output() {
         },
     );
 }
+
+#[test]
+fn powershell_reports_commands_and_program_signals() {
+    let terminal = TerminalHandle::spawn(
+        SpawnOptions {
+            cwd: None,
+            shell: None,
+            cols: 120,
+            rows: 24,
+            scrollback: 100,
+        },
+        || {},
+    )
+    .unwrap();
+    let mut events = Vec::new();
+    let mut wait_for = |wanted: &TermEvent| {
+        wait_until(
+            || {
+                events.extend(terminal.poll_events());
+                events.contains(wanted)
+            },
+            || format!("waiting for {wanted:?}\nscreen:\n{}", screen(&terminal)),
+        );
+    };
+    // The working directory report means the first prompt is up.
+    let first_prompt = std::env::current_dir().unwrap();
+    wait_for(&TermEvent::Cwd(first_prompt));
+    terminal.write(
+        b"[Console]::Write([string][char]27+']9;mst-note'+[char]7+[char]27+']7501;state=blocked:app=mst-test'+[char]27+[char]92); Start-Sleep -Milliseconds 300\r"
+            .to_vec(),
+    );
+    wait_for(&TermEvent::CommandStarted);
+    wait_for(&TermEvent::Notification {
+        title: None,
+        body: "mst-note".into(),
+    });
+    wait_for(&TermEvent::Status(Some(ms_term_core::ProgramStatus {
+        state: ms_term_core::ProgramState::Blocked,
+        app: Some("mst-test".into()),
+        message: None,
+    })));
+    wait_for(&TermEvent::CommandFinished);
+    // The next prompt drops what the finished program left unfinished.
+    wait_for(&TermEvent::Status(None));
+}

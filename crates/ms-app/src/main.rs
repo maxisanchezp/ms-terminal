@@ -3,6 +3,7 @@
 mod actions;
 mod app_state;
 mod branding;
+mod claude_hooks;
 mod cli;
 mod dock_tabs;
 mod editor;
@@ -14,6 +15,7 @@ mod keys;
 mod live_config;
 mod metrics;
 mod name_prompt;
+mod notify;
 mod palette;
 mod picker;
 mod preferences;
@@ -106,6 +108,7 @@ fn main() {
                 }
             }
             InputRouter::install(cx);
+            notify::init(cx);
             let options = WindowOptions {
                 window_background: crate::theme_apply::window_backdrop(
                     &cx.global::<AppState>().theme,
@@ -162,6 +165,16 @@ fn main() {
                 })
                 .detach();
             }
+            let notified = workspace.clone();
+            cx.on_system_notification_response(move |response, cx| {
+                let Some(tab) = notify::tab_of(&response.tag) else {
+                    return;
+                };
+                let _ = window.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    let _ = notified.update(cx, |ws, cx| ws.focus_terminal(tab, window, cx));
+                });
+            });
             let signal_workspace = workspace.clone();
             cx.on_action(move |_: &actions::workspace::Quit, cx| {
                 let workspace = workspace.clone();

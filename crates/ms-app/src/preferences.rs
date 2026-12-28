@@ -35,6 +35,8 @@ const PAGES: [(Page, &str); 4] = [
 
 struct Preferences {
     page: Page,
+    /// Whether Claude Code has our notification hooks (Windows).
+    claude_hooks: bool,
     shortcuts: Entity<shortcuts::Shortcuts>,
     search: Entity<InputState>,
     _search_sub: Subscription,
@@ -79,6 +81,7 @@ pub fn open(existing: &mut Option<AnyWindowHandle>, owner: &Window, cx: &mut App
             });
             Preferences {
                 page: Page::Appearance,
+                claude_hooks: cfg!(windows) && crate::claude_hooks::installed(),
                 shortcuts: cx.new(shortcuts::Shortcuts::new),
                 search,
                 _search_sub: search_sub,
@@ -190,7 +193,38 @@ fn matches_query(query: &str, fields: &[&str]) -> bool {
 }
 
 impl Preferences {
-    fn settings_rows(&self, page: Page, section: &str, query: &str, cx: &App) -> Vec<AnyElement> {
+    fn claude_row(&self, cx: &Context<Self>) -> Div {
+        let installed = self.claude_hooks;
+        let label = if installed { "Remove" } else { "Set up" };
+        row(
+            "Claude Code notifications",
+            Button::new("claude-hooks")
+                .small()
+                .label(label)
+                .accessibility_label(format!("{label} Claude Code notifications"))
+                .tooltip("Adds two hooks to Claude Code's settings.json, used only in MS Terminal")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let note = match crate::claude_hooks::set_installed(!installed) {
+                        Ok(()) if installed => Notification::info("Claude Code hooks removed"),
+                        Ok(()) => Notification::success(
+                            "Claude Code is set up. Restart sessions that are already open.",
+                        ),
+                        Err(error) => Notification::error(error),
+                    };
+                    this.claude_hooks = crate::claude_hooks::installed();
+                    window.push_notification(note, cx);
+                    cx.notify();
+                })),
+        )
+    }
+
+    fn settings_rows(
+        &self,
+        page: Page,
+        section: &str,
+        query: &str,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
         let state = cx.global::<AppState>();
         let s = state.settings.get();
         let ui = state.theme.ui;
@@ -359,6 +393,24 @@ impl Preferences {
                 );
             }
             Page::Terminal => {
+                setting!(
+                    toggle,
+                    "Notifications",
+                    Some("notifications"),
+                    "enabled",
+                    s.notifications.enabled,
+                );
+                setting!(
+                    choice,
+                    "Notify after commands longer than (seconds, 0 = never)",
+                    Some("notifications"),
+                    "command_seconds",
+                    s.notifications.command_seconds.to_string(),
+                    &[0u32, 5, 10, 30, 60, 300],
+                );
+                if cfg!(windows) && matches("Claude Code notifications", "notifications") {
+                    rows.push(self.claude_row(cx).into_any_element());
+                }
                 setting!(
                     toggle,
                     "Allow programs to write to the clipboard (OSC 52)",

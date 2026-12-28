@@ -22,6 +22,7 @@ use ms_term_core::{
     mouse_reporting_active, pattern_is_valid, wheel_to_keys,
 };
 
+use super::activity::Activity;
 use super::element::TerminalElement;
 use super::paste::{self, Paste};
 use super::pointer::{
@@ -165,8 +166,9 @@ pub struct TerminalView {
     wheel_carry: f32,
     /// The scrollback search bar, while open.
     search: Option<SearchBar>,
+    pub(super) activity: Activity,
     _wakeups: Task<()>,
-    _focus_subs: [Subscription; 2],
+    _focus_subs: [Subscription; 3],
 }
 
 impl EventEmitter<TerminalViewEvent> for TerminalView {}
@@ -301,11 +303,17 @@ impl TerminalView {
             cx.on_focus_in(&focus, window, |this, window, cx| {
                 cx.emit(TerminalViewEvent::Focused);
                 window.set_window_title(&this.title());
+                this.sync_focus(true, window, cx);
             }),
-            cx.on_focus_out(&focus, window, |this, _, _, cx| {
+            cx.on_focus_out(&focus, window, |this, _, window, cx| {
                 if this.preedit.take().is_some() {
                     cx.notify();
                 }
+                this.sync_focus(false, window, cx);
+            }),
+            cx.observe_window_activation(window, |this, window, cx| {
+                let here = this.has_focus_within(window, cx);
+                this.sync_focus(here, window, cx);
             }),
         ];
 
@@ -353,6 +361,7 @@ impl TerminalView {
             drag_pointer: None,
             wheel_carry: 0.0,
             search: None,
+            activity: Activity::default(),
             _wakeups: wakeups,
             _focus_subs: focus_subs,
         }
@@ -471,6 +480,7 @@ impl TerminalView {
                     }
                     self.cwd_poll = None;
                     self.exited = true;
+                    self.activity.exited();
                     // Nothing left to search or to type into.
                     self.search = None;
                     // OpenSSH uses 255 for connection errors. Keep the output
@@ -493,10 +503,22 @@ impl TerminalView {
                 {
                     #[cfg(unix)]
                     if let Some(remote) = &self.remote {
-                        remote.update(cx, |remote, cx| remote.follow_directory(_path, window, cx));
+                        use std::os::unix::ffi::OsStringExt as _;
+                        let path = std::ffi::OsString::from_vec(_path).into();
+                        remote.update(cx, |remote, cx| remote.follow_directory(path, window, cx));
                     }
                 }
-                TermEvent::Bell
+                TermEvent::CommandStarted => self.command_started(),
+                TermEvent::CommandFinished => self.command_finished(window, cx),
+                TermEvent::Status(status) => self.program_status(status, window, cx),
+                TermEvent::Notification { title, body } => {
+                    self.program_alert(title, body, window, cx)
+                }
+                TermEvent::Bell => {
+                    self.program_alert(None, "Needs your attention".into(), window, cx)
+                }
+                TermEvent::SshStarted(_)
+                | TermEvent::SshEnded
                 | TermEvent::PtyWrite(_)
                 | TermEvent::Wakeup
                 | TermEvent::ClipboardStore(_) => {}
@@ -1195,6 +1217,7 @@ impl gpui_kit::component::dock::Panel for TerminalView {
                     .truncate()
                     .child(TerminalView::title(self)),
             )
+            .children(self.activity_marker(cx))
             .child(
                 div()
                     .flex_shrink_0()

@@ -50,7 +50,6 @@ impl Osc7Scanner {
 
     /// On a dedicated SSH PTY, the connection determines where paths apply.
     /// The shell's reported hostname can differ from the configured SSH alias.
-    #[cfg(unix)]
     pub(crate) fn remote() -> Self {
         Self::with_host_filter(None)
     }
@@ -65,6 +64,21 @@ impl Osc7Scanner {
     }
 
     pub fn scan(&mut self, bytes: &[u8]) -> Vec<PathBuf> {
+        self.scan_raw(bytes)
+            .iter()
+            .filter_map(|path| local_file_path(path))
+            .collect()
+    }
+
+    /// Paths on the other machine of a session, as the bytes it sent: they
+    /// follow its rules, not this system's.
+    pub(crate) fn scan_remote(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut found = self.scan_raw(bytes);
+        found.retain(|path| path.starts_with(b"/"));
+        found
+    }
+
+    fn scan_raw(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
         let mut found = Vec::new();
         for &b in bytes {
             self.step(b, &mut found);
@@ -72,7 +86,7 @@ impl Osc7Scanner {
         found
     }
 
-    fn step(&mut self, b: u8, found: &mut Vec<PathBuf>) {
+    fn step(&mut self, b: u8, found: &mut Vec<Vec<u8>>) {
         match self.state {
             State::Ground => {
                 if b == ESC {
@@ -135,7 +149,7 @@ impl Osc7Scanner {
         }
     }
 
-    fn finish(&mut self, found: &mut Vec<PathBuf>) {
+    fn finish(&mut self, found: &mut Vec<Vec<u8>>) {
         self.state = State::Ground;
         if !self.overflow
             && let Some(path) = parse_payload(&self.buf, self.local_host.as_deref())
@@ -195,7 +209,7 @@ pub fn host_is_local(host: &str, local_host: &str) -> bool {
     short(host) == short(local_host)
 }
 
-fn parse_payload(payload: &[u8], local_host: Option<&str>) -> Option<PathBuf> {
+fn parse_payload(payload: &[u8], local_host: Option<&str>) -> Option<Vec<u8>> {
     let rest = payload.strip_prefix(b"file://")?;
     let slash = rest.iter().position(|&c| c == b'/')?;
     let host = std::str::from_utf8(&rest[..slash]).ok()?;
@@ -203,10 +217,7 @@ fn parse_payload(payload: &[u8], local_host: Option<&str>) -> Option<PathBuf> {
         return None;
     }
     let decoded = percent_decode(&rest[slash..]);
-    if decoded.contains(&0) {
-        return None;
-    }
-    local_file_path(&decoded)
+    (!decoded.contains(&0)).then_some(decoded)
 }
 
 #[cfg(unix)]
@@ -384,13 +395,13 @@ mod tests {
         let got = s.scan(b"\x1b]7;file://far/a\x07\x1b]7;file://me/b\x07");
         assert_eq!(got, vec![PathBuf::from("/b")]);
     }
-    #[cfg(unix)]
     #[test]
     fn dedicated_ssh_accepts_the_shell_hostname_and_rejects_nul_paths() {
         let mut scanner = Osc7Scanner::remote();
-        let paths = scanner
-            .scan(b"\x1b]7;file://otherhost/one%20two\x07\x1b]7;file://otherhost/bad%00path\x07");
-        assert_eq!(paths, vec![PathBuf::from("/one two")]);
+        let paths = scanner.scan_remote(
+            b"\x1b]7;file://otherhost/one%20two\x07\x1b]7;file://otherhost/bad%00path\x07",
+        );
+        assert_eq!(paths, vec![b"/one two".to_vec()]);
     }
     #[test]
     fn host_matching_rules() {
@@ -426,11 +437,16 @@ mod windows_tests {
 
     #[test]
     fn parses_local_drive_paths() {
+        let mut scanner = Osc7Scanner::with_local_host("desktop".into());
         assert_eq!(
-            parse_payload(b"file://localhost/C:/My%20Project", Some("desktop")),
-            Some(PathBuf::from("C:/My Project"))
+            scanner.scan(b"\x1b]7;file://localhost/C:/My%20Project\x07"),
+            vec![PathBuf::from("C:/My Project")]
         );
-        assert!(parse_payload(b"file://other/C:/My%20Project", Some("desktop")).is_none());
+        assert!(
+            scanner
+                .scan(b"\x1b]7;file://other/C:/My%20Project\x07")
+                .is_empty()
+        );
     }
 
     #[test]

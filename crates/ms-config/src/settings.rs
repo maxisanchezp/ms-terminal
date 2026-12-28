@@ -28,6 +28,24 @@ pub struct UsageSettings {
 
 #[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
 #[serde(default)]
+pub struct NotificationSettings {
+    /// System notifications for a terminal tab that is not being looked at.
+    pub enabled: bool,
+    /// Notify when a command that ran at least this long ends; 0 never does.
+    pub command_seconds: u32,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            command_seconds: 10,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
 pub struct EditorSettings {
     pub auto_save: bool,
     pub soft_wrap: bool,
@@ -71,6 +89,7 @@ pub struct Settings {
     pub allow_osc52_write: bool,
     pub usage: UsageSettings,
     pub editor: EditorSettings,
+    pub notifications: NotificationSettings,
 }
 
 impl Default for Settings {
@@ -88,6 +107,7 @@ impl Default for Settings {
             allow_osc52_write: false,
             usage: UsageSettings::default(),
             editor: EditorSettings::default(),
+            notifications: NotificationSettings::default(),
         }
     }
 }

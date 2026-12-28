@@ -88,6 +88,18 @@ With MS Terminal running, use `mst path/to/file` to open a file in the editor. I
 
 Drop files on a terminal to type their paths. Pasting copied files does the same, and pasting a copied picture saves it and types its path, which Claude Code and Codex attach as an image. The paste shortcut is `Ctrl+Shift+V`; on Windows, `Ctrl+V` also works for files and pictures. Saved pictures are deleted after a day, the next time you paste one.
 
+## Notifications
+
+When something finishes in a terminal tab you are not looking at, MS Terminal marks the tab and sends a system notification; clicking it brings you to the tab. It notifies when:
+
+- a command that ran for 10 seconds or more ends (bash, zsh, fish and Windows PowerShell);
+- a program sends a notification (`OSC 9` or `OSC 777`) or rings the bell;
+- a program reports that it finished or needs input through the Program Status Protocol (`OSC 7501`).
+
+Claude Code reports its status by itself on Linux and macOS. On Windows the system console answers its query before the terminal can, so use **Settings → Terminal → Claude Code notifications → Set up** once. It adds two hooks to Claude Code's `settings.json` that only act inside MS Terminal. Codex notifies through the bell or `OSC 9` when its tab is unfocused, without configuration.
+
+Turn notifications off, or change how long a command must run, under **Settings → Terminal**.
+
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+P` | Find a file under the directory shown at the bottom of the picker. Opening it selects it in the explorer. |

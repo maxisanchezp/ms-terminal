@@ -11,6 +11,7 @@ pub use paths::{
     windows_dir_from,
 };
 pub use settings::{
-    ConfigError, EditorSettings, Settings, SidebarPosition, UsageSettings, parse_settings,
+    ConfigError, EditorSettings, NotificationSettings, Settings, SidebarPosition, UsageSettings,
+    parse_settings,
 };
 pub use watcher::{ConfigChange, ConfigWatcher};
