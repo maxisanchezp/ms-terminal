@@ -62,6 +62,18 @@ fn duration_text(elapsed: Duration) -> String {
     }
 }
 
+/// A tab title fit for a notification. The Windows console names a shell's
+/// window after the whole path of its program.
+pub fn tidy_title(title: &str) -> &str {
+    let is_program = title
+        .get(title.len().saturating_sub(4)..)
+        .is_some_and(|end| end.eq_ignore_ascii_case(".exe"));
+    match title.rsplit_once('\\') {
+        Some((_, name)) if is_program => &name[..name.len() - 4],
+        _ => title,
+    }
+}
+
 /// The name shown for a program that reports its status.
 pub fn program_name(app: &str) -> String {
     app.split(['-', '_'])
@@ -174,5 +186,9 @@ mod tests {
         assert_eq!(program_name("codex"), "Codex");
         assert_eq!(tab_of(&tag(42)), Some(42));
         assert_eq!(tab_of("other-42"), None);
+        let shell = r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe";
+        assert_eq!(tidy_title(shell), "powershell");
+        assert_eq!(tidy_title(r"C:\Users\ana"), r"C:\Users\ana");
+        assert_eq!(tidy_title("vim ñ"), "vim ñ");
     }
 }
