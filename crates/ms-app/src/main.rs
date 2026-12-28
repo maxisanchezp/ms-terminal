@@ -120,6 +120,8 @@ fn main() {
                 ..TitleBar::window_options()
             };
             let (window, workspace) = gpui_kit::open_window(options, cx, |window, cx| {
+                #[cfg(windows)]
+                branding::set_taskbar_icon(window);
                 cx.new(|cx| Workspace::new(recovery, window, cx))
             })
             .expect("open window");

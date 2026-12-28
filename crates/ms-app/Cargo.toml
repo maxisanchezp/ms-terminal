@@ -85,6 +85,8 @@ signal-hook = "0.4"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
+# Already used by the UI library; reaches the window to set its taskbar icon.
+raw-window-handle = "0.6"
 # Already used by the UI library; names the notification icon.
 windows-registry = "0.6"
 windows-sys = { version = "0.61", features = [
@@ -94,9 +96,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_IO",
+    "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
     "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
+    "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
