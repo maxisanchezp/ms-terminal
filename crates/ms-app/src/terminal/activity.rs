@@ -10,7 +10,7 @@ use ms_term_core::{ProgramState, ProgramStatus, TermMode};
 
 use super::view::{TerminalView, TerminalViewEvent};
 use crate::app_state::AppState;
-use crate::notify::{self, Alert, Attention};
+use crate::notify::{self, Alert, Attention, Source};
 
 /// A program often says the same thing twice (a status and a bell).
 const ALERT_GAP: Duration = Duration::from_secs(5);
@@ -44,7 +44,7 @@ impl TerminalView {
         };
         let settings = cx.global::<AppState>().settings.get().notifications;
         if let Some(alert) = notify::command_alert(started.elapsed(), settings.command_seconds) {
-            self.alert(alert, None, window, cx);
+            self.alert(alert, Source::Command, None, window, cx);
         }
     }
 
@@ -62,13 +62,14 @@ impl TerminalView {
         };
         let program = status.app.as_deref().map(notify::program_name);
         if let Some(alert) = notify::status_alert(previous, status) {
-            self.alert(alert, program, window, cx);
+            self.alert(alert, Source::Program, program, window, cx);
         }
     }
 
     /// A notification or bell from the program itself.
     pub(super) fn program_alert(
         &mut self,
+        source: Source,
         title: Option<String>,
         body: String,
         window: &mut Window,
@@ -78,7 +79,7 @@ impl TerminalView {
             attention: Attention::Done,
             body,
         };
-        self.alert(alert, title, window, cx);
+        self.alert(alert, source, title, window, cx);
     }
 
     /// Whether the user can be assumed to see this tab.
@@ -89,6 +90,7 @@ impl TerminalView {
     fn alert(
         &mut self,
         alert: Alert,
+        source: Source,
         title: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -104,9 +106,8 @@ impl TerminalView {
         let repeated = activity
             .last_alert
             .is_some_and(|at| at.elapsed() < ALERT_GAP);
-        if !cx.global::<AppState>().settings.get().notifications.enabled
-            || (repeated && !more_urgent)
-        {
+        let settings = cx.global::<AppState>().settings.get().notifications;
+        if !notify::wanted(source, &settings) || (repeated && !more_urgent) {
             return;
         }
         self.activity.last_alert = Some(Instant::now());
@@ -115,6 +116,9 @@ impl TerminalView {
         }
         let title = title.unwrap_or_else(|| notify::tidy_title(&self.title()).to_owned());
         notify::show(cx.entity_id().as_u64(), &title, &alert.body, cx);
+        if settings.sound {
+            notify::play_sound(cx);
+        }
     }
 
     /// Follow where the user is looking: clear the tab's mark when it is seen

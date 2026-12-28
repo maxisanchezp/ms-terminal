@@ -108,9 +108,9 @@ When something finishes in a terminal tab you are not looking at, MS Terminal ma
 - a program sends a notification (`OSC 9` or `OSC 777`) or rings the bell;
 - a program reports that it finished or needs input through the Program Status Protocol (`OSC 7501`).
 
-Claude Code reports its status by itself on Linux and macOS. On Windows the system console answers its query before the terminal can, so use **Settings → Terminal → Claude Code notifications → Set up** once. It adds two hooks to Claude Code's `settings.json` that only act inside MS Terminal. Codex notifies through the bell or `OSC 9` when its tab is unfocused, without configuration.
+Claude Code reports its status by itself on Linux and macOS. On Windows the system console answers its query before the terminal can, so use **Settings → Notifications → Claude Code notifications → Set up** once. It adds two hooks to Claude Code's `settings.json` that only act inside MS Terminal. Codex notifies through the bell or `OSC 9` when its tab is unfocused, without configuration.
 
-Turn notifications off, or change how long a command must run, under **Settings → Terminal**.
+Each notification plays the system's notification sound. Under **Settings → Notifications** you can turn off the sound, everything, or each kind (long commands, the bell, messages from programs), and change how long a command must run.
 
 | Shortcut | Action |
 | --- | --- |

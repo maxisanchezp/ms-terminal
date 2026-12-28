@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use gpui_kit::{App, SystemNotification};
+use ms_config::NotificationSettings;
 use ms_term_core::{ProgramState, ProgramStatus};
 
 /// Used for the Windows AppUserModelID, which owns the notifications.
@@ -17,6 +18,24 @@ pub enum Attention {
     Done,
     Error,
     NeedsInput,
+}
+
+/// Where an alert comes from. Each can be turned off.
+#[derive(Clone, Copy, Debug)]
+pub enum Source {
+    Command,
+    Program,
+    Bell,
+}
+
+/// Whether the user wants to be notified about this.
+pub fn wanted(source: Source, settings: &NotificationSettings) -> bool {
+    settings.enabled
+        && match source {
+            Source::Command => settings.commands,
+            Source::Program => settings.programs,
+            Source::Bell => settings.bell,
+        }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -126,6 +145,57 @@ pub fn show(tab: u64, title: &str, body: &str, cx: &App) {
     });
 }
 
+/// The system notification itself is silent, so the sound is played here.
+#[cfg(windows)]
+pub fn play_sound(_: &App) {
+    use windows_sys::Win32::Media::Audio::{
+        PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT, SND_SYSTEM,
+    };
+
+    // The sound Windows gives notifications: the user picks it, or none, in
+    // the system's sound settings.
+    let alias = windows_sys::w!("Notification.Default");
+    let flags = SND_ALIAS | SND_ASYNC | SND_NODEFAULT | SND_SYSTEM;
+    // SAFETY: the name is a terminated string that lives for the program.
+    unsafe { PlaySoundW(alias, std::ptr::null_mut(), flags) };
+}
+
+/// The system notification itself is silent, so the sound is played here.
+#[cfg(not(windows))]
+pub fn play_sound(cx: &App) {
+    cx.background_executor()
+        .spawn(async { run_sound_player() })
+        .detach();
+}
+
+/// The first player that works is enough; without one there is no sound.
+#[cfg(not(windows))]
+fn run_sound_player() {
+    use std::process::{Command, Stdio};
+
+    const COMPLETE: &str = "/usr/share/sounds/freedesktop/stereo/complete.oga";
+    let players: &[(&str, &str)] = if cfg!(target_os = "macos") {
+        &[("afplay", "/System/Library/Sounds/Glass.aiff")]
+    } else {
+        &[
+            ("canberra-gtk-play", "--id=complete"),
+            ("paplay", COMPLETE),
+            ("pw-play", COMPLETE),
+        ]
+    };
+    for (program, argument) in players {
+        let played = Command::new(program)
+            .arg(argument)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if played.is_ok_and(|status| status.success()) {
+            break;
+        }
+    }
+}
+
 pub fn dismiss(tab: u64, cx: &App) {
     cx.dismiss_system_notification(&tag(tab)).detach();
 }
@@ -178,6 +248,26 @@ mod tests {
             Some("Command finished after 1m 15s".into())
         );
         assert_eq!(duration_text(seconds(3_720)), "1h 2m");
+    }
+
+    #[test]
+    fn each_source_has_its_own_switch() {
+        let all = NotificationSettings::default();
+        let no_commands = NotificationSettings {
+            commands: false,
+            ..all
+        };
+        assert!(!wanted(Source::Command, &no_commands));
+        assert!(wanted(Source::Program, &no_commands));
+        assert!(wanted(Source::Bell, &no_commands));
+        let off = NotificationSettings {
+            enabled: false,
+            ..all
+        };
+        for source in [Source::Command, Source::Program, Source::Bell] {
+            assert!(wanted(source, &all));
+            assert!(!wanted(source, &off));
+        }
     }
 
     #[test]
