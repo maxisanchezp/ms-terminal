@@ -76,9 +76,13 @@ impl TabSwitcher {
 }
 
 impl Workspace {
-    pub(crate) fn tab_drag_label(&self, id: PanelId, cx: &App) -> Option<(SharedString, IconName)> {
+    pub(crate) fn tab_drag_label(
+        &self,
+        id: PanelId,
+        cx: &App,
+    ) -> Option<(SharedString, IconName, Option<Agent>)> {
         let row = Row::new(&self.item_for(id)?, cx);
-        Some((row.title, row.icon))
+        Some((row.title, row.icon, row.agent))
     }
 
     pub(crate) fn is_switching_tabs(&self) -> bool {

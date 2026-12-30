@@ -92,6 +92,7 @@ struct Preview {
     dragging: Rc<Cell<Option<TabDrag>>>,
     title: SharedString,
     icon: Glyph,
+    agent: Option<ms_term_core::Agent>,
     offset: Point<Pixels>,
 }
 
@@ -142,7 +143,13 @@ impl Render for Preview {
             .text_color(theme.popover_foreground)
             .text_sm()
             .shadow_md()
-            .child(Icon::new(self.icon).small().flex_shrink_0())
+            .child(match self.agent {
+                Some(agent) => crate::agent_icon::agent(agent, cx).into_any_element(),
+                None => Icon::new(self.icon)
+                    .small()
+                    .flex_shrink_0()
+                    .into_any_element(),
+            })
             .child(
                 div()
                     .flex_1()
@@ -432,18 +439,19 @@ impl TabGroupRenderer for Tabs {
                     tab.cursor(CursorStyle::OpenHand)
                         .on_drag(drag, move |drag, offset, _, cx| {
                             cx.stop_propagation();
-                            let (title, icon) = workspace
+                            let (title, icon, agent) = workspace
                                 .upgrade()
                                 .and_then(|workspace| {
                                     workspace.read(cx).tab_drag_label(drag.panel, cx)
                                 })
-                                .unwrap_or_else(|| ("Tab".into(), Glyph::Files));
+                                .unwrap_or_else(|| ("Tab".into(), Glyph::Files, None));
                             dragging.set(Some(*drag));
                             cx.new(|_| Preview {
                                 drag: *drag,
                                 dragging: dragging.clone(),
                                 title,
                                 icon,
+                                agent,
                                 offset,
                             })
                         })
