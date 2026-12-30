@@ -15,7 +15,7 @@ Download packages for Linux, macOS, and Windows from [GitHub Releases](https://g
 
 #### Debian and Ubuntu
 
-Download the [`.deb` for x64](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.4/ms-terminal-linux-amd64.deb) and install it from your downloads folder.
+Download the [`.deb` for x64](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.5/ms-terminal-linux-amd64.deb) and install it from your downloads folder.
 
 ```sh
 sudo apt install ./ms-terminal-linux-amd64.deb
@@ -34,18 +34,18 @@ makepkg -si
 
 #### Other distributions
 
-Download the [Linux tarball for x64](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.4/ms-terminal-linux-x86_64.tar.gz), extract it, and run `usr/bin/ms-terminal` from the extracted folder.
+Download the [Linux tarball for x64](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.5/ms-terminal-linux-x86_64.tar.gz), extract it, and run `usr/bin/ms-terminal` from the extracted folder.
 
 ### macOS
 
-1. Download the ZIP for [Apple Silicon](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.4/ms-terminal-macos-arm64.zip) or [Intel](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.4/ms-terminal-macos-x86_64.zip).
+1. Download the ZIP for [Apple Silicon](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.5/ms-terminal-macos-arm64.zip) or [Intel](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.5/ms-terminal-macos-x86_64.zip).
 2. Unzip it, move `MS Terminal.app` to **Applications**, and open it from Finder.
 3. If Gatekeeper blocks the first launch, verify the download and follow [Apple's first-launch instructions](https://support.apple.com/en-us/102445).
 
 ### Windows x64
 
-- **Installer.** Download and run the [Windows x64 installer](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.4/ms-terminal-windows-x86_64-setup.exe).
-- **Portable ZIP.** Download the [Windows x64 ZIP](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.4/ms-terminal-windows-x86_64.zip), extract it, and run `ms-terminal.exe`. If Windows reports a missing runtime, install the [Visual C++ Redistributable](https://aka.ms/vc14/vc_redist.x64.exe).
+- **Installer.** Download and run the [Windows x64 installer](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.5/ms-terminal-windows-x86_64-setup.exe).
+- **Portable ZIP.** Download the [Windows x64 ZIP](https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.5/ms-terminal-windows-x86_64.zip), extract it, and run `ms-terminal.exe`. If Windows reports a missing runtime, install the [Visual C++ Redistributable](https://aka.ms/vc14/vc_redist.x64.exe).
 
 ## Update MS Terminal
 

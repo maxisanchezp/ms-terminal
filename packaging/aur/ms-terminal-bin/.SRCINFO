@@ -1,6 +1,6 @@
 pkgbase = ms-terminal-bin
 	pkgdesc = A graphical terminal emulator and code editor
-	pkgver = 0.1.4
+	pkgver = 0.1.5
 	pkgrel = 1
 	url = https://github.com/maxisanchezp/ms-terminal
 	arch = x86_64
@@ -16,13 +16,13 @@ pkgbase = ms-terminal-bin
 	depends = vulkan-driver
 	depends = wayland
 	optdepends = git: Git integration
-	provides = ms-terminal=0.1.4
+	provides = ms-terminal=0.1.5
 	conflicts = ms-terminal
 	options = !strip
 	options = !debug
-	source = ms-terminal-0.1.4-linux-x86_64.tar.gz::https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.4/ms-terminal-linux-x86_64.tar.gz
-	source = ms-terminal-0.1.4-LICENSE::https://raw.githubusercontent.com/maxisanchezp/ms-terminal/v0.1.4/LICENSE
-	sha256sums = e082c6f09009d958abef46c47ea32610c0e28d006c446e9c2987e1698d5edcc0
+	source = ms-terminal-0.1.5-linux-x86_64.tar.gz::https://github.com/maxisanchezp/ms-terminal/releases/download/v0.1.5/ms-terminal-linux-x86_64.tar.gz
+	source = ms-terminal-0.1.5-LICENSE::https://raw.githubusercontent.com/maxisanchezp/ms-terminal/v0.1.5/LICENSE
+	sha256sums = 3dd3cb753d6f1d1050534f28c8bd1b15e8a6ff2ac67a12e9f532287362f625d6
 	sha256sums = 0633f7e9549975acbd9ce66100dbe8ce7d24140abe1ce6d009058a332c962216
 
 pkgname = ms-terminal-bin
