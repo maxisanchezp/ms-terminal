@@ -3,7 +3,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ms_term_core::{Palette, SpawnOptions, TermEvent, TerminalHandle};
+use ms_term_core::{Agent, Palette, SpawnOptions, TermEvent, TerminalHandle};
 
 fn cmd(args: &[&str]) -> TerminalHandle {
     TerminalHandle::spawn(
@@ -120,4 +120,28 @@ fn powershell_reports_commands_and_program_signals() {
     wait_for(&TermEvent::CommandFinished);
     // The next prompt drops what the finished program left unfinished.
     wait_for(&TermEvent::Status(None));
+}
+
+#[test]
+fn an_agent_started_from_the_shell_is_reported_until_it_ends() {
+    // A real program under an agent's name; it pings for a minute.
+    let dir = tempfile::tempdir().unwrap();
+    let claude = dir.path().join("claude.exe");
+    let ping = std::path::Path::new(&std::env::var_os("SystemRoot").unwrap())
+        .join("System32")
+        .join("ping.exe");
+    std::fs::copy(ping, &claude).unwrap();
+
+    let terminal = cmd(&["/d", "/q"]);
+    assert_eq!(terminal.foreground_agent(), None);
+    terminal.write(format!("\"{}\" -n 60 127.0.0.1\r", claude.display()).into_bytes());
+    wait_until(
+        || terminal.foreground_agent() == Some(Agent::ClaudeCode),
+        || format!("screen:\n{}", screen(&terminal)),
+    );
+    terminal.write(b"\x03".to_vec());
+    wait_until(
+        || terminal.foreground_agent().is_none(),
+        || format!("screen:\n{}", screen(&terminal)),
+    );
 }

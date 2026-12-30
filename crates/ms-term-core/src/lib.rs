@@ -1,6 +1,7 @@
 //! Terminal emulation core: wraps `alacritty_terminal` and produces
 //! colour-resolved screen snapshots plus events.
 
+mod agent;
 mod command_output;
 mod core;
 mod input;
@@ -14,6 +15,7 @@ mod signals;
 mod snapshot;
 mod ssh;
 
+pub use agent::Agent;
 pub use alacritty_terminal::term::TermMode;
 pub use core::{TermEvent, TerminalCore};
 pub use input::{encode_key, encode_paste};

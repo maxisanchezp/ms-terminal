@@ -27,6 +27,7 @@ use alacritty_terminal::event::WindowSize;
 use alacritty_terminal::tty::{self, Pty};
 use alacritty_terminal::tty::{Options, Shell};
 
+mod processes;
 mod remote_shell;
 #[cfg(unix)]
 mod shell_integration;
@@ -34,6 +35,8 @@ mod shell_integration;
 mod windows;
 pub use remote_shell::ssh_shell_command;
 
+#[cfg(unix)]
+use crate::Agent;
 use crate::GridSize;
 use crate::core::{TermEvent, TerminalCore};
 use crate::search::SearchMatch;
@@ -355,6 +358,25 @@ impl TerminalHandle {
         }
         let path = process_cwd(self.pid)?;
         (!self.reaped.load(Ordering::Acquire)).then_some(path)
+    }
+
+    /// The AI agent running in the terminal's foreground. Asks the OS, so
+    /// keep it off the UI thread.
+    #[cfg(unix)]
+    pub fn foreground_agent(&self) -> Option<Agent> {
+        if self.reaped.load(Ordering::Acquire) {
+            return None;
+        }
+        // The lock is released before the processes are inspected.
+        let group = lock(&self.pty)
+            .as_ref()
+            // SAFETY: the descriptor is open while `pty` is.
+            .map(|pty| unsafe { libc::tcgetpgrp(pty.file().as_raw_fd()) })?;
+        if group <= 0 {
+            return None;
+        }
+        let agent = processes::foreground_agent(group, self.pid)?;
+        (!self.reaped.load(Ordering::Acquire)).then_some(agent)
     }
 
     #[cfg(unix)]

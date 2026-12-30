@@ -1,4 +1,5 @@
 use std::io::{Cursor, ErrorKind, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use alacritty_terminal::event::OnResize;
@@ -6,6 +7,7 @@ use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite};
 use polling::{Event, Events, PollMode, Poller};
 
 use super::*;
+use crate::Agent;
 
 enum Command {
     Write(Vec<u8>),
@@ -15,6 +17,9 @@ enum Command {
 pub(super) struct Session {
     tx: Option<Sender<Command>>,
     poller: Arc<Poller>,
+    shell_pid: Option<u32>,
+    /// Set once the shell is gone and its pid may be reused.
+    exited: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -74,6 +79,9 @@ impl TerminalHandle {
             window_size(GridSize::new(opts.cols, opts.rows, 1, 1)),
             0,
         )?;
+        let shell_pid = pty.child_watcher().pid().map(|pid| pid.get());
+        let exited = Arc::new(AtomicBool::new(false));
+        let shell_exited = exited.clone();
         let poller = Arc::new(Poller::new()?);
         // SAFETY: the worker owns this PTY and its poller until deregistration.
         unsafe { pty.register(&poller, Event::readable(0), PollMode::Level)? };
@@ -92,6 +100,7 @@ impl TerminalHandle {
             .spawn(move || {
                 let exit = worker.run(rx, &on_wakeup).ok().flatten();
                 let _ = worker.pty.deregister(&worker.poller);
+                shell_exited.store(true, Ordering::Release);
                 push_event(&worker.events, TermEvent::ChildExit(exit));
                 on_wakeup();
             })?;
@@ -101,6 +110,8 @@ impl TerminalHandle {
             session: Session {
                 tx: Some(tx),
                 poller,
+                shell_pid,
+                exited,
             },
         })
     }
@@ -114,6 +125,15 @@ impl TerminalHandle {
     /// Windows shells can report their directory through OSC 7.
     pub fn shell_cwd(&self) -> Option<PathBuf> {
         None
+    }
+
+    /// The AI agent running under the shell. Asks the OS, so keep it off the
+    /// UI thread.
+    pub fn foreground_agent(&self) -> Option<Agent> {
+        if self.session.exited.load(Ordering::Acquire) {
+            return None;
+        }
+        processes::descendant_agent(self.session.shell_pid?)
     }
 
     pub fn resize(&self, size: GridSize) {

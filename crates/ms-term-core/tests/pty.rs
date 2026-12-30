@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use ms_term_core::{GridSize, Palette, SpawnOptions, TermEvent, TerminalHandle};
+use ms_term_core::{Agent, GridSize, Palette, SpawnOptions, TermEvent, TerminalHandle};
 
 fn sh(cmd: &str) -> SpawnOptions {
     SpawnOptions {
@@ -308,4 +308,73 @@ fn spawning_a_missing_shell_is_an_error_not_a_panic() {
         scrollback: 100,
     };
     assert!(TerminalHandle::spawn(opts, || {}).is_err());
+}
+
+/// A shell script that runs until its input ends, first saying it started.
+/// A script works everywhere; a copied system binary does not.
+fn script(dir: &std::path::Path, name: &str, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+const WAIT_FOR_INPUT: &str = ": > \"$0.started\"\nwhile read -r line; do :; done";
+
+fn interactive_shell() -> TerminalHandle {
+    let mut options = sh("");
+    options.shell = Some(("/bin/sh".into(), vec!["-i".into()]));
+    options.cols = 200;
+    TerminalHandle::spawn(options, || {}).unwrap()
+}
+
+fn assert_agent(h: &TerminalHandle, expected: Option<Agent>) {
+    assert!(
+        wait_until(|| h.foreground_agent() == expected),
+        "expected {expected:?}, got {:?}: {:?}",
+        h.foreground_agent(),
+        rows(h)
+    );
+}
+
+fn started(script: &str) -> bool {
+    wait_until(|| std::path::Path::new(&format!("{script}.started")).exists())
+}
+
+#[test]
+fn an_agent_in_the_foreground_is_reported_until_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let claude = script(dir.path(), "claude", WAIT_FOR_INPUT);
+    let h = interactive_shell();
+    assert_eq!(h.foreground_agent(), None);
+    h.write(format!("{claude}\r").into_bytes());
+    assert_agent(&h, Some(Agent::ClaudeCode));
+    assert!(started(&claude));
+    h.write(b"\x03".to_vec());
+    assert_agent(&h, None);
+}
+
+#[test]
+fn an_agent_started_by_a_wrapper_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let codex = script(dir.path(), "codex", WAIT_FOR_INPUT);
+    // Not the last command, so the shell cannot replace itself with it.
+    let wrapper = script(dir.path(), "wrapper", &format!("{codex}\ntrue"));
+    let h = interactive_shell();
+    h.write(format!("{wrapper}\r").into_bytes());
+    assert_agent(&h, Some(Agent::Codex));
+}
+
+#[test]
+fn a_background_agent_is_not_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let claude = script(dir.path(), "claude", WAIT_FOR_INPUT);
+    let h = interactive_shell();
+    h.write(format!("{claude} &\r").into_bytes());
+    assert!(started(&claude), "{:?}", rows(&h));
+    h.write(b"echo back\r".to_vec());
+    assert!(wait_until(|| rows(&h).iter().any(|row| row == "back")));
+    assert_eq!(h.foreground_agent(), None);
 }
