@@ -9,6 +9,20 @@ use gpui_kit::*;
 include!("../../../assets/material-icons/index.rs");
 const IMAGES: &[u8] = include_bytes!("../../../assets/material-icons/icons.bin");
 const LICENSE: &[u8] = include_bytes!("../../../assets/material-icons/LICENSE");
+const AGENT_ASSETS: [(&str, &[u8]); 3] = [
+    (
+        "agent-icons/LICENSE",
+        include_bytes!("../../../assets/agent-icons/LICENSE"),
+    ),
+    (
+        "agent-icons/antigravity.png",
+        include_bytes!("../../../assets/agent-icons/antigravity.png"),
+    ),
+    (
+        "agent-icons/codex.png",
+        include_bytes!("../../../assets/agent-icons/codex.png"),
+    ),
+];
 
 pub fn path_tooltip(path: std::path::PathBuf) -> impl Fn(&mut Window, &mut App) -> AnyView {
     move |window, cx| {
@@ -22,6 +36,9 @@ impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         if path == "material-icons/LICENSE" {
             return Ok(Some(Cow::Borrowed(LICENSE)));
+        }
+        if let Some((_, bytes)) = AGENT_ASSETS.iter().find(|(name, _)| *name == path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
         }
         if let Some(stem) = path
             .strip_suffix(".png")
@@ -48,6 +65,12 @@ impl AssetSource for Assets {
         if "material-icons/LICENSE".starts_with(prefix) {
             assets.push("material-icons/LICENSE".into());
         }
+        assets.extend(
+            AGENT_ASSETS
+                .iter()
+                .filter(|(path, _)| path.starts_with(prefix))
+                .map(|(path, _)| (*path).into()),
+        );
         Ok(assets)
     }
 }

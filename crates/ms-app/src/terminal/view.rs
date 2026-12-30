@@ -17,7 +17,7 @@ use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{component::WindowExt as _, *};
 use ms_term_core::{
-    GridPoint, GridSize, MouseAction, MouseButton as TermButton, MouseEvent as TermMouse,
+    Agent, GridPoint, GridSize, MouseAction, MouseButton as TermButton, MouseEvent as TermMouse,
     SelectionKind, SpawnOptions, TermEvent, TermMode, TerminalHandle, encode_mouse, encode_paste,
     mouse_reporting_active, pattern_is_valid, wheel_to_keys,
 };
@@ -154,7 +154,9 @@ pub struct TerminalView {
     last_cwd: Option<PathBuf>,
     // Kept separate because OSC 7 can report a foreground tool's directory.
     last_shell_cwd: Option<PathBuf>,
-    cwd_poll: Option<Task<()>>,
+    /// The AI agent running in this local terminal.
+    agent: Option<Agent>,
+    shell_poll: Option<Task<()>>,
     drag: Option<Drag>,
     /// Last cell sent as a drag report, so a held button reports once per cell.
     last_report_cell: Option<GridPoint>,
@@ -263,11 +265,9 @@ impl TerminalView {
 
         // Some shells report directories only at startup. Publish OS cwd changes
         // so an unchanged shell cwd cannot overwrite a foreground tool’s OSC 7.
-        let cwd_poll = match &session {
-            Session::Running(handle)
-                if matches!(&launch, Launch::Local(_))
-                    && cfg!(any(target_os = "linux", target_os = "macos")) =>
-            {
+        // The same poll looks for an agent to show on the tab.
+        let shell_poll = match &session {
+            Session::Running(handle) if matches!(&launch, Launch::Local(_)) => {
                 let handle = Arc::downgrade(handle);
                 Some(cx.spawn(async move |this, cx| {
                     loop {
@@ -275,12 +275,20 @@ impl TerminalView {
                             .timer(Duration::from_millis(500))
                             .await;
                         let shell = handle.clone();
-                        let dir = cx
-                            .background_spawn(async move { shell.upgrade()?.shell_cwd() })
+                        let seen = cx
+                            .background_spawn(async move {
+                                let shell = shell.upgrade()?;
+                                Some((shell.shell_cwd(), shell.foreground_agent()))
+                            })
                             .await;
-                        if let Some(dir) = dir
+                        if let Some((dir, agent)) = seen
                             && this
-                                .update(cx, |this, cx| this.observe_shell_cwd(dir, cx))
+                                .update(cx, |this, cx| {
+                                    if let Some(dir) = dir {
+                                        this.observe_shell_cwd(dir, cx);
+                                    }
+                                    this.observe_agent(agent, cx);
+                                })
                                 .is_err()
                         {
                             break;
@@ -348,7 +356,8 @@ impl TerminalView {
             painted_bounds: Rc::default(),
             last_shell_cwd: cwd.clone(),
             last_cwd: cwd,
-            cwd_poll,
+            agent: None,
+            shell_poll,
             drag: None,
             last_report_cell: None,
             autoscroll: None,
@@ -479,7 +488,8 @@ impl TerminalView {
                     if let Some(remote) = &self.remote {
                         remote.update(cx, |remote, cx| remote.disconnect(cx));
                     }
-                    self.cwd_poll = None;
+                    self.shell_poll = None;
+                    self.observe_agent(None, cx);
                     self.exited = true;
                     self.activity.exited();
                     // Nothing left to search or to type into.
@@ -529,6 +539,19 @@ impl TerminalView {
         if self.last_shell_cwd.as_ref() != Some(&path) {
             self.last_shell_cwd = Some(path.clone());
             self.set_cwd(path, cx);
+        }
+    }
+
+    /// The AI agent running in this terminal, if any.
+    pub fn agent(&self) -> Option<Agent> {
+        self.agent
+    }
+
+    fn observe_agent(&mut self, agent: Option<Agent>, cx: &mut Context<Self>) {
+        if self.agent != agent {
+            self.agent = agent;
+            cx.emit(TerminalViewEvent::TitleChanged);
+            cx.notify();
         }
     }
 
@@ -1212,7 +1235,13 @@ impl gpui_kit::component::dock::Panel for TerminalView {
             .min_w_0()
             .items_center()
             .gap_1()
-            .child(Icon::new(IconName::SquareTerminal).small().flex_shrink_0())
+            .child(match self.agent {
+                Some(agent) => crate::agent_icon::agent(agent, cx).into_any_element(),
+                None => Icon::new(IconName::SquareTerminal)
+                    .small()
+                    .flex_shrink_0()
+                    .into_any_element(),
+            })
             .child(
                 div()
                     .min_w_0()

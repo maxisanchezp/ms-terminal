@@ -1,6 +1,8 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable};
 
+use ms_term_core::Agent;
+
 use super::*;
 
 const SWITCHER_DELAY: Duration = Duration::from_millis(200);
@@ -11,13 +13,17 @@ struct Row {
     path: Option<PathBuf>,
     detail: Option<SharedString>,
     icon: IconName,
+    /// Shown instead of `icon` for a terminal running an agent.
+    agent: Option<Agent>,
 }
 
 impl Row {
     fn new(item: &Item, cx: &App) -> Self {
+        let mut agent = None;
         let (title, path, icon) = match item {
             Item::Terminal(view) => {
                 let view = view.read(cx);
+                agent = view.agent();
                 (
                     view.title(),
                     view.last_cwd().cloned(),
@@ -49,6 +55,7 @@ impl Row {
             path,
             detail: None,
             icon,
+            agent,
         }
     }
 }
@@ -336,7 +343,9 @@ impl Workspace {
             theme.primary,
         );
         let id = row.id;
-        let icon = if let Some(path) = row
+        let icon = if let Some(agent) = row.agent {
+            crate::agent_icon::agent(agent, cx).into_any_element()
+        } else if let Some(path) = row
             .path
             .as_deref()
             .filter(|_| row.icon == IconName::FileText)

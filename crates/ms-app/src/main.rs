@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod actions;
+mod agent_icon;
 mod app_state;
 mod branding;
 mod claude_hooks;
